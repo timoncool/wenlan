@@ -226,14 +226,14 @@ impl MemoryDB {
             if let Some(vector) = vector {
                 let mut rows = conn
                     .query(
-                        &format!(
+                        &crate::db::memory_knn_sql(format!(
                             "SELECT {}, 1.0 - vector_distance_cos(m.embedding, vector32(?1))
                                FROM vector_top_k('memories_vec_idx', vector32(?1), ?2) AS vt
                                JOIN memories m ON m.rowid = vt.id
                               WHERE {} AND m.source_id <> ?3",
                             item_columns("m"),
                             tidy_live("m")
-                        ),
+                        )),
                         libsql::params![
                             vector.as_str(),
                             (MAX_NEIGHBOURS * 4) as i64,

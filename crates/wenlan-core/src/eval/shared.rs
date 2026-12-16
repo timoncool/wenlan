@@ -135,7 +135,7 @@ static BPE: LazyLock<&'static tiktoken_rs::CoreBPE> = LazyLock::new(|| {
 /// intentionally leaked to avoid SIGSEGV from ONNX runtime destructor at exit.
 /// We store a cloned Arc and `mem::forget` the original so the strong count never
 /// reaches zero — the TextEmbedding destructor never runs.
-static EVAL_EMBEDDER: LazyLock<Arc<std::sync::Mutex<fastembed::TextEmbedding>>> =
+static EVAL_EMBEDDER: LazyLock<Arc<std::sync::Mutex<crate::db::TextEmbedding>>> =
     LazyLock::new(|| {
         let mut opts = fastembed::InitOptions::new(fastembed::EmbeddingModel::BGEBaseENV15Q)
             .with_show_download_progress(true);
@@ -168,7 +168,7 @@ static EVAL_EMBEDDER: LazyLock<Arc<std::sync::Mutex<fastembed::TextEmbedding>>> 
 /// concurrently. Tasks contend on the mutex, but they do not block the Tokio
 /// executor (sync computation inside an async context is acceptable for CPU-
 /// bound work that completes in milliseconds).
-pub fn eval_shared_embedder() -> Arc<std::sync::Mutex<fastembed::TextEmbedding>> {
+pub fn eval_shared_embedder() -> Arc<std::sync::Mutex<crate::db::TextEmbedding>> {
     EVAL_EMBEDDER.clone()
 }
 
@@ -657,7 +657,7 @@ fn decide_cache_stamp(
 
 pub async fn open_or_seed_scenario_db<F>(
     db_dir: &Path,
-    shared_embedder: Arc<std::sync::Mutex<fastembed::TextEmbedding>>,
+    shared_embedder: Arc<std::sync::Mutex<crate::db::TextEmbedding>>,
     seed_docs: F,
     enrichment: &EnrichmentMode,
 ) -> Result<MemoryDB, WenlanError>

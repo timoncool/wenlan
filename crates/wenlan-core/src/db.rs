@@ -9,7 +9,9 @@ use crate::read_scope::ReadScope;
 use crate::retrieval::document_cap::{cap_per_document, DEFAULT_PER_DOCUMENT_CAP};
 use crate::sources::{stability_tier, RawDocument};
 
-use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
+use fastembed::{EmbeddingModel, InitOptions};
+mod giga;
+pub use giga::TextEmbedding;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2061,6 +2063,44 @@ const RECOVERY_EMBED_PASS: usize = 32;
 /// call (a page an AI tool is saving) go first between them.
 const EMBED_PASS: usize = 32;
 
+fn flat_enabled() -> bool {
+    cfg!(windows) && std::env::var("WENLAN_FLAT").as_deref() == Ok("1")
+}
+
+fn memory_knn_sql(sql: String) -> String {
+    if !flat_enabled() {
+        return sql;
+    }
+    sql.replace(
+        "vector_top_k('memories_vec_idx', vector32(?1), ?2) AS vt",
+        "(SELECT value AS id FROM json_each(wenlan_knn(vector32(?1), ?2))) AS vt",
+    )
+    .replace(
+        "vector_top_k('memories_vec_idx', vector32(?1), 8) AS vt",
+        "(SELECT value AS id FROM json_each(wenlan_knn(vector32(?1), 8))) AS vt",
+    )
+}
+
+#[cfg(windows)]
+async fn enable_flat(conn: &libsql::Connection) -> Result<(), WenlanError> {
+    if !flat_enabled() {
+        return Ok(());
+    }
+    let err = |e: libsql::Error| WenlanError::VectorDb(format!("flat index: {e}"));
+    let dll = std::env::current_exe()
+        .map_err(|e| WenlanError::VectorDb(e.to_string()))?
+        .with_file_name(if std::env::var_os("WENLAN_GIGA").is_some() {"wenlan_giga.dll"} else {"wenlan_flat.dll"});
+    conn.load_extension_enable().map_err(err)?;
+    let loaded = conn.load_extension(dll, Some("sqlite3_extension_init"));
+    conn.load_extension_disable().map_err(err)?;
+    loaded.map_err(err)?;
+    conn.execute_batch(include_str!("flat.sql"))
+        .await
+        .map_err(err)?;
+    log::warn!("[embed] exact flat search active");
+    Ok(())
+}
+
 fn embed_pass_size() -> usize {
     if !cfg!(windows) {
         return EMBED_PASS;
@@ -2360,6 +2400,8 @@ fn acquire_embedder_init_file_lock(cache_dir: Option<&std::path::Path>) -> Optio
 /// not protect a cold shared model cache.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn init_text_embedding(options: InitOptions) -> anyhow::Result<TextEmbedding> {
+    #[cfg(windows)]
+    if std::env::var_os("WENLAN_GIGA").is_some() { return TextEmbedding::giga(); }
     // fastembed 5.13.1 gives HF_HOME precedence over options.cache_dir in
     // pull_from_hf(). Derive the lock domain from the same inputs here so a
     // caller cannot accidentally lock one directory while hf-hub mutates
@@ -2370,7 +2412,9 @@ pub(crate) fn init_text_embedding(options: InitOptions) -> anyhow::Result<TextEm
     let _file_lock = acquire_embedder_init_file_lock(Some(&effective_cache_dir));
     let _guard = EMBEDDER_INIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     #[cfg(windows)]
-    let options = {
+    let options = if std::env::var("WENLAN_EMBED_CPU").as_deref() == Ok("1") {
+        options
+    } else {
         // Registration failures must surface instead of silently rebuilding on CPU.
         let cuda = ort::ep::CUDA::default()
             .with_device_id(0)
@@ -2379,10 +2423,10 @@ pub(crate) fn init_text_embedding(options: InitOptions) -> anyhow::Result<TextEm
             .error_on_failure();
         options.with_execution_providers(vec![cuda])
     };
-    let model = TextEmbedding::try_new(options)?;
+    let model = TextEmbedding::Standard(Box::new(fastembed::TextEmbedding::try_new(options)?));
     #[cfg(windows)]
     log::info!(
-        "[embed] CUDA EP registered; device=0, batch={}",
+        "[embed] embedding session initialized; batch={}",
         embed_pass_size()
     );
     Ok(model)
@@ -5677,6 +5721,18 @@ impl MemoryDB {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .await
             .map_err(|e| WenlanError::VectorDb(format!("pragma: {}", e)))?;
+        // DiskANN follows random neighbours during every insert. Keep hot
+        // pages in a connection-local cache without weakening durability.
+        if let Some(mib) = std::env::var("WENLAN_DB_CACHE_MIB")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| (16..=32768).contains(v))
+        {
+            conn.execute_batch(&format!("PRAGMA cache_size=-{};", mib * 1024))
+                .await
+                .map_err(|e| WenlanError::VectorDb(format!("cache_size: {e}")))?;
+            log::warn!("[memory_db] page cache budget: {mib} MiB");
+        }
         log::warn!("[memory_db] PRAGMA done, checking chunks cleanup...");
 
         // (chunks cleanup block follows)
@@ -5771,6 +5827,52 @@ impl MemoryDB {
         // Create FTS sync triggers
         if let Err(e) = conn.execute_batch(FTS_TRIGGERS).await {
             log::warn!("[memory_db] FTS triggers failed (may already exist): {}", e);
+        }
+        #[cfg(windows)]
+        {
+            let giga = std::env::var_os("WENLAN_GIGA").is_some();
+            let marker = db_path.join("giga-480m-v1");
+            if db_path.join("kasya-150m-v1").exists() || giga != marker.is_file() || (giga && (!flat_enabled() ||
+                std::fs::read_to_string(&marker).unwrap_or_default().trim() != std::env::var("WENLAN_GIGA").unwrap_or_default())) {
+                return Err(WenlanError::VectorDb(
+                    "encoder/profile mismatch; use a dedicated marked flat root".into(),
+                ));
+            }
+            enable_flat(&conn).await?;
+            if giga && !db_path.join("giga-initialized").exists() {
+                // Only run on an explicitly staged snapshot. Refuse any other vector collections.
+                for table in ["pages", "page_chunks", "summary_nodes", "child_vectors"] {
+                    let mut rows = conn
+                        .query(
+                            &format!("SELECT 1 FROM {table} WHERE embedding IS NOT NULL LIMIT 1"),
+                            (),
+                        )
+                        .await
+                        .map_err(|e| WenlanError::VectorDb(e.to_string()))?;
+                    if rows
+                        .next()
+                        .await
+                        .map_err(|e| WenlanError::VectorDb(e.to_string()))?
+                        .is_some()
+                    {
+                        return Err(WenlanError::VectorDb(format!(
+                            "non-empty vector collection: {table}"
+                        )));
+                    }
+                }
+                conn.execute_batch(
+                    "BEGIN IMMEDIATE;
+                    CREATE TABLE IF NOT EXISTS wenlan_encoder_profile(name TEXT PRIMARY KEY);
+                    UPDATE memories SET embedding=NULL WHERE embedding IS NOT NULL AND NOT EXISTS
+                        (SELECT 1 FROM wenlan_encoder_profile WHERE name='giga-480m-v1');
+                    INSERT OR IGNORE INTO wenlan_encoder_profile VALUES ('giga-480m-v1');
+                    COMMIT;",
+                )
+                .await
+                .map_err(|e| WenlanError::VectorDb(e.to_string()))?;
+                std::fs::write(db_path.join("giga-initialized"), b"1")
+                    .map_err(|e| WenlanError::VectorDb(e.to_string()))?;
+            }
         }
         // Do not create DiskANN vector indexes during startup.
         //
@@ -26822,11 +26924,21 @@ impl MemoryDB {
         if !self.embedder_ready() {
             return Ok(None);
         }
-        let embedding = self.get_or_compute_embedding(query)?;
+        let embedding = self.encode_query(query)?;
         Ok(Some(Self::vec_to_sql(&embedding)))
     }
 
     /// Get embedding from cache, or compute and cache it.
+    fn encode_query(&self, query: &str) -> Result<Vec<f32>, WenlanError> {
+        if cfg!(windows) && std::env::var_os("WENLAN_GIGA").is_some() {
+            self.get_or_compute_embedding(&format!(
+                "Instruct: Given a query, retrieve relevant passages\nQuery: {query}"
+            ))
+        } else {
+            self.get_or_compute_embedding(query)
+        }
+    }
+
     fn get_or_compute_embedding(&self, text: &str) -> Result<Vec<f32>, WenlanError> {
         {
             let mut cache = self.embedding_cache.lock().unwrap();
@@ -27206,6 +27318,7 @@ impl MemoryDB {
         after_id: Option<&str>,
         batch_size: usize,
     ) -> Result<NullEmbeddingBatch, WenlanError> {
+        let started = std::time::Instant::now();
         let limit = batch_size.clamp(1, NULL_EMBEDDING_RECOVERY_BATCH) as i64;
         // (id, embedded text read back, space, embedding input)
         let batch: Vec<(String, Option<String>, Option<String>, String)> = {
@@ -27254,6 +27367,7 @@ impl MemoryDB {
             return Ok(NullEmbeddingBatch::default());
         };
 
+        let read_time = started.elapsed();
         let texts: Vec<String> = batch.iter().map(|(_, _, _, input)| input.clone()).collect();
         #[allow(unused_mut)]
         let mut embeddings = self.generate_embeddings_by_length(texts).await?;
@@ -27263,6 +27377,7 @@ impl MemoryDB {
         if let Some(keep) = fault.and_then(|fault| fault.keep_vectors) {
             embeddings.truncate(keep);
         }
+        let inference_end = started.elapsed();
         let embedded = embeddings.iter().flatten().count();
         if embedded < batch.len() {
             log::warn!(
@@ -27321,6 +27436,14 @@ impl MemoryDB {
         drop(conn);
         self.note_backlog_rows_embedded(recovered);
 
+        if std::env::var_os("WENLAN_PROFILE_BACKFILL").is_some() {
+            log::warn!(
+                "[embed] rows={recovered} read_us={} inference_us={} commit_us={}",
+                read_time.as_micros(),
+                (inference_end - read_time).as_micros(),
+                (started.elapsed() - inference_end).as_micros()
+            );
+        }
         Ok(NullEmbeddingBatch {
             recovered,
             skipped,
@@ -28002,7 +28125,7 @@ impl MemoryDB {
             "superseder.pending_revision = 0 AND superseder.source = 'memory' \
              AND superseder.supersede_mode = 'hide'",
         );
-        let query = format!(
+        let query = crate::db::memory_knn_sql(format!(
             "SELECT c.source_id, vector_distance_cos(c.embedding, vector32(?1))
              FROM vector_top_k('memories_vec_idx', vector32(?1), 8) AS vt
              JOIN memories c ON c.rowid = vt.id
@@ -28010,7 +28133,7 @@ impl MemoryDB {
                AND (?2 IS NULL OR c.source_id != ?2)
                AND {hidden_by_superseder}
              ORDER BY 2 ASC LIMIT 1"
-        );
+        ));
         let conn = self.conn.lock().await;
         let mut results = Vec::with_capacity(contents.len());
         for (index, embedding) in embeddings.into_iter().enumerate() {
@@ -28067,7 +28190,7 @@ impl MemoryDB {
             "superseder.pending_revision = 0 AND superseder.source = 'memory' \
              AND superseder.supersede_mode = 'hide'",
         );
-        let query = format!(
+        let query = crate::db::memory_knn_sql(format!(
             "SELECT c.source_id, vector_distance_cos(c.embedding, vector32(?1))
              FROM vector_top_k('memories_vec_idx', vector32(?1), 8) AS vt
              JOIN memories c ON c.rowid = vt.id
@@ -28075,7 +28198,7 @@ impl MemoryDB {
                AND (?2 IS NULL OR c.source_id != ?2)
                AND {hidden_by_superseder}
              ORDER BY 2 ASC LIMIT 1"
-        );
+        ));
 
         let conn = self.conn.lock().await;
         let mut rows = conn
@@ -29555,12 +29678,12 @@ impl MemoryDB {
                         vector_distance_cos(c.embedding, vector32(?1)),
                         c.importance, c.event_date, c.content_hash";
             let sql = if matches!(scope, ReadScope::Global) {
-                format!(
+                crate::db::memory_knn_sql(format!(
                     "{projection}
                      FROM vector_top_k('memories_vec_idx', vector32(?1), ?2) AS vt
                      JOIN memories c ON c.rowid = vt.id
                      WHERE 1=1 {supersedes_exclusion} {vec_filter}"
-                )
+                ))
             } else {
                 format!(
                     "{projection}
@@ -29949,12 +30072,12 @@ impl MemoryDB {
                         vector_distance_cos(c.embedding, vector32(?1)),
                         c.importance, c.event_date, c.content_hash";
             let sql = if matches!(scope, ReadScope::Global) {
-                format!(
+                crate::db::memory_knn_sql(format!(
                     "{projection}
                      FROM vector_top_k('memories_vec_idx', vector32(?1), ?2) AS vt
                      JOIN memories c ON c.rowid = vt.id
                      WHERE 1=1 {supersedes_exclusion} {vec_filter}"
-                )
+                ))
             } else {
                 format!(
                     "{projection}
@@ -30776,10 +30899,10 @@ impl MemoryDB {
                         c.importance, c.event_date, c.content_hash";
             let (sql, params) = match scope {
                 ReadScope::Global => (
-                    format!(
+                    crate::db::memory_knn_sql(format!(
                         "{projection} FROM vector_top_k('memories_vec_idx', vector32(?1), ?2) AS vt \
                          JOIN memories c ON c.rowid = vt.id WHERE c.source = 'episode' AND {not_held}"
-                    ),
+                    )),
                     vec![
                         libsql::Value::Text(vec_str.clone()),
                         libsql::Value::Integer(fetch_limit),
@@ -30944,7 +31067,7 @@ impl MemoryDB {
         if !self.embedder_ready() {
             return Ok(Vec::new());
         }
-        let embedding = self.get_or_compute_embedding(query)?;
+        let embedding = self.encode_query(query)?;
         let vec_str = Self::vec_to_sql(&embedding);
         let fetch_limit = (pool * 3) as i64;
 
@@ -32691,7 +32814,7 @@ impl MemoryDB {
         limit: usize,
         space: Option<&str>,
     ) -> Result<Vec<SearchResult>, WenlanError> {
-        let embedding = self.get_or_compute_embedding(query)?;
+        let embedding = self.encode_query(query)?;
         let vec_str = Self::vec_to_sql(&embedding);
         // Fetch more candidates when space filtering (some will be filtered out)
         let fetch_limit = if space.is_some() {
@@ -32704,7 +32827,8 @@ impl MemoryDB {
 
         let (sql, params): (String, Vec<libsql::Value>) = if let Some(d) = space {
             (
-                "SELECT c.id, c.content, c.source, c.source_id, c.title, c.summary, c.url,
+                crate::db::memory_knn_sql(
+                    "SELECT c.id, c.content, c.source, c.source_id, c.title, c.summary, c.url,
                         c.chunk_index, c.last_modified, c.chunk_type, c.language, c.byte_start,
                         c.byte_end, c.semantic_unit, c.memory_type, c.space, c.source_agent,
                         c.confidence, c.confirmed, c.stability, c.supersedes,
@@ -32716,7 +32840,8 @@ impl MemoryDB {
                  FROM vector_top_k('memories_vec_idx', vector32(?1), ?2) AS vt
                  JOIN memories c ON c.rowid = vt.id
                  WHERE c.pending_revision = 0 AND c.space = ?3"
-                    .to_string(),
+                        .to_string(),
+                ),
                 vec![
                     libsql::Value::Text(vec_str.clone()),
                     libsql::Value::Integer(fetch_limit),
@@ -32725,7 +32850,8 @@ impl MemoryDB {
             )
         } else {
             (
-                "SELECT c.id, c.content, c.source, c.source_id, c.title, c.summary, c.url,
+                crate::db::memory_knn_sql(
+                    "SELECT c.id, c.content, c.source, c.source_id, c.title, c.summary, c.url,
                         c.chunk_index, c.last_modified, c.chunk_type, c.language, c.byte_start,
                         c.byte_end, c.semantic_unit, c.memory_type, c.space, c.source_agent,
                         c.confidence, c.confirmed, c.stability, c.supersedes,
@@ -32737,7 +32863,8 @@ impl MemoryDB {
                  FROM vector_top_k('memories_vec_idx', vector32(?1), ?2) AS vt
                  JOIN memories c ON c.rowid = vt.id
                  WHERE c.pending_revision = 0"
-                    .to_string(),
+                        .to_string(),
+                ),
                 vec![
                     libsql::Value::Text(vec_str.clone()),
                     libsql::Value::Integer(fetch_limit),
@@ -32980,7 +33107,7 @@ impl MemoryDB {
         if !self.embedder_ready() {
             return Ok(Vec::new());
         }
-        let embedding = self.get_or_compute_embedding(query)?;
+        let embedding = self.encode_query(query)?;
         self.search_entities_by_embedding(&embedding, limit).await
     }
 
@@ -33619,7 +33746,7 @@ impl MemoryDB {
         if !self.embedder_ready() {
             return Ok(Vec::new());
         }
-        let embedding = self.get_or_compute_embedding(query)?;
+        let embedding = self.encode_query(query)?;
         let vec_str = Self::vec_to_sql(&embedding);
         let fetch_limit = (k.max(1) * 3) as i64;
 
@@ -49075,7 +49202,7 @@ impl MemoryDB {
              AND c.pending_revision = 0 \
              AND (c.source_agent IS NULL OR c.source_agent != 'folder')"
         };
-        let sql = format!(
+        let sql = crate::db::memory_knn_sql(format!(
             "SELECT c.source_id, c.chunk_index, c.content, c.last_modified, c.created_at, \
                     c.content_hash, c.source_agent, \
                     vector_distance_cos(c.embedding, vector32(?1)) AS dist \
@@ -49085,7 +49212,7 @@ impl MemoryDB {
                AND ((?3 IS NULL AND (c.space IS NULL OR c.space = '00000000-0000-4000-8000-000000000001')) OR c.space = ?3) \
                AND c.source_id != ?4 \
              ORDER BY dist ASC"
-        );
+        ));
         let overfetch = (k * 20).max(100) as i64;
         let space_val: libsql::Value = match space {
             Some(s) => s.into(),
@@ -51204,7 +51331,7 @@ impl MemoryDB {
         let reviewed = distillation_row_is_reviewed("m");
         let mut rows = conn
             .query(
-                &format!(
+                &crate::db::memory_knn_sql(format!(
                 "SELECT m.source_id, m.content, m.entity_id, m.space, m.embedding, \
                         p.title, m.source_agent, m.content_hash, \
                         CASE WHEN m.source = 'memory' AND m.chunk_index = 0 \
@@ -51230,7 +51357,7 @@ impl MemoryDB {
                  JOIN memories m ON m.rowid = vt.id \
                  LEFT JOIN entity_page_map epm ON epm.entity_id = m.entity_id \
                  LEFT JOIN pages p ON p.id = epm.page_id AND p.kind = 'entity' AND p.status = 'active'"
-                ),
+                )),
                 libsql::params![vec_str, limit as i64],
             )
             .await
@@ -59738,7 +59865,7 @@ impl MemoryDB {
             return Ok(vec![]);
         }
 
-        let embedding = self.get_or_compute_embedding(query)?;
+        let embedding = self.encode_query(query)?;
         let vec_str = Self::vec_to_sql(&embedding);
         let conn = self.conn.lock().await;
 
