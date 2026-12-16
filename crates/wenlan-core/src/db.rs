@@ -2061,6 +2061,20 @@ const RECOVERY_EMBED_PASS: usize = 32;
 /// call (a page an AI tool is saving) go first between them.
 const EMBED_PASS: usize = 32;
 
+fn embed_pass_size() -> usize {
+    if !cfg!(windows) {
+        return EMBED_PASS;
+    }
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("WENLAN_CUDA_BATCH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| (1..=128).contains(n))
+            .unwrap_or(EMBED_PASS)
+    })
+}
+
 /// A call with at most this many texts is a short call: a page save, a
 /// capture, a search. Recovery passes of [`RECOVERY_EMBED_PASS`] texts are
 /// neither short nor long, so a document never steps aside for them.
@@ -2096,12 +2110,13 @@ fn embed_in_passes<M>(
             self.0.fetch_sub(1, Ordering::AcqRel);
         }
     }
-    let long = texts.len() > EMBED_PASS;
+    let pass_size = embed_pass_size();
+    let long = texts.len() > pass_size;
     let short = texts.len() <= SHORT_EMBED_TEXTS;
     let started = std::time::Instant::now();
     let mut stepped_aside = std::time::Duration::ZERO;
     let mut out = Vec::with_capacity(texts.len());
-    for pass in texts.chunks(EMBED_PASS) {
+    for pass in texts.chunks(pass_size) {
         if long {
             let yielding = std::time::Instant::now();
             while waiters.load(Ordering::Acquire) > 0 && yielding.elapsed() < EMBED_YIELD_LIMIT {
@@ -2354,7 +2369,23 @@ pub(crate) fn init_text_embedding(options: InitOptions) -> anyhow::Result<TextEm
         .unwrap_or_else(|| options.cache_dir.clone());
     let _file_lock = acquire_embedder_init_file_lock(Some(&effective_cache_dir));
     let _guard = EMBEDDER_INIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    TextEmbedding::try_new(options)
+    #[cfg(windows)]
+    let options = {
+        // Registration failures must surface instead of silently rebuilding on CPU.
+        let cuda = ort::ep::CUDA::default()
+            .with_device_id(0)
+            .with_tf32(true)
+            .build()
+            .error_on_failure();
+        options.with_execution_providers(vec![cuda])
+    };
+    let model = TextEmbedding::try_new(options)?;
+    #[cfg(windows)]
+    log::info!(
+        "[embed] CUDA EP registered; device=0, batch={}",
+        embed_pass_size()
+    );
+    Ok(model)
 }
 
 /// The message a user sees when the embedding model cannot be loaded. The raw
@@ -5407,6 +5438,7 @@ pub struct MemoryDB {
     /// (first start offline, or huggingface.co unreachable) and install it
     /// later with [`Self::install_embedder`]; until then writes store no
     /// vector and searches use their keyword channel only.
+    recovery_pool: tokio::sync::OnceCell<Vec<SharedEmbedder>>,
     embedder: std::sync::OnceLock<SharedEmbedder>,
     /// Why the model last failed to load, while `embedder` is empty.
     embedder_load_error: std::sync::Mutex<Option<String>>,
@@ -5586,6 +5618,7 @@ impl MemoryDB {
             lint_freshness,
             page_projection_tracker: crate::page_projection_tracker::PageProjectionTracker::new(),
             derived_artifact_state: crate::derived_artifact_state::DerivedArtifactState::new(),
+            recovery_pool: tokio::sync::OnceCell::new(),
             embedder: std::sync::OnceLock::new(),
             embedder_load_error: std::sync::Mutex::new(None),
             chunker: ChunkingEngine::default(),
@@ -5808,6 +5841,7 @@ impl MemoryDB {
             lint_freshness,
             page_projection_tracker: crate::page_projection_tracker::PageProjectionTracker::new(),
             derived_artifact_state: crate::derived_artifact_state::DerivedArtifactState::new(),
+            recovery_pool: tokio::sync::OnceCell::new(),
             embedder: match embedder {
                 Some(embedder) => {
                     std::sync::OnceLock::from(Arc::new(std::sync::Mutex::new(embedder)))
@@ -5933,6 +5967,7 @@ impl MemoryDB {
             lint_freshness,
             page_projection_tracker: crate::page_projection_tracker::PageProjectionTracker::new(),
             derived_artifact_state: crate::derived_artifact_state::DerivedArtifactState::new(),
+            recovery_pool: tokio::sync::OnceCell::new(),
             embedder: std::sync::OnceLock::from(embedder),
             embedder_load_error: std::sync::Mutex::new(None),
             chunker: build_chunker(db_path),
@@ -26948,6 +26983,13 @@ impl MemoryDB {
             .get()
             .cloned()
             .ok_or_else(embedding_model_unavailable)?;
+        Self::run_embed_lane(embedder, texts).await
+    }
+
+    async fn run_embed_lane(
+        embedder: SharedEmbedder,
+        texts: Vec<String>,
+    ) -> Result<Vec<Vec<f32>>, WenlanError> {
         tokio::task::spawn_blocking(move || {
             embed_in_passes(&embedder, &SHORT_EMBED_WAITERS, &texts, |model, refs| {
                 model
@@ -26973,7 +27015,71 @@ impl MemoryDB {
         let mut order: Vec<usize> = (0..texts.len()).collect();
         order.sort_by_key(|&index| texts[index].len());
         let mut vectors: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
-        for pass in order.chunks(RECOVERY_EMBED_PASS) {
+        let pass_size = if cfg!(windows) {
+            embed_pass_size()
+        } else {
+            RECOVERY_EMBED_PASS
+        };
+        // Independent ORT sessions, not threads waiting on one model mutex.
+        // Interleave similar lengths across lanes and undo the permutation
+        // before a single transaction commits the batch.
+        let lanes = std::env::var("WENLAN_CUDA_LANES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 10);
+        if cfg!(windows)
+            && lanes > 1
+            && texts.len() > pass_size
+            && std::env::var_os("HF_HOME").is_some_and(|v| !v.is_empty())
+        {
+            let pool = self
+                .recovery_pool
+                .get_or_try_init(|| async {
+                    let mut pool = Vec::with_capacity(lanes);
+                    pool.push(
+                        self.embedder
+                            .get()
+                            .cloned()
+                            .ok_or_else(embedding_model_unavailable)?,
+                    );
+                    for _ in 1..lanes {
+                        pool.push(Self::create_shared_embedder().await?);
+                    }
+                    log::warn!(
+                        "[embed] CUDA backfill: {} lanes, batch {}",
+                        lanes,
+                        pass_size
+                    );
+                    Ok::<_, WenlanError>(pool)
+                })
+                .await?;
+            let width = pool.len().min(texts.len().div_ceil(pass_size));
+            let jobs = pool.iter().take(width).enumerate().map(|(offset, lane)| {
+                let inputs = order
+                    .iter()
+                    .skip(offset)
+                    .step_by(width)
+                    .map(|&i| texts[i].clone())
+                    .collect();
+                Self::run_embed_lane(lane.clone(), inputs)
+            });
+            let results = futures::future::join_all(jobs).await;
+            if results.iter().enumerate().all(|(offset, result)| {
+                result
+                    .as_ref()
+                    .is_ok_and(|batch| batch.len() == (order.len() - offset).div_ceil(width))
+            }) {
+                for (offset, batch) in results.into_iter().enumerate() {
+                    for (&i, v) in order.iter().skip(offset).step_by(width).zip(batch?) {
+                        vectors[i] = Some(v);
+                    }
+                }
+                return Ok(vectors);
+            }
+            log::warn!("[embed] retrying incomplete CUDA batch on the primary lane");
+        }
+        for pass in order.chunks(pass_size) {
             let pass_texts = pass.iter().map(|&index| texts[index].clone()).collect();
             match self.generate_embeddings_blocking(pass_texts).await {
                 Ok(pass_vectors) if pass_vectors.len() == pass.len() => {
@@ -27108,7 +27214,7 @@ impl MemoryDB {
                 .query(
                     "SELECT id, COALESCE(source_text, content), space, source, \
                             content, retrieval_cue FROM memories \
-                     WHERE embedding IS NULL AND (?1 IS NULL OR id > ?1) \
+                     WHERE id >= COALESCE(?1, '') AND (?1 IS NULL OR id > ?1) AND embedding IS NULL \
                      ORDER BY id LIMIT ?2",
                     libsql::params![after_id.map(str::to_string), limit],
                 )

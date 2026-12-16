@@ -68,9 +68,10 @@ openidconnect = { version = "4.1", default-features = false, features = ["reqwes
 # wenlan-server doesn't call openssl_sys directly, but the dep needs to land
 # in at least one workspace-member's tree for cargo feature unification to
 # apply the vendored feature to every transitive consumer.
-openssl-sys = { workspace = true }
+# Windows uses Schannel and rustls, not the Unix OpenSSL build.
 
 [target.'cfg(unix)'.dependencies]
+openssl-sys = { workspace = true }
 rustix = { version = "1.1.4", features = ["fs"] }
 
 [build-dependencies]

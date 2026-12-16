@@ -10393,6 +10393,7 @@ dependencies = [
  "log",
  "lopdf",
  "lru",
+ "ort",
  "pdf-extract",
  "proc-macro2",
  "pulldown-cmark",

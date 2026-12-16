@@ -119,6 +119,7 @@ rustix = { version = "1.1.6", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 fastembed = { workspace = true, features = ["ort-load-dynamic"] }
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [target.'cfg(not(windows))'.dependencies]
@@ -130,7 +131,7 @@ fastembed = { workspace = true, features = ["ort-download-binaries-native-tls"] 
 llama-cpp-2 = { version = "0.1", features = ["metal", "sampler"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-llama-cpp-2 = { version = "0.1", features = ["vulkan", "sampler"] }
+llama-cpp-2 = { version = "0.1", features = ["cuda", "sampler"] }
 
 [target.'cfg(all(not(target_os = "macos"), not(target_os = "windows")))'.dependencies]
 llama-cpp-2 = { version = "0.1", features = ["sampler"] }

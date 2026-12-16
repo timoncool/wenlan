@@ -890,6 +890,7 @@ impl MemoryDB {
             lint_freshness,
             page_projection_tracker: crate::page_projection_tracker::PageProjectionTracker::new(),
             derived_artifact_state: crate::derived_artifact_state::DerivedArtifactState::new(),
+            recovery_pool: tokio::sync::OnceCell::new(),
             embedder: std::sync::OnceLock::new(),
             embedder_load_error: std::sync::Mutex::new(None),
             chunker: super::ChunkingEngine::default(),

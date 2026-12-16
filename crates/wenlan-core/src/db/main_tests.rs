@@ -503,6 +503,7 @@ async fn test_db_fixture(
         lint_freshness,
         page_projection_tracker: crate::page_projection_tracker::PageProjectionTracker::new(),
         derived_artifact_state: crate::derived_artifact_state::DerivedArtifactState::new(),
+        recovery_pool: tokio::sync::OnceCell::new(),
         embedder: std::sync::OnceLock::from(shared_embedder()),
         embedder_load_error: std::sync::Mutex::new(None),
         // Token-aware chunker matching production; falls back to char-based
@@ -46209,6 +46210,7 @@ async fn startup_reconciles_v79_observations_without_source_memory_id() {
         lint_freshness,
         page_projection_tracker: crate::page_projection_tracker::PageProjectionTracker::new(),
         derived_artifact_state: crate::derived_artifact_state::DerivedArtifactState::new(),
+        recovery_pool: tokio::sync::OnceCell::new(),
         embedder: std::sync::OnceLock::new(),
         embedder_load_error: std::sync::Mutex::new(None),
         chunker: ChunkingEngine::default(),
