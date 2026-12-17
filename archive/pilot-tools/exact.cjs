@@ -7,7 +7,7 @@ const group=groups.includes(args[0])?args.shift():null;
 const words=args.join(' ').trim().split(/\s+/).filter(w=>/[\p{L}\p{N}]/u.test(w));
 if (!words.length) {console.error('exact.cmd [dialogs|agents|work|drafts|extra|projects] <words>');process.exit(1)}
 const expr=words.map(w=>'"'+w.replaceAll('"','""')+'"').join(' AND ');
-const db=new DatabaseSync(path.join(__dirname,'library','memorydb','origin_memory.db'),{readOnly:true,timeout:10000});
+const db=new DatabaseSync(path.join(__dirname,'studios-giga','memorydb','origin_memory.db'),{readOnly:true,timeout:10000});
 try {
  const rows=db.prepare(`SELECT m.source_id, m.chunk_index,
  snippet(memories_fts,0,'[',']','…',38) AS excerpt

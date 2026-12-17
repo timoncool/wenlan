@@ -3,7 +3,7 @@ from collections import Counter
 import json,sqlite3,hashlib
 b=Path('F:/AI/Wenlan')
 s=b/'studios'
-db=sqlite3.connect((b/'library/memorydb/origin_memory.db').as_uri()+'?mode=ro',uri=True,timeout=15)
+db=sqlite3.connect((b/'studios-giga/memorydb/origin_memory.db').as_uri()+'?mode=ro',uri=True,timeout=15)
 registered={Path(p):h for p,h in db.execute("select file_path,content_hash from source_sync_state where source_id='obsidian-studios'")}
 indexed=Counter()
 for p,n in db.execute("select source_id,count(*) from memories where source_id like 'obsidian-studios::%' group by source_id"):

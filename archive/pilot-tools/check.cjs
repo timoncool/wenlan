@@ -1,6 +1,6 @@
 const {DatabaseSync}=require('node:sqlite');
 const path=require('node:path');
-const db=new DatabaseSync(path.join(__dirname,'library','memorydb','origin_memory.db'),{readOnly:true,timeout:20000});
+const db=new DatabaseSync(path.join(__dirname,'studios-giga','memorydb','origin_memory.db'),{readOnly:true,timeout:20000});
 try{
  const stats=db.prepare('SELECT count(*) AS total, count(embedding) AS done FROM memories').get();
  console.log('Смысловой индекс: '+stats.done+' / '+stats.total+' ('+(100*stats.done/stats.total).toFixed(2)+'%)');

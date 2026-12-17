@@ -1,0 +1,7 @@
+[package]
+name = "transcript_smoke"
+version = "0.0.1"
+edition = "2024"
+[dependencies]
+txcript = { version = "=0.14.4", default-features = false }
+[workspace]
