@@ -232,6 +232,14 @@ async fn sync_obsidian_source_locked(
     inline_embed_notes: usize,
 ) -> Result<SyncStatsResponse, ServerError> {
     let id = source.id.clone();
+    // Only opt-in local archives: a CSV row, symbol or benchmark can be
+    // meaningful without five prose words. Retain secret/noise filtering.
+    let compact = std::env::var("WENLAN_COMPACT_SOURCE").as_deref() == Ok(id.as_str());
+    let compact_gate = QualityGate::new(wenlan_core::tuning::GateConfig {
+        min_word_count: 0,
+        ..Default::default()
+    });
+    const COMPACT_REV: &str = "compact2:";
 
     // Vault files are frequently cloud "online-only" placeholders: every
     // filesystem call below runs off the runtime so one on-demand download
@@ -276,6 +284,9 @@ async fn sync_obsidian_source_locked(
     let mut gdrive_errors: usize = 0;
     let mut stored_notes: usize = 0;
     let mut deferred_notes: usize = 0;
+    let overlap = std::env::var_os("WENLAN_OVERLAP").is_some();
+    let mut queued_chunks = 0usize;
+    let profiling = std::env::var_os("WENLAN_INGEST_PROFILE").is_some();
     let mut skipped_files: Vec<SkippedFile> = Vec::new();
     let mut note_skipped = |path: &Path, reason: &str| {
         tracing::info!(
@@ -311,6 +322,7 @@ async fn sync_obsidian_source_locked(
     }
 
     for file_path in &md_files {
+        let start = std::time::Instant::now();
         if note_limit.is_some_and(|limit| stored_notes >= limit) {
             // The rest keep their old sync state and are read next time.
             break;
@@ -348,7 +360,7 @@ async fn sync_obsidian_source_locked(
             .unwrap_or(0);
 
         let existing = db.get_sync_state(&id, &file_key).await.ok().flatten();
-        if existing.as_ref().is_some_and(|ss| ss.mtime_ns == mtime_ns)
+        if existing.as_ref().is_some_and(|ss| ss.mtime_ns == mtime_ns && ss.content_hash.starts_with(COMPACT_REV) == compact)
             || gate_rejected_at(&id, &file_key) == Some(mtime_ns)
         {
             skipped += 1;
@@ -372,7 +384,11 @@ async fn sync_obsidian_source_locked(
             };
 
         // Hash check: mtime changed but content didn't, update mtime only.
-        let hash = content_hash(&content);
+        let raw_hash = content_hash(&content);
+        // Migrate previously admitted notes in place. Never overwrite the
+        // existing embeddings or graph anchors for unchanged source ids.
+        let upgrade = compact && existing.as_ref().is_some_and(|ss| ss.content_hash.strip_prefix("compact1:").unwrap_or(&ss.content_hash) == raw_hash);
+        let hash = if compact { format!("{COMPACT_REV}{raw_hash}") } else { raw_hash };
         if existing.as_ref().is_some_and(|ss| ss.content_hash == hash) {
             let _ = db.upsert_sync_state(&id, &file_key, mtime_ns, &hash).await;
             skipped += 1;
@@ -380,7 +396,9 @@ async fn sync_obsidian_source_locked(
         }
 
         let mtime_secs = mtime_ns / 1_000_000_000;
+        let read_us = start.elapsed().as_micros();
         let docs = note_documents(&source.source_type, &id, file_path, &content, mtime_secs);
+        let parsed_us = start.elapsed().as_micros();
         if docs.is_empty() {
             // MOC, empty Logseq page or one of Wenlan's own projected pages:
             // nothing to store,
@@ -400,10 +418,27 @@ async fn sync_obsidian_source_locked(
             continue;
         }
 
-        let filtered: Vec<_> = docs
+        let mut filtered: Vec<_> = docs
             .into_iter()
-            .filter(|d| quality_gate.check_content(&d.content).admitted)
+            .filter(|d| {
+                if compact {
+                    d.content.chars().any(char::is_alphanumeric)
+                        && compact_gate.check_content(&d.content).admitted
+                } else {
+                    quality_gate.check_content(&d.content).admitted
+                }
+            })
             .collect();
+
+        if upgrade {
+            let present: HashSet<_> = note_chunk_ids(&db, &id, &file_key).await?.into_iter().collect();
+            filtered.retain(|d| !present.contains(&d.source_id));
+            if filtered.is_empty() {
+                db.upsert_sync_state(&id, &file_key, mtime_ns, &hash).await?;
+                skipped += 1;
+                continue;
+            }
+        }
 
         // Everything filtered out (pure boilerplate): the earlier text is
         // gone from the note, so its chunks go too, but the note is NOT
@@ -422,7 +457,8 @@ async fn sync_obsidian_source_locked(
 
         let count = filtered.len();
         let keep: HashSet<String> = filtered.iter().map(|d| d.source_id.clone()).collect();
-        let defer_embedding = stored_notes >= inline_embed_notes;
+        let gate_us = start.elapsed().as_micros();
+        let defer_embedding = (overlap && md_files.len() > inline_embed_notes) || stored_notes >= inline_embed_notes;
         let upserted = if defer_embedding {
             db.upsert_documents_without_embeddings(filtered).await
         } else {
@@ -432,10 +468,26 @@ async fn sync_obsidian_source_locked(
             Ok(_) => {
                 ingested += count;
                 stored_notes += 1;
+                let stored_us = start.elapsed().as_micros();
                 deferred_notes += usize::from(defer_embedding);
+                if overlap && defer_embedding {
+                    queued_chunks += count;
+                    if queued_chunks >= 512 {
+                        crate::embedding_backfill::request();
+                        queued_chunks = 0;
+                    }
+                }
                 // Upsert first, then drop the old tail, so the note is never
                 // missing from search in between.
-                let failures = delete_note_chunks_except(&db, &id, &file_key, &keep).await;
+                let failures = if upgrade {
+                    0 // filtered contains only the missing ids, not the full keep set.
+                } else {
+                    delete_note_chunks_except(&db, &id, &file_key, &keep).await
+                };
+                if profiling {
+                    tracing::warn!("[note-us] read={} parse={} gate={} store={} tail={}",read_us,
+                        parsed_us-read_us,gate_us-parsed_us,stored_us-gate_us,start.elapsed().as_micros()-stored_us);
+                }
                 errors += failures;
                 if failures == 0 {
                     let _ = db.upsert_sync_state(&id, &file_key, mtime_ns, &hash).await;

@@ -68,6 +68,7 @@ void normalize(float* dst,const void* src,int bytes){
     float scale=1/std::sqrt(norm);for(int j=0;j<D;j++)dst[j]*=scale;
 }
 struct Flat {
+    bool cards=false;
     cublasHandle_t h=nullptr;
     Buffer<float> matrix,q,scores,local,top;
     Buffer<int> ids,picked;
@@ -77,12 +78,23 @@ struct Flat {
     Id cursor=-1;
     ~Flat(){if(h)cublasDestroy(h);}
     void refresh(sqlite3* db){
+        if(cards && cursor>=0)return;
         Stmt last(db,"SELECT coalesce(max(seq),0) FROM wenlan_flat_log");last.row();
         Id end=sqlite3_column_int64(last.s,0);
         if(cursor==end)return;
         bool reset=cursor<0||cursor>end;
         if(reset){rows.clear();pos.clear();}
-        Stmt st(db,reset?"SELECT rowid,embedding FROM memories WHERE embedding IS NOT NULL":
+        if(reset && !cards && !matrix.cap){
+            Stmt size(db,"SELECT count(*) FROM memories NOT INDEXED");
+            if(size.row()){
+                auto count=sqlite3_column_int64(size.s,0);
+                if(count>0 && count<4000000){
+                    matrix.reserve(((size_t(count)+65535)/65536)*65536*D);
+                    rows.reserve(count);pos.reserve(count);
+                }
+            }
+        }
+        Stmt st(db,cards?"SELECT rowid,vector FROM studio_cards":reset?"SELECT rowid,embedding FROM memories WHERE embedding IS NOT NULL":
             "SELECT d.rid,m.embedding FROM (SELECT DISTINCT rid FROM wenlan_flat_log WHERE seq>?1) d LEFT JOIN memories m ON m.rowid=d.rid");
         if(!reset)sqlite3_bind_int64(st.s,1,cursor);
         std::vector<float> host;
@@ -113,6 +125,70 @@ struct Flat {
             if(host.size()>=4096*D)flush();
         }
         flush();cursor=sqlite3_get_autocommit(db)?end:-1;
+    }
+    // All indexed passages vs batches of entity pages. Return candidate rowids
+    // only. Scope/version and textual evidence are checked by Steep, not here.
+    std::string candidates(sqlite3* db,const char* space,int k){
+        if(!space||k<1||k>128)throw std::runtime_error("invalid candidate request");
+        check(cudaSetDevice(0));if(!h)blas(cublasCreate(&h));
+        refresh(db);
+        const int n=int(rows.size());
+        if(!n)return "[]";
+        k=std::min(k,n);
+        const int pack=std::max(1,std::min(64,67108864/n));
+        Stmt st(db,"SELECT rowid,embedding FROM pages NOT INDEXED WHERE kind='entity' AND status='active' AND space=?1 AND embedding IS NOT NULL ORDER BY rowid");
+        sqlite3_bind_text(st.s,1,space,-1,SQLITE_TRANSIENT);
+        std::vector<float> host(size_t(pack)*D);
+        std::vector<Id> pages(pack);
+        std::vector<int> result(pack*k);
+        std::string json="[";
+        auto seq=thrust::counting_iterator<int>(0);
+        auto env=cuda::std::execution::env{cuda::execution::require(
+            cuda::execution::determinism::not_guaranteed,cuda::execution::tie_break::unspecified,
+            cuda::execution::output_ordering::unsorted)};
+        for(;;){
+            int count=0;
+            while(count<pack && st.row()){
+                pages[count]=sqlite3_column_int64(st.s,0);
+                normalize(host.data()+count*D,sqlite3_column_blob(st.s,1),sqlite3_column_bytes(st.s,1));
+                ++count;
+            }
+            if(!count)break;
+            check(cudaMemcpy(q.reserve(count*D),host.data(),sizeof(float)*count*D,cudaMemcpyHostToDevice));
+            float a=1,z=0;
+            blas(cublasSgemm(h,CUBLAS_OP_T,CUBLAS_OP_N,n,count,D,&a,matrix.p,D,q.p,D,&z,scores.reserve(size_t(count)*n),n));
+            top.reserve(count*k);picked.reserve(count*k);
+            int blocks=n/TILE,tail=n%TILE,len=blocks*k+tail;
+            local.reserve(count*len);ids.reserve(count*len);
+            auto dispatch=[&](auto call){
+                size_t bytes=0;check(call(nullptr,bytes));scratch.reserve(std::max<size_t>(1,bytes));
+                check(call(scratch.p,bytes));
+            };
+            for(int i=0;i<count;++i){
+                float* col=scores.p+i*n;
+                float* vals=local.p+i*len;
+                int* indices=ids.p+i*len;
+                if(blocks)dispatch([&](void* tmp,size_t& size){
+                    return cub::DeviceBatchedTopK::MaxPairs(tmp,size,segments(col,TILE),segments(vals,k),
+                        segments(seq,TILE),segments(indices,k),cuda::args::constant<TILE>{},
+                        cuda::args::immediate{k,cuda::args::bounds<1,128>()},blocks,env);
+                });
+                if(tail){
+                    check(cudaMemcpyAsync(vals+blocks*k,col+blocks*TILE,tail*sizeof(float),cudaMemcpyDeviceToDevice));
+                    thrust::sequence(thrust::device,indices+blocks*k,indices+len,blocks*TILE);
+                }
+                dispatch([&](void* tmp,size_t& size){
+                    return cub::DeviceTopK::MaxPairs(tmp,size,vals,top.p+i*k,indices,picked.p+i*k,len,k,env);
+                });
+            }
+            check(cudaMemcpy(result.data(),picked.p,sizeof(int)*count*k,cudaMemcpyDeviceToHost));
+            for(int i=0;i<count*k;i++){
+                if(json.size()>1)json+=",";
+                json+="["+std::to_string(pages[i/k])+","+std::to_string(rows.at(result[i]))+"]";
+            }
+            if(count<pack)break;
+        }
+        return json+"]";
     }
     std::string search(sqlite3* db,sqlite3_value* arg,int k){
         check(cudaSetDevice(0));if(!h)blas(cublasCreate(&h));
@@ -173,6 +249,21 @@ void knn(sqlite3_context* ctx,int,sqlite3_value** args){
 }
 extern "C" __declspec(dllexport) int sqlite3_extension_init(sqlite3* db,char**,const sqlite3_api_routines* api){
     SQLITE_EXTENSION_INIT2(api);
-    return sqlite3_create_function_v2(db,"wenlan_knn",2,SQLITE_UTF8|SQLITE_DIRECTONLY,new Flat,
+    auto cards=new Flat;
+    cards->cards=true;
+    int rc=sqlite3_create_function_v2(db,"wenlan_cards",2,SQLITE_UTF8|SQLITE_DIRECTONLY,cards,
+        knn,nullptr,nullptr,[](void* ptr){delete static_cast<Flat*>(ptr);});
+    if(rc!=SQLITE_OK)return rc;
+    auto index=new Flat;
+    rc=sqlite3_create_function_v2(db,"wenlan_kg_candidates",2,SQLITE_UTF8|SQLITE_DIRECTONLY,index,
+        [](sqlite3_context* ctx,int,sqlite3_value** args){
+            auto f=static_cast<Flat*>(sqlite3_user_data(ctx));
+            try{
+                auto json=f->candidates(sqlite3_context_db_handle(ctx),reinterpret_cast<const char*>(sqlite3_value_text(args[0])),sqlite3_value_int(args[1]));
+                sqlite3_result_text(ctx,json.c_str(),-1,SQLITE_TRANSIENT);
+            }catch(const std::exception& e){f->cursor=-1;sqlite3_result_error(ctx,e.what(),-1);}
+        },nullptr,nullptr,nullptr);
+    if(rc!=SQLITE_OK){delete index;return rc;}
+    return sqlite3_create_function_v2(db,"wenlan_knn",2,SQLITE_UTF8|SQLITE_DIRECTONLY,index,
         knn,nullptr,nullptr,[](void* ptr){delete static_cast<Flat*>(ptr);});
 }

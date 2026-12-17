@@ -916,7 +916,7 @@ pub fn process_citation_output(
     process_with_chunks(body, sources, &MemoryChunks::new())
 }
 
-fn process_with_chunks(
+pub(crate) fn process_with_chunks(
     body: &str,
     sources: &[NumberedSource],
     chunks: &MemoryChunks,
@@ -4890,3 +4890,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "preview_support.rs"]
+mod preview_support;

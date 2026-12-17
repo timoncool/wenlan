@@ -220,6 +220,22 @@ impl MemoryDB {
         Ok(out)
     }
 
+    /// Unordered prefix for a lower-bound test, never a substitute for the full list.
+    pub(crate) async fn sample_unpaged_rows(&self) -> Result<Vec<UnpagedRow>, WenlanError> {
+        let sql = format!(
+            "SELECT {} FROM memories m WHERE {} LIMIT 512",
+            unpaged_columns(1),
+            unpaged_where("?1")
+        );
+        let conn = self.conn.lock().await;
+        let legacy = legacy_questions(&conn).await?;
+        let mut rows = conn.query(&sql, libsql::params![legacy]).await
+            .map_err(|e| WenlanError::VectorDb(format!("sample_unpaged_rows: {e}")))?;
+        let mut out = Vec::new();
+        read_unpaged_rows(&mut rows, &mut out).await?;
+        Ok(out)
+    }
+
     /// Every memory row no page cites yet, newest first. Only the first
     /// `head_chars` characters of each row's text are read.
     pub(crate) async fn list_unpaged_memory_rows(

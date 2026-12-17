@@ -916,51 +916,57 @@ pub fn project_grounded_relates(
     input: &[ProjectionInputEdge],
     config: ProjectionConfig,
 ) -> ProjectedGraph {
-    let mut node_ids = BTreeSet::new();
-    let mut folded_weights: BTreeMap<(String, String), f64> = BTreeMap::new();
-    let cap = config.parallel_edge_cap_multiplier * config.relates_weight;
-
-    let mut ordered = input.iter().collect::<Vec<_>>();
-    ordered.sort_by(|left, right| left.edge_id.cmp(&right.edge_id));
-
-    for edge in ordered {
-        if edge.src_id == edge.dst_id {
-            continue;
-        }
-        node_ids.insert(edge.src_id.clone());
-        node_ids.insert(edge.dst_id.clone());
-
-        let pair = if edge.src_id < edge.dst_id {
-            (edge.src_id.clone(), edge.dst_id.clone())
-        } else {
-            (edge.dst_id.clone(), edge.src_id.clone())
-        };
-        let weight = folded_weights.entry(pair).or_default();
-        *weight = (*weight + config.relates_weight).min(cap);
+    // All parallel edges have the same weight. Their IDs cannot affect
+    // the sum; keep source direction and evidence in the database, not here.
+    let mut ids = std::collections::HashSet::new();
+    for e in input.iter().filter(|e| e.src_id != e.dst_id) {
+        ids.insert(e.src_id.as_str());
+        ids.insert(e.dst_id.as_str());
     }
-
-    let node_ids = node_ids.into_iter().collect::<Vec<_>>();
+    let mut names: Vec<_> = ids.into_iter().collect();
+    names.sort_unstable();
+    let node_ids: Vec<String> = names.iter().map(|n| n.to_string()).collect();
     let node_order_fingerprint = stable_node_order_fingerprint(&node_ids);
-    let node_indices = node_ids
-        .iter()
-        .enumerate()
-        .map(|(index, id)| (id.as_str(), index))
-        .collect::<BTreeMap<_, _>>();
-    let mut folded_degrees = vec![0usize; node_ids.len()];
-    for (src_id, dst_id) in folded_weights.keys() {
-        folded_degrees[node_indices[&src_id.as_str()]] += 1;
-        folded_degrees[node_indices[&dst_id.as_str()]] += 1;
+    let ix: std::collections::HashMap<_, _> =
+        names.into_iter().enumerate().map(|(i, n)| (n, i)).collect();
+    let pairs = input.iter().filter(|e| e.src_id != e.dst_id).map(|e| {
+        let a = ix[e.src_id.as_str()];
+        let b = ix[e.dst_id.as_str()];
+        (a.min(b), a.max(b))
+    });
+    let mut degrees = vec![0usize; node_ids.len()];
+    let cap = config.parallel_edge_cap_multiplier * config.relates_weight;
+    let mut edges = Vec::new();
+    let mut add = |src: usize, dst: usize, count: usize| {
+        let mut weight = 0.0;
+        for _ in 0..count {
+            weight = (weight + config.relates_weight).min(cap);
+            if weight == cap && config.relates_weight >= 0.0 {
+                break;
+            }
+        }
+        degrees[src] += 1;
+        degrees[dst] += 1;
+        edges.push(ProjectedEdge::new(src, dst, weight));
+    };
+    if node_ids.len() <= u32::MAX as usize {
+        let keys = pairs.map(|(a, b)| ((a as u64) << 32) | b as u64).collect();
+        for (key, count) in fold_pairs(keys) {
+            add((key >> 32) as usize, key as u32 as usize, count);
+        }
+    } else {
+        let mut wide = BTreeMap::new();
+        for pair in pairs {
+            *wide.entry(pair).or_insert(0usize) += 1;
+        }
+        for ((a, b), count) in wide {
+            add(a, b, count);
+        }
     }
-    let edges = folded_weights
-        .into_iter()
-        .map(|((src_id, dst_id), weight)| {
-            let src = node_indices[&src_id.as_str()];
-            let dst = node_indices[&dst_id.as_str()];
-            let src_factor = (config.hub_degree_cap as f64 / folded_degrees[src] as f64).min(1.0);
-            let dst_factor = (config.hub_degree_cap as f64 / folded_degrees[dst] as f64).min(1.0);
-            ProjectedEdge::new(src, dst, weight * src_factor * dst_factor)
-        })
-        .collect::<Vec<_>>();
+    for edge in &mut edges {
+        let factor = |i: usize| (config.hub_degree_cap as f64 / degrees[i] as f64).min(1.0);
+        edge.weight = edge.weight * factor(edge.src) * factor(edge.dst);
+    }
     let mut adjacency = vec![Vec::new(); node_ids.len()];
     let mut weighted_degrees = vec![0.0; node_ids.len()];
     let mut total_edge_weight = 0.0;
@@ -971,9 +977,7 @@ pub fn project_grounded_relates(
         weighted_degrees[edge.dst] += edge.weight;
         total_edge_weight += edge.weight;
     }
-    for neighbors in &mut adjacency {
-        neighbors.sort_by_key(|(node, _)| *node);
-    }
+    // Sorted (low, high) pairs emit lower neighbors first, then higher ones.
 
     ProjectedGraph {
         node_ids,
@@ -1001,4 +1005,77 @@ fn stable_node_order_fingerprint(node_ids: &[String]) -> u64 {
         }
     }
     hash
+}
+
+#[cfg(windows)]
+fn cuda_fold(keys: &[u64]) -> Option<Vec<(u64, usize)>> {
+    use std::{os::windows::ffi::OsStrExt, sync::OnceLock};
+    type Fold = unsafe extern "C" fn(*const u64, i32, *mut u64, *mut i32, *mut i32) -> i32;
+    static FOLD: OnceLock<Option<Fold>> = OnceLock::new();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(
+            path: *const u16,
+            file: *mut std::ffi::c_void,
+            flags: u32,
+        ) -> *mut std::ffi::c_void;
+        fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
+    }
+    let f = (*FOLD.get_or_init(|| {
+        let path = std::env::current_exe()
+            .ok()?
+            .with_file_name("wenlan_fold.dll");
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // Only the application-local module; keep loaded for the lifetime of the process.
+        unsafe {
+            let module = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0x900);
+            if module.is_null() {
+                return None;
+            }
+            let p = GetProcAddress(module, b"wenlan_fold_v1\0".as_ptr());
+            if p.is_null() {
+                return None;
+            }
+            Some(std::mem::transmute::<*mut std::ffi::c_void, Fold>(p))
+        }
+    }))?;
+    let n = i32::try_from(keys.len()).ok()?;
+    let mut pairs = vec![0u64; keys.len()];
+    let mut counts = vec![0i32; keys.len()];
+    let mut used = 0;
+    // All outputs have room for n records. The synchronous ABI retains no host pointers.
+    let rc = unsafe {
+        f(
+            keys.as_ptr(),
+            n,
+            pairs.as_mut_ptr(),
+            counts.as_mut_ptr(),
+            &mut used,
+        )
+    };
+    if rc != 0 || used < 1 || used > n {
+        log::warn!("CUDA fold failed: {rc}");
+        return None;
+    }
+    Some(
+        pairs
+            .into_iter()
+            .zip(counts)
+            .take(used as usize)
+            .map(|(k, c)| (k, c as usize))
+            .collect(),
+    )
+}
+
+fn fold_pairs(mut keys: Vec<u64>) -> Vec<(u64, usize)> {
+    #[cfg(windows)]
+    if keys.len() >= 65536 && std::env::var_os("WENLAN_GIGA").is_some() {
+        if let Some(runs) = cuda_fold(&keys) {
+            return runs;
+        }
+    }
+    keys.sort_unstable();
+    keys.chunk_by(|a, b| a == b)
+        .map(|run| (run[0], run.len()))
+        .collect()
 }

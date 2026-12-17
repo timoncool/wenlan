@@ -107,6 +107,7 @@ pub use activity_counts::{
     StepCount,
 };
 mod citation_sources;
+pub mod wiki_support;
 mod citing_pages;
 pub mod conversations;
 pub mod intake;
@@ -2051,6 +2052,17 @@ pub enum MemoryEmbeddingRecovery {
 
 /// Largest batch one recovery step embeds and writes in one transaction.
 pub const NULL_EMBEDDING_RECOVERY_BATCH: usize = 128;
+type RecoveryRow = (String, Option<String>, Option<String>, String, Option<String>, Option<String>, Option<String>);
+
+/// Bulk mode only changes the transaction size, not CUDA microbatches or durability.
+pub fn recovery_batch_limit() -> usize {
+    if std::env::var_os("WENLAN_GIGA").is_none() { return NULL_EMBEDDING_RECOVERY_BATCH; }
+    std::env::var("WENLAN_COMMIT_ROWS").ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(NULL_EMBEDDING_RECOVERY_BATCH)
+        .clamp(1, 4096)
+}
+
 
 /// How many texts of similar length one model pass embeds during recovery.
 /// The quantized model pads a pass to its longest text, so passes over mixed
@@ -5488,6 +5500,8 @@ pub struct MemoryDB {
     embedder_load_error: std::sync::Mutex<Option<String>>,
     chunker: ChunkingEngine,
     embedding_cache: std::sync::Mutex<EmbeddingCache>,
+    // Exact model inputs only: query normalization would conflate identifiers.
+    entity_vectors: std::sync::Mutex<lru::LruCache<String, Vec<f32>>>,
     pub(crate) community_dirty_nodes:
         std::sync::Mutex<BTreeMap<String, BTreeMap<i64, BTreeSet<String>>>>,
     pub(crate) community_grouping_runtime:
@@ -5667,6 +5681,7 @@ impl MemoryDB {
             embedder_load_error: std::sync::Mutex::new(None),
             chunker: ChunkingEngine::default(),
             embedding_cache: std::sync::Mutex::new(EmbeddingCache::new(200)),
+            entity_vectors: std::sync::Mutex::new(lru::LruCache::new(4096.try_into().unwrap())),
             community_dirty_nodes: std::sync::Mutex::new(BTreeMap::new()),
             community_grouping_runtime: std::sync::Mutex::new(
                 crate::community_grouping::CommunityGroupingRuntime::default(),
@@ -5721,6 +5736,12 @@ impl MemoryDB {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .await
             .map_err(|e| WenlanError::VectorDb(format!("pragma: {}", e)))?;
+        // Only for a disposable staging database. Never change main-database durability.
+        if db_path.join("disposable-benchmark").is_file() {
+            conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=8192;")
+                .await.map_err(|e| WenlanError::VectorDb(format!("benchmark WAL: {e}")))?;
+        }
+
         // DiskANN follows random neighbours during every insert. Keep hot
         // pages in a connection-local cache without weakening durability.
         if let Some(mib) = std::env::var("WENLAN_DB_CACHE_MIB")
@@ -5953,6 +5974,7 @@ impl MemoryDB {
             embedder_load_error: std::sync::Mutex::new(None),
             chunker: build_chunker(db_path),
             embedding_cache: std::sync::Mutex::new(EmbeddingCache::new(200)),
+            entity_vectors: std::sync::Mutex::new(lru::LruCache::new(4096.try_into().unwrap())),
             community_dirty_nodes: std::sync::Mutex::new(BTreeMap::new()),
             community_grouping_runtime: std::sync::Mutex::new(
                 crate::community_grouping::CommunityGroupingRuntime::default(),
@@ -6074,6 +6096,7 @@ impl MemoryDB {
             embedder_load_error: std::sync::Mutex::new(None),
             chunker: build_chunker(db_path),
             embedding_cache: std::sync::Mutex::new(EmbeddingCache::new(200)),
+            entity_vectors: std::sync::Mutex::new(lru::LruCache::new(4096.try_into().unwrap())),
             community_dirty_nodes: std::sync::Mutex::new(BTreeMap::new()),
             community_grouping_runtime: std::sync::Mutex::new(
                 crate::community_grouping::CommunityGroupingRuntime::default(),
@@ -6174,7 +6197,11 @@ impl MemoryDB {
     /// Apply incremental migrations based on PRAGMA user_version.
     /// Idempotent: checks column existence before ALTER TABLE.
     pub async fn run_migrations(&self, emitter: &dyn EventEmitter) -> Result<(), WenlanError> {
-        self.run_migrations_up_to(emitter, i64::MAX).await
+        self.run_migrations_up_to(emitter, i64::MAX).await?;
+        // Old databases only acquire supersede_mode during migrations.
+        self.conn.lock().await.execute("CREATE INDEX IF NOT EXISTS wenlan_live_archive_v1 ON memories(source,space,supersedes) WHERE source='memory' AND pending_revision=0 AND supersede_mode='archive' AND supersedes IS NOT NULL", ()).await
+            .map_err(|e| WenlanError::VectorDb(format!("archive lookup index: {e}")))?;
+        Ok(())
     }
 
     /// [`Self::run_migrations`] with a stopping point: the chain runs in
@@ -27319,9 +27346,9 @@ impl MemoryDB {
         batch_size: usize,
     ) -> Result<NullEmbeddingBatch, WenlanError> {
         let started = std::time::Instant::now();
-        let limit = batch_size.clamp(1, NULL_EMBEDDING_RECOVERY_BATCH) as i64;
+        let limit = batch_size.clamp(1, recovery_batch_limit()) as i64;
         // (id, embedded text read back, space, embedding input)
-        let batch: Vec<(String, Option<String>, Option<String>, String)> = {
+        let batch: Vec<RecoveryRow> = {
             let conn = self.conn.lock().await;
             let mut rows = conn
                 .query(
@@ -27357,27 +27384,65 @@ impl MemoryDB {
                         content.as_deref().unwrap_or_default(),
                     )
                 } else {
-                    content.unwrap_or_default()
+                    content.clone().unwrap_or_default()
                 };
-                batch.push((id, text, space, input));
+                batch.push((id, text, space, input, content, cue, source));
             }
             batch
         };
-        let Some(next_cursor) = batch.last().map(|(id, _, _, _)| id.clone()) else {
+        let Some(next_cursor) = batch.last().map(|(id, ..)| id.clone()) else {
             return Ok(NullEmbeddingBatch::default());
         };
 
         let read_time = started.elapsed();
-        let texts: Vec<String> = batch.iter().map(|(_, _, _, input)| input.clone()).collect();
+        let width = std::env::var("WENLAN_DOUBLE_BUFFER").ok()
+            .and_then(|n| n.parse::<usize>().ok()).unwrap_or(batch.len()).clamp(1, batch.len());
+        let mut chunks = batch.chunks(width);
+        let mut active = chunks.next().expect("nonempty after next_cursor");
+        let mut prepared = self.prepare_recovery_window(active).await?;
+        let (mut recovered, mut skipped) = (0usize, 0usize);
+        let mut read_time = read_time;
+        for next in chunks {
+            // Poll the producer first. run_embed_lane submits its work to the blocking
+            // pool before libsql can block this task. No detached writes on shutdown.
+            let (pending, committed) = futures::future::join(
+                self.prepare_recovery_window(next),
+                self.commit_recovery_window(active, prepared, read_time),
+            ).await;
+            let (ok, missed) = committed?;
+            recovered += ok;
+            skipped += missed;
+            prepared = pending?;
+            active = next;
+            read_time = std::time::Duration::ZERO;
+        }
+        let (ok, missed) = self.commit_recovery_window(active, prepared, read_time).await?;
+        Ok(NullEmbeddingBatch {
+            recovered: recovered + ok,
+            skipped: skipped + missed,
+            next_cursor: Some(next_cursor),
+        })
+    }
+
+    async fn prepare_recovery_window(&self, batch: &[RecoveryRow])
+        -> Result<(Vec<Option<Vec<f32>>>, std::time::Duration), WenlanError> {
+        let start = std::time::Instant::now();
+        let vectors = self.generate_embeddings_by_length(batch.iter().map(|r| r.3.clone()).collect()).await?;
+        Ok((vectors, start.elapsed()))
+    }
+
+    async fn commit_recovery_window(&self, batch: &[RecoveryRow],
+        prepared: (Vec<Option<Vec<f32>>>, std::time::Duration),
+        read_time: std::time::Duration) -> Result<(usize, usize), WenlanError> {
         #[allow(unused_mut)]
-        let mut embeddings = self.generate_embeddings_by_length(texts).await?;
+        let (mut embeddings, inference_time) = prepared;
         #[cfg(test)]
         let fault = take_null_embed_recovery_fault();
         #[cfg(test)]
         if let Some(keep) = fault.and_then(|fault| fault.keep_vectors) {
             embeddings.truncate(keep);
         }
-        let inference_end = started.elapsed();
+        let commit_start = std::time::Instant::now();
         let embedded = embeddings.iter().flatten().count();
         if embedded < batch.len() {
             log::warn!(
@@ -27394,30 +27459,40 @@ impl MemoryDB {
                 .await
                 .expect("stage a concurrent memory change");
         }
+        let binary = std::env::var_os("WENLAN_BINARY_BACKFILL").is_some()
+            && std::env::var_os("WENLAN_GIGA").is_some();
+        // libSQL F32_BLOB is a packed little-endian f32 array. Avoid decimal round trips.
+        let value = if binary { "?1" } else { "vector32(?1)" };
+        let stmt = conn.prepare(&format!(
+            "UPDATE memories SET embedding = {value} WHERE id = ?2 AND embedding IS NULL
+             AND COALESCE(source_text, content) IS ?3 AND space IS ?4
+             AND content IS ?5 AND retrieval_cue IS ?6 AND source IS ?7"
+        )).await.map_err(|e| WenlanError::VectorDb(format!("prepare backfill: {e}")))?;
         conn.execute("BEGIN", ())
             .await
             .map_err(|e| WenlanError::VectorDb(format!("null embed recovery begin: {e}")))?;
         let mut recovered = 0usize;
         let mut skipped = 0usize;
-        for (idx, (id, text, space, _)) in batch.iter().enumerate() {
+        for (idx, (id, text, space, _, content, cue, source)) in batch.iter().enumerate() {
             let Some(Some(embedding)) = embeddings.get(idx) else {
                 skipped += 1;
                 continue;
             };
-            match conn
-                .execute(
-                    "UPDATE memories SET embedding = vector32(?1) \
-                     WHERE id = ?2 AND embedding IS NULL \
-                       AND COALESCE(source_text, content) IS ?3 AND space IS ?4",
-                    libsql::params![
-                        Self::vec_to_sql(embedding),
-                        id.clone(),
-                        text.clone(),
-                        space.clone()
-                    ],
-                )
-                .await
-            {
+            let value = if binary {
+                if embedding.len() != 1024 || !embedding.iter().all(|x| x.is_finite()) {
+                    skipped += 1;
+                    log::warn!("[memory_db] invalid Giga vector for {id}");
+                    continue;
+                }
+                libsql::Value::Blob(embedding.iter().flat_map(|x| x.to_le_bytes()).collect())
+            } else {
+                libsql::Value::Text(Self::vec_to_sql(embedding))
+            };
+            stmt.reset();
+            match stmt.execute(libsql::params![
+                value, id.clone(), text.clone(), space.clone(),
+                content.clone(), cue.clone(), source.clone()
+            ]).await {
                 Ok(0) => skipped += 1,
                 Ok(_) => recovered += 1,
                 Err(e) => {
@@ -27440,15 +27515,11 @@ impl MemoryDB {
             log::warn!(
                 "[embed] rows={recovered} read_us={} inference_us={} commit_us={}",
                 read_time.as_micros(),
-                (inference_end - read_time).as_micros(),
-                (started.elapsed() - inference_end).as_micros()
+                inference_time.as_micros(),
+                commit_start.elapsed().as_micros()
             );
         }
-        Ok(NullEmbeddingBatch {
-            recovered,
-            skipped,
-            next_cursor: Some(next_cursor),
-        })
+        Ok((recovered, skipped))
     }
 
     // ==================== document_tags ====================
@@ -28587,6 +28658,11 @@ impl MemoryDB {
         create_only: bool,
         defer_embeddings: bool,
     ) -> Result<Option<usize>, WenlanError> {
+        let profiling = std::env::var_os("WENLAN_INGEST_PROFILE").is_some();
+        let bulk = defer_embeddings && std::env::var_os("WENLAN_BULK_INSERT").is_some()
+            && docs.iter().all(|d| d.source == "memory" && d.source_agent.as_deref() == Some("obsidian"));
+        let timer = std::time::Instant::now();
+        let mut stage = [0_u128; 6];
         if docs.is_empty() {
             return Ok(Some(0));
         }
@@ -28969,12 +29045,14 @@ impl MemoryDB {
             )));
         }
 
+        stage[0] = timer.elapsed().as_micros();
         let conn = self.conn.lock().await;
         // Wrap deletes + inserts in a transaction for atomicity and performance
         conn.execute("BEGIN", ())
             .await
             .map_err(|e| WenlanError::VectorDb(format!("begin transaction: {}", e)))?;
 
+        stage[1] = timer.elapsed().as_micros();
         let total = memory_rows.len();
         let transaction_result: Result<bool, WenlanError> = async {
             if let Some((page_id, expected_version, fence)) = page_fence {
@@ -29116,7 +29194,25 @@ impl MemoryDB {
                 .collect();
             let mut ambiguous_replacement_spaces: HashSet<(String, String)> = HashSet::new();
             let mut changed_page_sources: HashSet<String> = HashSet::new();
+            // Probe the whole import unit under the same transaction. Only bypass
+            // replacement work if both parent rows and orphan children are absent.
+            let fresh = if bulk && source_ids_to_delete.iter().all(|(kind,_)| kind == "memory") {
+                let ids: Vec<_> = source_ids_to_delete.iter().map(|(_, id)| id.as_str()).collect();
+                let keys = serde_json::to_string(&ids).map_err(|e| WenlanError::VectorDb(e.to_string()))?;
+                let mut probe = conn.query(
+                    "SELECT 1 FROM json_each(?1) AS j WHERE EXISTS (
+                        SELECT 1 FROM memories m WHERE m.source='memory' AND m.source_id=j.value
+                     ) OR EXISTS (
+                        SELECT 1 FROM child_vectors c WHERE c.parent_kind='memory' AND c.parent_id=j.value
+                     ) LIMIT 1", libsql::params![keys]).await
+                    .map_err(|e| WenlanError::VectorDb(format!("fresh probe: {e}")))?;
+                probe.next().await.map_err(|e| WenlanError::VectorDb(e.to_string()))?.is_none()
+            } else { false };
             for (source, source_id) in &source_ids_to_delete {
+                if fresh {
+                    replacement_versions.insert((source.clone(), source_id.clone()), 1);
+                    continue;
+                }
                 let mut rows = conn
                     .query(
                         Self::REPLACEMENT_SOURCE_SQL,
@@ -29229,6 +29325,7 @@ impl MemoryDB {
                     )));
                 }
             }
+            stage[2] = timer.elapsed().as_micros();
             let replaced_sources: Vec<(String, String)> = source_ids_to_delete
                 .iter()
                 .filter(|(source, _)| source != "episode")
@@ -29238,6 +29335,7 @@ impl MemoryDB {
 
             // Delete existing rows for these source_ids
             for (source, source_id) in &source_ids_to_delete {
+                if fresh { break; }
                 if source == "memory" && changed_page_sources.contains(source_id) {
                     self.invalidate_memory_entity_projection_in_transaction(&conn, source_id)
                         .await
@@ -29275,6 +29373,24 @@ impl MemoryDB {
                     .map(|row| row.source_id.clone()),
             );
 
+            stage[3] = timer.elapsed().as_micros();
+            let insert_sql = "INSERT INTO memories (id, content, source, source_id, title, summary, url,
+                    chunk_index, last_modified, chunk_type, language, byte_start, byte_end,
+                    semantic_unit, memory_type, space, source_agent, confidence, confirmed,
+                    stability, supersedes, pending_revision, word_count,
+                    entity_id, enrichment_status, quality, is_recap, supersede_mode,
+                    structured_fields, retrieval_cue, source_text,
+                    embedding, created_at, importance, episode_of, content_hash, version,
+                    origin_class, authored_content, is_open_question)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+                    ?24, ?25, ?26, ?27, ?28,
+                    ?29, ?30, ?31,
+                    CASE WHEN ?32 IS NULL THEN NULL ELSE vector32(?32) END,
+                    ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40)";
+            let prepared = if bulk && total > 1 {
+                Some(conn.prepare(insert_sql).await.map_err(|e| WenlanError::VectorDb(e.to_string()))?)
+            } else { None };
             // Insert new memory rows with proper NULL handling for optional fields
             for (mut row, embedding) in memory_rows.into_iter().zip(embeddings.iter()) {
                 row.is_open_question |=
@@ -29397,22 +29513,7 @@ impl MemoryDB {
                 let authored_content = if row.source == "memory" && row.chunk_index == 0 {
                     authored_bodies.get(&row.source_id).cloned()
                 } else { None };
-                conn.execute(
-                    "INSERT INTO memories (id, content, source, source_id, title, summary, url,
-                    chunk_index, last_modified, chunk_type, language, byte_start, byte_end,
-                    semantic_unit, memory_type, space, source_agent, confidence, confirmed,
-                    stability, supersedes, pending_revision, word_count,
-                    entity_id, enrichment_status, quality, is_recap, supersede_mode,
-                    structured_fields, retrieval_cue, source_text,
-                    embedding, created_at, importance, episode_of, content_hash, version,
-                    origin_class, authored_content, is_open_question)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                    ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
-                    ?24, ?25, ?26, ?27, ?28,
-                    ?29, ?30, ?31,
-                    CASE WHEN ?32 IS NULL THEN NULL ELSE vector32(?32) END,
-                    ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40)",
-                    libsql::params![
+                let params = libsql::params![
                         row.id,
                         row.content,
                         row.source,
@@ -29453,12 +29554,15 @@ impl MemoryDB {
                         row.origin_class,
                         authored_content,
                         if row.is_open_question { 1 } else { 0 }
-                    ],
-                )
-                .await
+                    ];
+                match prepared.as_ref() {
+                    Some(stmt) => { stmt.reset(); stmt.execute(params).await.map(|n| n as u64) }
+                    None => conn.execute(insert_sql, params).await,
+                }
                 .map_err(|e| WenlanError::VectorDb(format!("insert memory: {}", e)))?;
             }
 
+            stage[4] = timer.elapsed().as_micros();
             if let Some(origin) = enrichment_origin {
                 for source_id in &origin_source_ids {
                     conn.execute(
@@ -29587,6 +29691,7 @@ impl MemoryDB {
             }
         }
 
+        stage[5] = timer.elapsed().as_micros();
         let __commit = conn.execute("COMMIT", ()).await;
         if let Err(error) = __commit {
             if let Err(rollback_error) = conn.execute("ROLLBACK", ()).await {
@@ -29599,6 +29704,11 @@ impl MemoryDB {
             )));
         }
 
+        if profiling {
+            log::warn!("[ingest-us] rows={} prep={} lock={} select={} delete={} insert={} other={} commit={}",
+                total,stage[0],stage[1]-stage[0],stage[2]-stage[1],stage[3]-stage[2],
+                stage[4]-stage[3],stage[5]-stage[4],timer.elapsed().as_micros()-stage[5]);
+        }
         log::info!("[memory_db] upserted {} memories", total);
         Ok(Some(total))
     }
@@ -30037,6 +30147,8 @@ impl MemoryDB {
         );
 
         // --- Vector search (skipped while no model is loaded) ---
+        // Only opt-in global search reads the additional source-level index.
+        let mut source_hits: Vec<SearchResult> = Vec::new();
         let mut vector_results: Vec<SearchResult> = Vec::new();
         if let Some(vec_str) = query_vector {
             // Renumber placeholders: ?1 = vector, ?2 = limit, ?3.. = filters
@@ -30094,6 +30206,24 @@ impl MemoryDB {
             ];
             params.extend(filter_values.clone());
 
+            if matches!(scope, ReadScope::Global) && flat_enabled()
+                && std::env::var("WENLAN_SOURCE_CARDS").as_deref()==Ok("1") && limit>0 {
+                let card_projection=projection.replace("c.content,", "sc.excerpt,")
+                    .replace("c.embedding,", "sc.vector,");
+                let cards=format!("{card_projection}
+                    FROM json_each(wenlan_cards(vector32(?1),?2)) AS vt
+                    JOIN studio_cards sc ON sc.rowid=vt.value
+                    JOIN memories c ON c.rowid=sc.rowid AND c.id=sc.mid AND c.content=sc.original
+                    WHERE c.source='memory' AND c.source_id=sc.sid {supersedes_exclusion} {vec_filter}
+                    ORDER BY CAST(vt.key AS INTEGER)");
+                match conn.query(&cards,params.clone()).await {
+                    Ok(mut rows)=>while let Some(row)=rows.next().await.map_err(|e|WenlanError::VectorDb(e.to_string()))? {
+                        let dist:f64=row.get(30).unwrap_or(1.0);
+                        if let Ok(hit)=Self::row_to_search_result(&row,dist as f32){source_hits.push(hit);}
+                    },
+                    Err(e)=>log::warn!("source card search failed: {e}"),
+                }
+            }
             match conn.query(&sql, params).await {
                 Ok(mut rows) => loop {
                     let row = match rows.next().await {
@@ -30664,6 +30794,29 @@ impl MemoryDB {
             "[memory_db] timing: db_queries={}ms",
             t_lock.elapsed().as_millis()
         );
+        if !source_hits.is_empty() && !final_results.is_empty() {
+            // Maintain the hybrid channel for questions about past conversations;
+            // interleave independent sources rather than duplicate sections.
+            let mut keys=HashSet::new();
+            let mut bodies=HashSet::new();
+            let mut merged=Vec::with_capacity(final_results.len());
+            let first=final_results[0].score;
+            let mut a=final_results.into_iter();
+            let mut b=source_hits.into_iter();
+            for slot in 0..limit {
+                let source_first=slot%2==1 && slot<10;
+                loop {
+                    let pick=if source_first {b.next().or_else(||a.next())} else {a.next().or_else(||b.next())};
+                    let Some(mut hit)=pick else {break};
+                    let doc=hit.source_id.rsplit_once("::").map(|x|x.0).unwrap_or(&hit.source_id).to_owned();
+                    if !keys.insert(doc) || !bodies.insert(hit.content.trim().to_owned()){continue;}
+                    hit.score=first/(1.0+merged.len() as f32/20.0);
+                    merged.push(hit);
+                    break;
+                }
+            }
+            final_results=merged;
+        }
         final_results.truncate(limit);
 
         // Preserve raw scores before normalization (for absolute relevance gating).
@@ -33111,6 +33264,28 @@ impl MemoryDB {
         self.search_entities_by_embedding(&embedding, limit).await
     }
 
+
+    /// Candidate retrieval only. Never persist similarity as a fact. The
+    /// ordinary scoped Steep planner rechecks every returned source.
+    pub async fn kg_bulk_sources(&self, scope: &crate::read_scope::ReadScope) -> Result<Vec<String>, WenlanError> {
+        let conn = self.conn.lock().await;
+        let err = |e: libsql::Error| WenlanError::VectorDb(format!("bulk KG: {e}"));
+        let mut spaces = conn.query("SELECT DISTINCT space FROM pages NOT INDEXED WHERE kind='entity' AND status='active' AND embedding IS NOT NULL AND space IS NOT NULL", ()).await.map_err(err)?;
+        let mut result = std::collections::BTreeSet::new();
+        while let Some(row) = spaces.next().await.map_err(err)? {
+            let space = row.get::<String>(0).map_err(err)?;
+            if !scope.matches(Some(&space)) { continue; }
+            let mut rows = conn.query(
+                "SELECT DISTINCT m.id FROM json_each(wenlan_kg_candidates(?1,16)) j
+                 CROSS JOIN memories m ON m.rowid=json_extract(j.value,'$[1]')
+                 WHERE m.space=?1 AND m.embedding IS NOT NULL AND coalesce(m.needs_reembed,0)=0",
+                libsql::params![space]).await.map_err(err)?;
+            while let Some(source)=rows.next().await.map_err(err)? {
+                result.insert(source.get::<String>(0).map_err(err)?);
+            }
+        }
+        Ok(result.into_iter().collect())
+    }
     async fn search_entities_by_embedding(
         &self,
         embedding: &[f32],
@@ -38578,6 +38753,36 @@ impl MemoryDB {
 
         let _resolution_guard = self.entity_resolution_lock.lock().await;
         let name_lower = name.to_lowercase();
+        // Structured import: similar version strings, ticket numbers and
+        // backend IDs are distinct. Preserve intentional aliases; never
+        // submit structured IDs to the fuzzy cascade.
+        if source_agent == Some("wenlan-catalog-exact") {
+            if let Some(id) = self.resolve_entity_by_alias(&name_lower).await? {
+                let detail = self.get_entity_detail(&id).await?;
+                if detail.entity.name.to_lowercase() != name_lower {
+                    return Err(WenlanError::Validation(format!("explicit alias conflict: {name}")));
+                }
+                return Ok((id,false));
+            }
+            if let Some(e) = self.search_entities_by_name(name).await?.first() {
+                return Ok((e.id.clone(),false));
+            }
+            let old = {
+                let conn = self.conn.lock().await;
+                let mut rows = conn.query("SELECT entity_id FROM entity_alias_sources WHERE alias=?1 AND source='auto'",libsql::params![name_lower.clone()]).await.map_err(|e| WenlanError::VectorDb(e.to_string()))?;
+                let mut ids = Vec::<String>::new();
+                while let Some(row) = rows.next().await.map_err(|e| WenlanError::VectorDb(e.to_string()))? {
+                    ids.push(row.get(0).map_err(|e| WenlanError::VectorDb(e.to_string()))?);
+                }
+                ids
+            };
+            let id = self.store_entity(name,entity_type,space,source_agent,confidence).await?;
+            for other in old {
+                if other!=id { self.detach_entity_alias(&other,&name_lower).await?; }
+            }
+            return Ok((id,true));
+        }
+
 
         // Step 1: alias lookup (exact, case-insensitive).
         if let Some(id) = self.resolve_entity_by_alias(&name_lower).await? {
@@ -43120,14 +43325,28 @@ impl MemoryDB {
             }
         }
 
-        // Embedding is CPU work and must not hold the SQLite connection lock.
-        // Batch it once for the selected memory instead of once per entity.
-        let entity_names: Vec<String> = entities
-            .iter()
-            .map(|(_, name, _, _)| name.clone())
-            .collect();
-        let embeddings = if entity_names.is_empty() {
-            Vec::new()
+        // Already unique within this source. Reuse across sources too, without
+        // holding either the database or cache lock while awaiting the GPU.
+        let entity_names: Vec<String> = entities.iter().map(|e| e.1.clone()).collect();
+        let embeddings = if std::env::var_os("WENLAN_GIGA").is_some() {
+            let mut slots: Vec<_> = {
+                let mut cache = self.entity_vectors.lock().unwrap();
+                entity_names.iter().map(|name| cache.get(name).cloned()).collect()
+            };
+            let missing: Vec<_> = slots.iter().enumerate()
+                .filter_map(|(i, v)| v.is_none().then_some(i)).collect();
+            let fresh = self.generate_embeddings_blocking(
+                missing.iter().map(|&i| entity_names[i].clone()).collect()
+            ).await?;
+            if fresh.len() != missing.len() {
+                return Err(WenlanError::VectorDb("incomplete entity embedding batch".into()));
+            }
+            let mut cache = self.entity_vectors.lock().unwrap();
+            for (i, vector) in missing.into_iter().zip(fresh) {
+                cache.put(entity_names[i].clone(), vector.clone());
+                slots[i] = Some(vector);
+            }
+            slots.into_iter().flatten().collect::<Vec<_>>()
         } else {
             self.generate_embeddings(&entity_names)?
         };
@@ -43145,7 +43364,8 @@ impl MemoryDB {
         // otherwise the two creators can each miss the other's insert and
         // leave two active shadow pages with one lowercase title.
         let _resolution_guard = self.entity_resolution_lock.lock().await;
-        let minhash_enabled = entity_minhash_enabled();
+        let strict_identity = std::env::var_os("WENLAN_GIGA").is_some();
+        let minhash_enabled = !strict_identity && entity_minhash_enabled();
         let mut prepared_entities = Vec::with_capacity(entities.len());
         for ((lower, name, entity_type, raw_type), embedding) in
             entities.into_iter().zip(embeddings)
@@ -43392,7 +43612,7 @@ impl MemoryDB {
                 // `entities.embedding` had (verified against
                 // `insert_entity_shadow_page`'s embedding param and
                 // `refresh_entity_embedding`'s shadow re-sync).
-                if resolved.is_none() {
+                if resolved.is_none() && !strict_identity {
                     let mut vector_rows = conn
                         .query(
                             "SELECT epm.entity_id, vector_distance_cos(p.embedding, vector32(?1)) AS distance
@@ -44594,8 +44814,12 @@ impl MemoryDB {
             Self::load_memory_enrichment_content(&conn, &source_id, expected_version).await?
         };
 
-        let mut complete_entity_link = false;
-        if let Some(distance) = entity_link_distance {
+        // A negative threshold requests extraction only (strict identity).
+        // Do not embed the entire source or query the page ANN for a match
+        // we cannot accept. Commit the link receipt with extraction, under
+        // the same version guard as the unavailable-embedder path.
+        let mut complete_entity_link = entity_link_distance.is_some_and(|d| d < 0.0);
+        if let Some(distance) = entity_link_distance.filter(|d| *d >= 0.0) {
             let search = if nonblocking_embedder {
                 let embedding = match self.get_or_compute_embedding_if_ready(&content) {
                     Ok(embedding) => embedding,

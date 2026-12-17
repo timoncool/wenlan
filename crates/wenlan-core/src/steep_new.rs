@@ -701,11 +701,17 @@ pub async fn claim_new_on(
     } else {
         None
     };
-    let waiting_after_claim = new_material_count(db, scope)
-        .await?
-        .saturating_sub(claimed_items.len());
-    let thin_group =
-        sources.len() < THIN_GROUP_SOURCES && waiting_after_claim >= PLENTY_WAITING_ITEMS;
+    // This is a threshold warning, not a request to enumerate the whole library.
+    // Apply the same scope and item folding; fall back if the sample cannot prove it.
+    let thin_group = if sources.len() >= THIN_GROUP_SOURCES {
+        false
+    } else {
+        let threshold = PLENTY_WAITING_ITEMS + claimed_items.len();
+        let sample = db.sample_unpaged_rows().await?;
+        let exhausted = sample.len() < 512;
+        let lower = fold_material(db, scope, sample, false).await?.len();
+        lower >= threshold || (!exhausted && new_material_count(db, scope).await? >= threshold)
+    };
 
     let token = uuid::Uuid::new_v4().to_string();
     let until = now + NEW_PAGE_HOLD;

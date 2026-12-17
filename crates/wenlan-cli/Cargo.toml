@@ -17,6 +17,10 @@ name = "wenlan"
 path = "src/main.rs"
 
 [dependencies]
+unicode-segmentation = "1"
+tokf-filter = { version = "=0.2.55", default-features = false }
+tokf-common = "=0.2.55"
+aho-corasick = "1"
 fs2.workspace = true
 wenlan-core = { workspace = true }
 wenlan-types = { workspace = true }
@@ -51,3 +55,7 @@ assert_cmd = "2"
 predicates = "3"
 socket2 = "0.6"
 tempfile = { workspace = true }
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61.2"
+features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"]

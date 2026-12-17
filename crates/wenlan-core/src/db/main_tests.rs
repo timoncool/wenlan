@@ -510,6 +510,7 @@ async fn test_db_fixture(
         // when the BGE tokenizer isn't in the resolved cache.
         chunker: build_chunker(std::path::Path::new(".nonexistent")),
         embedding_cache: std::sync::Mutex::new(EmbeddingCache::new(200)),
+        entity_vectors: std::sync::Mutex::new(lru::LruCache::new(4096.try_into().unwrap())),
         community_dirty_nodes: std::sync::Mutex::new(BTreeMap::new()),
         community_grouping_runtime: std::sync::Mutex::new(
             crate::community_grouping::CommunityGroupingRuntime::default(),
@@ -46215,6 +46216,7 @@ async fn startup_reconciles_v79_observations_without_source_memory_id() {
         embedder_load_error: std::sync::Mutex::new(None),
         chunker: ChunkingEngine::default(),
         embedding_cache: std::sync::Mutex::new(EmbeddingCache::new(200)),
+        entity_vectors: std::sync::Mutex::new(lru::LruCache::new(4096.try_into().unwrap())),
         community_dirty_nodes: std::sync::Mutex::new(BTreeMap::new()),
         community_grouping_runtime: std::sync::Mutex::new(
             crate::community_grouping::CommunityGroupingRuntime::default(),

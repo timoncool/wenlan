@@ -52,6 +52,7 @@ async fn build_db(ceiling: Option<i64>) -> (MemoryDB, tempfile::TempDir) {
         embedder_load_error: std::sync::Mutex::new(None),
         chunker: build_chunker(Path::new(".nonexistent")),
         embedding_cache: std::sync::Mutex::new(EmbeddingCache::new(200)),
+        entity_vectors: std::sync::Mutex::new(lru::LruCache::new(4096.try_into().unwrap())),
         community_dirty_nodes: std::sync::Mutex::new(BTreeMap::new()),
         community_grouping_runtime: std::sync::Mutex::new(
             crate::community_grouping::CommunityGroupingRuntime::default(),

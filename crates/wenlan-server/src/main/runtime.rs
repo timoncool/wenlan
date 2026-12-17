@@ -201,7 +201,7 @@ async fn recover_null_memory_embeddings_run(
             let batch = db
                 .recover_null_memory_embeddings_batch(
                     cursor.as_deref(),
-                    wenlan_core::db::NULL_EMBEDDING_RECOVERY_BATCH,
+                    wenlan_core::db::recovery_batch_limit(),
                 )
                 .await;
             drop(guard);

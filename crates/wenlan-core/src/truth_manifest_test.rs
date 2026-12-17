@@ -406,7 +406,7 @@ fn manifest_counts_match_the_spec() {
     // rule review waiting and answer bring it to 493.
     assert_eq!(
         HTTP_READERS.len(),
-        493,
+        494, // local on-demand Steep resume route
         "registered (method, path, handler) triples"
     );
     // 61 tools with the read-only `list_skills` and `search_skills`; 63

@@ -49,6 +49,8 @@ pub enum ProjectRulesAction {
 
 #[derive(Subcommand)]
 pub enum WikiCommand {
+    /// Generate evidence-checked Russian Markdown with local Seppia; no daemon or publishing.
+    Synthesize(super::wiki_local::LocalWiki),
     /// Tie the Space to this git repository (or --repo), so its code pages
     /// can go into the repository as a pull request.
     Bind {
@@ -149,7 +151,7 @@ pub enum WikiCommand {
 impl WikiCommand {
     /// Runs from the checkout alone, without Wenlan's daemon or a Space.
     pub fn is_offline(&self) -> bool {
-        matches!(self, WikiCommand::Refresh(_) | WikiCommand::Workflow(_))
+        matches!(self, WikiCommand::Synthesize(_) | WikiCommand::Refresh(_) | WikiCommand::Workflow(_))
     }
 
     pub fn is_project_rules(&self) -> bool {
@@ -386,7 +388,7 @@ pub async fn run(
         WikiCommand::RulesCheckout { .. } => {
             unreachable!("checkout rules run without a Space selector")
         }
-        WikiCommand::Refresh(_) | WikiCommand::Workflow(_) => {
+        WikiCommand::Synthesize(_) | WikiCommand::Refresh(_) | WikiCommand::Workflow(_) => {
             unreachable!("offline wiki commands run before the daemon is reached")
         }
         WikiCommand::Follow { page, files } => {

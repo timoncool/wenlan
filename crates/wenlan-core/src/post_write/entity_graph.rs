@@ -51,16 +51,16 @@ pub async fn create_entity(
             req.confidence,
         )
         .await?;
-    if !created {
+    if !created || req.source_agent.as_deref()==Some("wenlan-catalog-exact") {
         return Ok(WriteResult {
             basis_confirm: None,
             id,
             attached_to: None,
             warnings: vec![],
-            wrote: false,
+            wrote: created,
             revision_card_id: None,
             gated: false,
-            outcome: WriteOutcome::Unchanged,
+            outcome: if created { WriteOutcome::Wrote } else { WriteOutcome::Unchanged },
             acknowledged: false,
             sentence_proposals: Vec::new(),
             edits_not_applied: Vec::new(),

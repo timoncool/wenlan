@@ -895,6 +895,7 @@ impl MemoryDB {
             embedder_load_error: std::sync::Mutex::new(None),
             chunker: super::ChunkingEngine::default(),
             embedding_cache: std::sync::Mutex::new(super::EmbeddingCache::new(200)),
+            entity_vectors: std::sync::Mutex::new(lru::LruCache::new(4096.try_into().unwrap())),
             community_dirty_nodes: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             community_grouping_runtime: std::sync::Mutex::new(
                 crate::community_grouping::CommunityGroupingRuntime::default(),

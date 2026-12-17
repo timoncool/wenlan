@@ -33,6 +33,7 @@ pub(crate) fn register(router: TrackedRouter<SharedState>) -> TrackedRouter<Shar
         .route("/api/steep/new", get(handle_steep_new_list))
         .route("/api/steep/new/claim", post(handle_steep_new_claim))
         .route("/api/steep/new/organize", post(handle_steep_new_organize))
+        .route("/api/steep/new/organize/resume", post(resume_organize))
         .route("/api/steep/new/links", post(handle_steep_new_links))
         .route("/api/steep/new/tasks", post(handle_steep_new_tasks))
         .route("/api/steep/new/commit", post(handle_steep_new_commit))
@@ -443,4 +444,152 @@ async fn handle_steep_new_commit_inner(
         link_targets: done.link_targets,
         next_step: NEXT_GROUP.to_string(),
     }))
+}
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use wenlan_core::steep_organize::{self, Applied, OrganizeInput, OrganizeOptions};
+#[derive(Deserialize)]
+pub struct ResumeWork {
+    #[serde(default)]
+    discover: bool,
+    sources: Vec<String>,
+    #[serde(default)]
+    answers: std::collections::HashMap<String, Value>,
+}
+/// Local, restart-safe transport for the stock Steep organizer.
+/// No source content, IDs used as destinations, or versions are accepted from
+/// model output. Only the live planner can issue a task and apply its answer.
+async fn resume_organize(
+    State(state): State<Arc<RwLock<ServerState>>>,
+    crate::space_header::SpaceHeader(header): crate::space_header::SpaceHeader,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ResumeWork>,
+) -> Result<Json<Value>, ServerError> {
+    let auth = std::env::var("WENLAN_GIGA_TOKEN").unwrap_or_default();
+    if auth.is_empty()
+        || headers
+            .get("x-wenlan-local-worker")
+            .and_then(|v| v.to_str().ok())
+            != Some(auth.as_str())
+    {
+        return Err(ServerError::BadRequest("local worker required".into()));
+    }
+    let (db, opts) = {
+        let s = state.read().await;
+        if std::env::var_os("WENLAN_GIGA").is_none()
+            || crate::steep_routes::background_does_everyday(&s)
+            || (req.sources.is_empty() && !req.discover)
+            || req.sources.len() > 128
+        {
+            return Err(ServerError::BadRequest(
+                "requires local on-demand mode and 1..128 sources".into(),
+            ));
+        }
+        (
+            s.db.clone().ok_or(ServerError::DbNotInitialized)?,
+            OrganizeOptions {
+                prompts: s.prompts.clone(),
+                entity_link_distance: -1.0,
+            },
+        )
+    };
+    let scope = crate::read_scope::effective_read_scope(&db, None, header.as_deref()).await?;
+    let tasks = steep_organize::plan(&db, &opts, &req.sources, &scope).await?;
+    let mut work = Vec::new();
+    let mut saved = Vec::new();
+    let mut rejected = Vec::new();
+    for task in tasks {
+        let OrganizeInput::Entities(ref p) = task.input else {
+            continue;
+        };
+        let key = format!(
+            "{:x}",
+            Sha256::digest(
+                json!([
+                    task.memory_id,
+                    p.expected_version,
+                    p.content,
+                    task.system_prompt
+                ])
+                .to_string()
+                .as_bytes()
+            )
+        );
+        let Some(answer) = req.answers.get(&key) else {
+            work.push(json!({"id":task.memory_id,"key":key,"text":p.content,"instructions":task.system_prompt}));
+            continue;
+        };
+        if !grounded_kg(answer, &p.content) {
+            rejected.push(key);
+            continue;
+        }
+        let one = json!([answer]).to_string();
+        match steep_organize::apply(&db, &task, &one, &scope).await? {
+            Applied::Saved => saved.push(key),
+            _ => rejected.push(key),
+        }
+    }
+    Ok(Json(
+        json!({"pending":work,"saved":saved,"rejected":rejected}),
+    ))
+}
+fn grounded_kg(v: &Value, source: &str) -> bool {
+    use wenlan_core::extract::{parse_kg_response, RELATION_VOCABULARY};
+    let Some(nodes) = v["entities"].as_array() else {
+        return false;
+    };
+    let Some(edges) = v["relations"].as_array() else {
+        return false;
+    };
+    if nodes.is_empty()
+        || nodes.len() > 24
+        || edges.is_empty()
+        || edges.len() > 32
+        || v["observations"].as_array().is_some_and(|a| !a.is_empty())
+    {
+        return false;
+    }
+    let result = parse_kg_response(&json!([v]).to_string(), &[(0, source.to_owned())]);
+    let Some(kg) = result.first() else {
+        return false;
+    };
+    if kg.entities.len() != nodes.len()
+        || kg.relations.len() != edges.len()
+        || !kg.observations.is_empty()
+    {
+        return false;
+    }
+    let mut names = std::collections::HashSet::new();
+    for e in &kg.entities {
+        if !matches!(e.entity_type.as_str(), "project" | "technology" | "concept")
+            || e.name.trim() != e.name
+            || e.name.chars().count() < 2
+            || e.name.len() > 180
+            || !source.contains(&e.name)
+            || !names.insert(e.name.to_lowercase())
+        {
+            return false;
+        }
+    }
+    let mut linked = std::collections::HashSet::new();
+    for r in &kg.relations {
+        let Some(q) = &r.span else { return false };
+        let a = r.from.to_lowercase();
+        let b = r.to.to_lowercase();
+        if a == b
+            || !names.contains(&a)
+            || !names.contains(&b)
+            || !RELATION_VOCABULARY.contains(&r.relation_type.as_str())
+            || !source.contains(q)
+            || !q.contains(&r.from)
+            || !q.contains(&r.to)
+            || r.confidence.is_some_and(|x| !(0.0..=1.0).contains(&x))
+        {
+            return false;
+        }
+        linked.insert(a);
+        linked.insert(b);
+    }
+    names == linked
 }

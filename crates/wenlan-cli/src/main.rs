@@ -485,6 +485,10 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
             anyhow::bail!("--space/--all-spaces are not supported by this command");
         }
         return match cli.command {
+            Commands::Wiki { command: commands::wiki::WikiCommand::Synthesize(args) } => {
+                commands::wiki_local::run(args).await?;
+                Ok(ExitCode::SUCCESS)
+            }
             Commands::Wiki {
                 command: commands::wiki::WikiCommand::Refresh(args),
             } => Ok(if commands::wiki_refresh::refresh(args, format, quiet)? {

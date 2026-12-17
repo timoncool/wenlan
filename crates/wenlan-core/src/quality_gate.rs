@@ -297,7 +297,7 @@ fn is_heartbeat(lower: &str) -> bool {
 }
 
 /// Check if content is mostly timestamps with <3 non-timestamp words.
-fn is_timestamp_only(text: &str) -> bool {
+fn is_timestamp_only(text: &str, compact: bool) -> bool {
     let mut non_ts_words = 0;
     for token in text.split_whitespace() {
         if token.chars().any(is_cjk_char) {
@@ -319,7 +319,9 @@ fn is_timestamp_only(text: &str) -> bool {
             }
         }
     }
-    non_ts_words < 3
+    // Compact vault fragments can be a single identifier or a CSV record.
+    // A record without any timestamps is not timestamp-only.
+    if compact { non_ts_words == 0 } else { non_ts_words < 3 }
 }
 
 /// Check for single-word acknowledgement.
@@ -451,7 +453,7 @@ impl QualityGate {
             }
 
             // timestamp_only uses the original text (not lowercase) for regex
-            if is_timestamp_only(content.trim()) {
+            if is_timestamp_only(content.trim(), self.config.min_word_count == 0) {
                 return GateResult {
                     admitted: false,
                     reason: Some(RejectionReason::NoisePattern("timestamp_only".to_string())),
@@ -748,6 +750,17 @@ mod tests {
             let r = g.check_content(ack);
             assert!(!r.admitted, "should reject ack: {ack}");
         }
+    }
+
+    #[test]
+    fn compact_keeps_identifiers_not_timestamps() {
+        let compact = QualityGate::new(GateConfig { min_word_count: 0, ..Default::default() });
+        for text in ["CUDA 13", "омографы", "latency,2.5,ms", "2026-03-30T10:00:00Z released"] {
+            assert!(compact.check_content(text).admitted, "{text}");
+        }
+        assert!(!compact.check_content("2026-03-30T10:00:00Z").admitted);
+        assert!(!compact.check_content("ok").admitted);
+        assert!(!gate().check_content("CUDA 13").admitted);
     }
 
     #[test]

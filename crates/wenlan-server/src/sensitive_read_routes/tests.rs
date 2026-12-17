@@ -307,6 +307,7 @@ fn canonical_matrix_freezes_exact_global_and_scoped_keys() {
         (Method::Get, "/api/steep/new"),
         (Method::Post, "/api/steep/new/claim"),
         (Method::Post, "/api/steep/new/tasks"),
+        (Method::Post, "/api/steep/new/organize/resume"),
         (Method::Get, "/api/steep/new/set-aside"),
         (Method::Get, "/api/pages/{id}/map"),
         (Method::Post, "/api/memory/entities/list"),

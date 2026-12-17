@@ -206,6 +206,7 @@ main|post|/api/steep/new/claim|wenlan_server::steep_new_routes::handle_steep_new
 main|post|/api/steep/new/organize|wenlan_server::steep_new_routes::handle_steep_new_organize
 main|post|/api/steep/new/links|wenlan_server::steep_new_routes::handle_steep_new_links
 main|post|/api/steep/new/tasks|wenlan_server::steep_new_routes::handle_steep_new_tasks
+main|post|/api/steep/new/organize/resume|wenlan_server::steep_new_routes::resume_organize
 main|post|/api/steep/new/commit|wenlan_server::steep_new_routes::handle_steep_new_commit
 main|post|/api/steep/new/set-aside/release|wenlan_server::steep_new_routes::handle_steep_new_set_aside_release
 main|post|/api/pages/{id}/code-basis/confirm|wenlan_server::code_basis_routes::handle_confirm_code_basis

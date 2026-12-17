@@ -35,6 +35,7 @@ pub mod tool;
 pub mod web;
 pub mod wiki;
 pub mod wiki_refresh;
+pub mod wiki_local;
 
 #[cfg(not(target_os = "windows"))]
 pub use service::service_unit_path;
