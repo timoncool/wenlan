@@ -1,0 +1,13 @@
+[package]
+name="studio-ingest"
+edition="2024"
+version="0.1.0"
+[dependencies]
+fastcdc="=5.0.0"
+serde_json={version="1", features=["preserve_order"]}
+rayon="1"
+regex="1"
+sha2="0.10"
+anyhow="1"
+rusqlite={version="0.44",features=["bundled"]}
+[workspace]
