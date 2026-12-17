@@ -1,0 +1,14 @@
+[package]
+name="wenlan-split-bench"
+version="0.1.0"
+edition="2024"
+[workspace]
+[dependencies]
+base={package="text-splitter",version="=0.29.3",features=["markdown"]}
+next={package="text-splitter",version="=0.33.6",features=["markdown"]}
+rayon="1"
+sha2="0.10"
+blake3="1"
+[profile.release]
+opt-level=2
+codegen-units=16
