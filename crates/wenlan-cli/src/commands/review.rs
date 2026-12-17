@@ -480,7 +480,7 @@ async fn classify(
     for (task, guide, categories, todo, width) in [
         ("subjects", GUIDE, &CATEGORIES[..], todo, 16usize),
         ("scope", SCOPE, &POLICY[..], scopes, 12usize),
-        ("owners", OWNER, OWNERS, 10usize),
+        ("owners", OWNER, OWNERS, owners, 10usize),
     ] {
         let dir = out.join(task);
         fs::create_dir_all(&dir)?;

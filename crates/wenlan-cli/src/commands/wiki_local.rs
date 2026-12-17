@@ -49,10 +49,6 @@ pub struct LocalWiki {
     /// Build a source-linked synthesis plan from an audited de-duplicated projection.
     #[arg(long, requires = "corpus", conflicts_with = "audit")]
     pub projection: Option<PathBuf>,
-    #[arg(long,requires_all=["projection","prior_inventory"],conflicts_with="replay_keys")]
-    pub prior_digest: Option<PathBuf>,
-    #[arg(long, requires = "prior_digest")]
-    pub prior_inventory: Option<PathBuf>,
     /// Check immutable claims against their cited quotes using the local worker.
     #[arg(long,requires="corpus",conflicts_with_all=["audit","plan_only","projection"])]
     pub review: Option<PathBuf>,

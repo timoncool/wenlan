@@ -17,6 +17,8 @@ name = "wenlan"
 path = "src/main.rs"
 
 [dependencies]
+syn = { version = "2.0.117", features = ["full"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 unicode-segmentation = "1"
 tokf-filter = { version = "=0.2.55", default-features = false }
 tokf-common = "=0.2.55"
