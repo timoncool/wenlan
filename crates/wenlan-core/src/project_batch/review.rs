@@ -26,6 +26,9 @@ fn align(src: &[V], item: &mut V) -> Result<Vec<V>> {
 fn inspect(src: &[V], answer: &V, c: &mut Counts) -> Result<V> {
     let mut covered = vec![false; src.len()];
     let mut skipped = vec![false; src.len()];
+    let mut by_part = vec![vec![]; src.len()];
+    let mut quotes = vec![vec![]; src.len()];
+    let mut skip_reasons = vec![V::Null; src.len()];
     let mut facts = vec![];
     let mut issues = vec![];
     for (k, item) in answer["items"]
@@ -55,7 +58,25 @@ fn inspect(src: &[V], answer: &V, c: &mut Counts) -> Result<V> {
             }
         };
         for i in ids {
-            covered[i] = true
+            covered[i] = true;
+            if by_part[i].last() != Some(&k) {
+                by_part[i].push(k);
+            }
+        }
+        for evidence in candidate["evidence"]
+            .as_array()
+            .context("missing evidence")?
+        {
+            let i = contract::index(evidence, src.len())?;
+            let q = evidence["quote"].as_str().context("missing quote")?;
+            let t = src[i]["text"].as_str().context("source text")?;
+            let start = t.find(q).context("unmatched quote")?;
+            // Do not invent a byte location for repeated quotations.
+            if t.rfind(q) == Some(start) {
+                quotes[i].push([start, start + q.len()]);
+            } else {
+                add(c, "ambiguous_quote_ranges", 1);
+            }
         }
         add(c, "citation_index_corrections", corrections.len());
         let mut kept = vec![];
@@ -85,6 +106,7 @@ fn inspect(src: &[V], answer: &V, c: &mut Counts) -> Result<V> {
         match contract::index(skip, src.len()) {
             Ok(i) if !skipped[i] && !covered[i] => {
                 skipped[i] = true;
+                skip_reasons[i] = skip["reason"].clone();
             }
             _ => {
                 add(c, "invalid_skip", 1);
@@ -93,9 +115,21 @@ fn inspect(src: &[V], answer: &V, c: &mut Counts) -> Result<V> {
         }
     }
     let mut gaps = vec![];
+    let mut sources = vec![];
     add(c, "parts", src.len());
     for (i, v) in src.iter().enumerate() {
         let bytes = v["text"].as_str().context("source text")?.len();
+        add(c, "input_text_bytes", bytes);
+        quotes[i].sort_unstable();
+        let mut end = 0;
+        let mut quoted = 0;
+        for &[a, b] in &quotes[i] {
+            quoted += b.saturating_sub(a.max(end));
+            end = end.max(b);
+        }
+        add(c, "unique_quoted_bytes", quoted);
+        sources.push(json!({"part":i+1,"document":v["id"],"offset":v["start"],"bytes":bytes,
+            "kind":v["kind"],"claims":by_part[i],"unique_quote_locations":quotes[i],"quoted_bytes":quoted}));
         if covered[i] {
             add(c, "parts_cited", 1);
             add(c, "bytes_in_cited_parts", bytes);
@@ -104,9 +138,9 @@ fn inspect(src: &[V], answer: &V, c: &mut Counts) -> Result<V> {
         let why = if skipped[i] { "skipped" } else { "uncited" };
         add(c, why, 1);
         add(c, "uncited_bytes", bytes);
-        gaps.push(json!({"part":i+1,"reason":why,"bytes":bytes}));
+        gaps.push(json!({"part":i+1,"reason":why,"bytes":bytes,"provider_reason":skip_reasons[i]}));
     }
-    Ok(json!({"facts":facts,"issues":issues,"gaps":gaps}))
+    Ok(json!({"facts":facts,"issues":issues,"gaps":gaps,"sources":sources}))
 }
 fn packet(root: &Path, p: &Packet, job: &V) -> Result<Counts> {
     let mut seen = HashMap::new();
@@ -207,6 +241,9 @@ fn exact_reattribution_only_and_independent_edges() -> Result<()> {
     assert_eq!(c["invalid_skip"], 1);
     assert_eq!(c["claim: ambiguous quote"], 1);
     assert_eq!(c["uncited"], 1);
+    assert_eq!(data["sources"][0]["claims"], json!([0]));
+    assert_eq!(c["unique_quoted_bytes"], "const MIN: usize = 96;".len());
+    assert_eq!(data["sources"][1]["quoted_bytes"], 0);
     assert_eq!(
         data["facts"][0]["candidate"]["edges"]
             .as_array()

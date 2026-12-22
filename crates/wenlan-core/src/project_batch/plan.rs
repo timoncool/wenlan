@@ -333,8 +333,9 @@ fn compact_embedded_data(text: &mut String) {
     if text.len() < 600 {
         return;
     }
-    static ENCODED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"[a-zA-Z0-9+/]{600,}={0,2}").unwrap());
+    static ENCODED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[a-zA-Z0-9+/]{600,}(?:\[REDACTED\][a-zA-Z0-9+/]*)*={0,2}").unwrap()
+    });
     let mut compact = String::new();
     let mut at = 0;
     for mat in ENCODED.find_iter(text) {
@@ -343,8 +344,21 @@ fn compact_embedded_data(text: &mut String) {
         let marker = if bytes.iter().all(|x| *x == bytes[0]) {
             format!("[repeated ASCII {} x {}]", bytes[0], bytes.len())
         } else {
-            let Ok(raw) = STANDARD.decode(bytes) else {
-                continue;
+            let decoded = STANDARD
+                .decode(bytes)
+                .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(bytes));
+            // Some upstream snapshots applied credential masking *inside*
+            // an encoded asset. Recognize its prefix but never describe the
+            // hash of the remaining string as the hash of an intact asset.
+            let (raw, damaged) = match decoded {
+                Ok(raw) => (raw, false),
+                Err(_) if s.contains("[REDACTED]") => {
+                    let Ok(prefix) = STANDARD.decode(&bytes[..600]) else {
+                        continue;
+                    };
+                    (prefix, true)
+                }
+                _ => continue,
             };
             let kind = if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
                 "PNG"
@@ -361,11 +375,19 @@ fn compact_embedded_data(text: &mut String) {
             } else {
                 continue;
             };
-            format!(
-                "[embedded {kind}, bytes={}, sha256={}]",
-                raw.len(),
-                sha(&raw)
-            )
+            if damaged {
+                format!(
+                    "[embedded {kind}, already redacted, encoded_bytes={}, encoded_sha256={}]",
+                    bytes.len(),
+                    sha(bytes)
+                )
+            } else {
+                format!(
+                    "[embedded {kind}, bytes={}, sha256={}]",
+                    raw.len(),
+                    sha(&raw)
+                )
+            }
         };
         compact.push_str(&text[at..mat.start()]);
         compact.push_str(&marker);
@@ -394,6 +416,10 @@ fn attachments_are_named_without_losing_text() {
     let copy = payload.clone();
     compact_embedded_data(&mut payload);
     assert_eq!(copy, payload);
+    let mut broken = STANDARD.encode(png);
+    broken.replace_range(608..623, "[REDACTED]");
+    compact_embedded_data(&mut broken);
+    assert!(broken.starts_with("[embedded PNG, already redacted,"));
 }
 #[test]
 fn masking_keeps_version_identifiers_and_technical_numbers() {
@@ -465,16 +491,32 @@ fn schedule(
     let rows = requests(p, &entries, &docs, total, Some(&keep))?;
     let tokens: usize = rows.iter().map(|r| r.0.tokens).sum();
     let count = rows.len();
-    for (_, line) in &rows {
+    rows.par_iter().try_for_each(|(_, line)| -> Result<()> {
         let v: V = serde_json::from_slice(line)?;
         let parts: Vec<V> = serde_json::from_str(v["body"]["input"].as_str().context("no input")?)?;
         for part in parts {
             let t = part["text"].as_str().context("no text")?;
             let mut test = t.to_owned();
             redact_transfer(&mut test);
-            ensure!(test == t, "unmasked range in partially paid source");
+            if test != t {
+                let mut check = t.to_owned();
+                compact_embedded_data(&mut check);
+                let reason = if test == check {
+                    "embedded payload"
+                } else {
+                    "personal data"
+                };
+                anyhow::bail!(
+                    "unmasked {reason} in transfer part id={}, kind={}, start={}, length={}",
+                    part["id"],
+                    part["kind"],
+                    part["start"],
+                    t.len()
+                );
+            }
         }
-    }
+        Ok(())
+    })?;
     if !rows.is_empty() {
         packets.extend(pack(root, rows, p.packet_tokens, false)?)
     }
