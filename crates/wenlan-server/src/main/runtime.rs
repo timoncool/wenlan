@@ -254,6 +254,10 @@ pub(super) async fn register_optional_runtime_workers(
     db_arc: Arc<wenlan_core::db::MemoryDB>,
     data_dir: std::path::PathBuf,
 ) {
+    if batch_only() {
+        tracing::info!("Batch-only daemon: no model preload, background inference or scheduler");
+        return;
+    }
     if optional_runtime_workers_allowed(repair_recovery_pending) {
         let shared_for_outbox = shared.clone();
         let mut outbox_shutdown = { shared.read().await.shutdown.subscribe() };
@@ -713,7 +717,7 @@ pub(super) async fn serve_and_drain(
 
     // The team listener, only when WENLAN_TEAM_ADDR is set and never in a
     // repair-only start: a separate listener with the team routes alone.
-    if !repair_recovery_pending {
+    if !repair_recovery_pending && !batch_only() {
         tokio::spawn(wenlan_server::team_routes::serve_team_listener(
             shared_for_team,
             shutdown.clone(),

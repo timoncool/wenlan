@@ -453,7 +453,13 @@ fn select_startup_repair_fence(
 }
 
 fn optional_runtime_workers_allowed(startup_repair_claimed: bool) -> bool {
-    !startup_repair_claimed && !cloud_tenant(|name| std::env::var_os(name))
+    !startup_repair_claimed && !batch_only() && !cloud_tenant(|name| std::env::var_os(name))
+}
+
+/// Project Batch imports use normal spaces, sources and search but do
+/// not need a second extraction pass or any local model at startup.
+fn batch_only() -> bool {
+    std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
 }
 
 /// One person's Wenlan in the personal cloud only keeps pages, syncs and
