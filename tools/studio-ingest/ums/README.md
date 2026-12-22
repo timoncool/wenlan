@@ -1,4 +1,6 @@
-# Local music history: reproducibility notes
+# Historical snapshot audit — not the Wenlan ingestion workflow
+
+The product goal is repeatable project ingestion **inside Wenlan**, in Rust. One complete project is the pilot, not a sample within that project. Source discovery, normalization, lossless deduplication, review, balanced OpenAI batches (at most three active), validation, evidence, wiki, graph and retrieval must work without a separate Python runner. These scripts are a historical inventory and a regression baseline only. Do not upload the database, assume a scope tag authorizes disclosure, or use the stage list below as end-user instructions.
 
 Private offline evidence preparation, not a Wenlan server, search index, data export, or instruction to spend money. Run under Windows from the source parent D:/Projects/TEMP. Keep output on a private volume outside source control. Scripts read locally installed Python packages (orjson, zstandard, pymupdf and python-docx); Rust dependencies were built offline. Do not run the original archive scripts directly.
 
