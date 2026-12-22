@@ -46,6 +46,7 @@ mod spans {
 fn wire(entry: &Entry, part: &Part, text: &str) -> V {
     let o = &entry.origins[0];
     let role = match o.actor.as_str() {
+        _ if !o.target.is_empty() && o.kind.contains("draft") => "draft",
         "user" => "user",
         "assistant" => "assistant",
         _ if o.kind.contains("draft") => "draft",
@@ -65,7 +66,12 @@ fn wire(entry: &Entry, part: &Part, text: &str) -> V {
     {
         v["number"] = json!(o.pos);
     }
-    let name = o.path.rsplit(['\\', '/', '!']).next().unwrap_or_default();
+    let path = if o.target.is_empty() {
+        &o.path
+    } else {
+        &o.target
+    };
+    let name = path.rsplit(['\\', '/', '!']).next().unwrap_or_default();
     if name.len() < 128
         && name.is_ascii()
         && name
@@ -238,15 +244,45 @@ fn pack(
 }
 pub async fn prepare(root: &Path, audit: bool) -> Result<V> {
     let _guard = lock(root)?;
-    build(root, audit, false).await
+    build(root, audit, false, None).await
 }
 pub async fn verify(root: &Path) -> Result<V> {
     let _guard = lock(root)?;
-    build(root, false, true).await
+    build(root, false, true, None).await
 }
-pub(super) async fn build(root: &Path, audit: bool, replay: bool) -> Result<V> {
-    let config = fs::read(root.join("project.json"))?;
-    let p: Project = serde_json::from_slice(&config)?;
+/// Read the current sources and reconcile against the immutable base.
+/// Do not take the transport lock during source discovery: wait must still
+/// be able to collect results. Never create a second paid queue.
+pub async fn delta(root: &Path) -> Result<V> {
+    let _guard = lock(&root.join("delta"))?;
+    let base = load(root)?;
+    let hash = sha(fs::read(root.join("plan.json"))?);
+    let entries = BufReader::new(fs::File::open(root.join("ledger.jsonl"))?)
+        .lines()
+        .map(|line| Ok(serde_json::from_str::<Entry>(&line?)?))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        sha(fs::read(root.join("ledger.jsonl"))?) == base.ledger,
+        "source ledger changed"
+    );
+    build(root, false, false, Some((hash, entries))).await
+}
+async fn build(
+    root: &Path,
+    audit: bool,
+    replay: bool,
+    previous: Option<(String, Vec<Entry>)>,
+) -> Result<V> {
+    let extra = root.join("delta/project.json");
+    let config = fs::read(if previous.is_some() && extra.exists() {
+        extra
+    } else {
+        root.join("project.json")
+    })?;
+    let mut p: Project = serde_json::from_slice(&config)?;
+    if previous.is_some() {
+        p.edit_targets = true
+    }
     ensure!(
         p.packet_tokens >= p.request_tokens && (256..=65536).contains(&p.request_tokens),
         "invalid packet or request capacity"
@@ -333,6 +369,90 @@ pub(super) async fn build(root: &Path, audit: bool, replay: bool) -> Result<V> {
     let mut stats = json!({"project":p.name,"records":origins,"documents":entries.len(),"source_bytes":bytes,"by_status_documents_records_bytes":counts,"workers":rayon::current_num_threads()});
     stats["cleaned_texts"] = json!(entries.iter().filter(|e| e.hash != e.clean).count());
     eprintln!("{stats}");
+    if let Some((base_hash, old)) = previous {
+        ensure!(
+            load(root)?.project == p.name,
+            "delta for a different project"
+        );
+        let mut lookup: HashMap<_, _> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.hash.clone(), i))
+            .collect();
+        let mut priority = Vec::new();
+        let mut risks = Vec::new();
+        let mut unchanged = 0;
+        let mut changes: BTreeMap<String, usize> = BTreeMap::new();
+        for e in old {
+            let Some(i) = lookup.remove(&e.hash) else {
+                risks.push(json!({"hash":e.hash,"previous":e.decision,"now":"missing"}));
+                continue;
+            };
+            let new = &entries[i];
+            if e.decision != new.decision || e.clean != new.clean {
+                *changes
+                    .entry(format!("{} -> {}", e.decision, new.decision))
+                    .or_default() += 1;
+            }
+            if e.decision == "ready" {
+                if new.decision == "ready" && e.clean == new.clean {
+                    priority.push(i);
+                    unchanged += 1;
+                } else {
+                    risks.push(json!({"hash":e.hash,"previous":e.decision,"now":new.decision}));
+                }
+            }
+        }
+        let prior: HashSet<_> = priority.iter().copied().collect();
+        priority.extend((0..entries.len()).filter(|i| !prior.contains(i)));
+        let mut sorted = Vec::with_capacity(entries.len());
+        let mut docs = Vec::with_capacity(entries.len());
+        let mut pool: Vec<_> = entries.into_iter().zip(texts).map(Some).collect();
+        for i in priority {
+            let (e, t) = pool[i].take().context("duplicate delta id")?;
+            sorted.push(e);
+            docs.push(t);
+        }
+        let total = spans::map(&docs, &mut sorted)?;
+        let mut extra_bytes = 0;
+        let mut additional = 0;
+        for (i, e) in sorted.iter().enumerate().skip(unchanged) {
+            if e.decision != "ready" {
+                continue;
+            }
+            additional += 1;
+            let mut offset = 0;
+            for &[d, a, b] in &e.recipe {
+                if d == i && a == offset {
+                    extra_bytes += b - a
+                }
+                offset += b - a;
+            }
+        }
+        ensure!(
+            sha(fs::read(root.join("plan.json"))?) == base_hash,
+            "base changed"
+        );
+        let dir = root.join("delta");
+        let mut tmp = NamedTempFile::new_in(&dir)?;
+        {
+            let mut w = BufWriter::with_capacity(1024 * 1024, &mut tmp);
+            for e in &sorted {
+                serde_json::to_writer(&mut w, e)?;
+                w.write_all(b"\n")?;
+            }
+            w.flush()?;
+        }
+        tmp.as_file().sync_all()?;
+        let ledger = sha(fs::read(tmp.path())?);
+        tmp.persist(dir.join("ledger.jsonl"))?;
+        let main = json!({"base":base_hash,"ledger":ledger,"profile":sha(config),"added_documents":lookup.len(),
+            "unchanged_planned":unchanged,"additional_candidates":additional,"unique_extra_bytes":extra_bytes,
+            "unique_total_bytes":total,"status_changes":changes,"review_prior":risks.len(),"inventory":stats});
+        save(&dir.join("changes.json"), &risks)?;
+        save(&dir.join("audit.json"), &main)?;
+        return Ok(main);
+    }
     if !audit {
         let unique = spans::map(&texts, &mut entries)?;
         stats["unique_ready_bytes"] = json!(unique);

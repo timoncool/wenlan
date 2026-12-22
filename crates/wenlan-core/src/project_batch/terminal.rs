@@ -29,9 +29,17 @@ fn keep_lines(lines: &[String]) -> BTreeSet<usize> {
 }
 fn report(parts: &[(String, String)], cuts: &mut Exclusions) {
     let first = &parts[0].1;
-    let transcript = first.contains("OpenAI Codex v")
-        && first.contains("workdir: ")
-        && first.contains("session id: ");
+    // These literals also occur together INSIDE the parser source or in
+    // discussions of this format. Only a real line-oriented header counts.
+    let has_header = |key: &str| {
+        first.lines().any(|l| {
+            l.trim_start()
+                .trim_start_matches('\u{feff}')
+                .starts_with(key)
+        })
+    };
+    let transcript =
+        has_header("OpenAI Codex v") && has_header("workdir: ") && has_header("session id: ");
     let commands = parts[0].0.contains("/tool-changes.txt-")
         && parts.iter().any(|p| p.1.contains("tools.exec_command("));
     if !transcript && !commands {
@@ -74,6 +82,11 @@ fn report(parts: &[(String, String)], cuts: &mut Exclusions) {
     } else {
         keep_lines(&numbered)
     };
+    if !commands && keep.is_empty() {
+        // Keep the original in the noise review lane: an unrecognized
+        // transcript is not an empty document.
+        return;
+    }
     for (i, (doc, a, b)) in offsets.into_iter().enumerate() {
         if keep.contains(&i) {
             continue;

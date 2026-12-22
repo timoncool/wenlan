@@ -15,6 +15,8 @@ pub struct Batch {
 enum Action {
     /// Reconstruct and check every document. No provider access.
     Audit,
+    /// Offline: calculate source changes and missing edit targets, preserving the entire active queue.
+    Delta,
     /// Prepare content-addressed JSONL and a reversible source map locally.
     Prepare,
     /// Reread and verify the complete ledger and planned provider inputs.
@@ -46,6 +48,7 @@ pub async fn run(args: Batch) -> Result<()> {
     let root = args.workspace.canonicalize()?;
     let stats = match args.action {
         Action::Audit => project_batch::prepare(&root, true).await?,
+        Action::Delta => project_batch::delta(&root).await?,
         Action::Prepare => project_batch::prepare(&root, false).await?,
         Action::Verify => project_batch::verify(&root).await?,
         Action::Review => project_batch::review(&root)?,

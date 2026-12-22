@@ -26,7 +26,7 @@ An optional `snapshot` is an absolute path to an existing studio-ingest
 SQLite snapshot with `records` and FastCDC/Zstandard `documents`; it is opened
 read-only. This reuses the legacy inventory without running an external
 importer. For direct folders, use `files` for text and `claude`, `codex`
-or `posts` for JSONL. A dedicated source is a positive attribution; mark
+or `posts` for JSONL or Zstandard-compressed JSONL (.jsonl.zst). A dedicated source is a positive attribution; mark
 shared roots mixed. Do not point files at an entire home directory.
 The direct adapter does not reconstruct Git history or unpack archives.
 
@@ -78,3 +78,21 @@ The direct adapter does not reconstruct Git history or unpack archives.
 
 Keep an active plan unchanged. Source deltas and reprocessing failed
 parts require separate accounting; never resubmit successful work.
+
+**delta** (offline) re-reads sources alongside an existing plan. It keys
+unchanged entries on both the original and cleaned hashes, feeds those
+entries to the original exact-span dictionary first, and then counts bytes
+still needed by the additional candidates. It leaves the queue and all
+reserved packets alone, even while the provider is working. The private
+`delta/` directory holds a new ledger, `audit.json` and `changes.json`
+(previously planned documents that disappeared, changed projection, or
+are no longer eligible). Optional `delta/project.json` extends the source
+configuration for this comparison; it is a full same-project profile.
+An unchanged **planned** document is not necessarily a paid or processed
+one. This is an inventory check, not an upload or permission to upload.
+
+For new snapshot projects use `"edit_targets": true` (always enabled by
+delta) to resolve proposed and historical edits using the local target
+path in records.meta as well as the session path. The absolute target
+remains local. A proposal is not evidence of an implementation. This
+option expects the records.meta column.

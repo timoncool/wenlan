@@ -24,7 +24,7 @@ mod review;
 pub use review::review;
 #[cfg(test)]
 mod tests;
-pub use plan::{prepare, verify};
+pub use plan::{delta, prepare, verify};
 pub use provider::{advance, wait_for_wave};
 
 fn sha(s: impl AsRef<[u8]>) -> String {
@@ -61,6 +61,9 @@ fn lock(root: &Path) -> Result<fs::File> {
 #[serde(deny_unknown_fields)]
 struct Project {
     name: String,
+    /// Include provenance held in edit metadata. Older snapshots remain reproducible.
+    #[serde(default)]
+    edit_targets: bool,
     #[serde(default)]
     snapshot: Option<PathBuf>,
     #[serde(default)]
@@ -93,6 +96,8 @@ struct Origin {
     actor: String,
     scope: String,
     reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    target: String,
 }
 struct Document {
     digest: String,

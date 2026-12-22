@@ -29,13 +29,67 @@ async fn roundtrip_and_tamper() -> Result<()> {
         "no shared intervals"
     );
     ensure!(verify(&root).await? == first, "offline round trip");
+    let original_plan = fs::read(root.join("plan.json"))?;
+    let original_ledger = fs::read(root.join("ledger.jsonl"))?;
+    let empty = delta(&root).await?;
+    assert_eq!(empty["unique_extra_bytes"], 0);
+    assert_eq!(empty["unchanged_planned"], 2);
+    assert_eq!(
+        first["cleaned_texts"], 0,
+        "parser source misclassified as its own transcript"
+    );
+    fs::write(
+        files.join("delta.rs"),
+        format!("{original}{}", include_str!("coverage.rs")),
+    )?;
+    let added = delta(&root).await?;
+    assert_eq!(added["added_documents"], 1);
+    assert_eq!(added["additional_candidates"], 1);
+    assert!((1..=include_str!("coverage.rs").len())
+        .contains(&(added["unique_extra_bytes"].as_u64().unwrap() as usize)));
+    assert_eq!(fs::read(root.join("plan.json"))?, original_plan);
+    assert_eq!(fs::read(root.join("ledger.jsonl"))?, original_ledger);
+    assert!(!root.join("queue.json").exists());
+    assert!(verify(&root).await.is_err());
+    // Check the original payload independently of source drift.
     let m = load(&root)?;
     let path = packet_path(&root, &m.packets[0].digest);
+    assert!(provider::read_inputs(&root, &m.packets[0]).is_ok());
     fs::OpenOptions::new()
         .append(true)
         .open(path)?
         .write_all(b"\n")?;
-    ensure!(verify(&root).await.is_err(), "modified payload admitted");
+    ensure!(
+        provider::read_inputs(&root, &m.packets[0]).is_err(),
+        "modified payload admitted"
+    );
+    Ok(())
+}
+#[tokio::test]
+async fn zstd_session_and_edit_provenance() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let dir = t.path().join("chats");
+    fs::create_dir(&dir)?;
+    let record = json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","text":"Wenlan"}}});
+    fs::write(
+        dir.join("history.jsonl.zst"),
+        zstd::encode_all(record.to_string().as_bytes(), 1)?,
+    )?;
+    let p: Project = serde_json::from_value(
+        json!({"name":"Wenlan","sources":[{"path":dir,"kind":"codex","mixed":true}],"roots":"/Wenlan/","anchors":"Wenlan","other_topics":"OtherStudio","packet_tokens":512,"request_tokens":256}),
+    )?;
+    let mut v = input::collect(&p, &t.path().join("job")).await?;
+    assert_eq!(v.len(), 1);
+    let d = &mut v[0];
+    assert_eq!(d.text, "Wenlan");
+    d.origins[0].kind = "legacy-draft".into();
+    d.origins[0].target = "D:\\work\\Wenlan\\main.rs".into();
+    let policy = input::Policy::new(&p)?;
+    assert_eq!(policy.assess(d), "ready");
+    d.origins[0].target = "D:\\work\\OtherStudio\\main.rs".into();
+    assert_ne!(policy.assess(d), "ready");
+    d.origins[0].target = "D:\\work\\Wenlan\\.env".into();
+    assert_eq!(policy.assess(d), "local:private");
     Ok(())
 }
 #[test]

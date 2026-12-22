@@ -7,7 +7,13 @@ mod chats {
     pub(super) fn extract(path: &Path, k: &str) -> Result<Vec<(usize, String, String, String)>> {
         let mut session = Session::default();
         let mut out = vec![];
-        for (i, line) in BufReader::new(fs::File::open(path)?).lines().enumerate() {
+        let file = fs::File::open(path)?;
+        let reader: Box<dyn std::io::Read> = if path.extension().is_some_and(|e| e == "zst") {
+            Box::new(zstd::stream::read::Decoder::new(file)?)
+        } else {
+            Box::new(file)
+        };
+        for (i, line) in BufReader::new(reader).lines().enumerate() {
             let s = line?;
             if s.trim().is_empty() {
                 continue;
@@ -72,7 +78,7 @@ fn restore(docs: &[Document], size: usize, data: &[u8], recipe: Blocks) -> Resul
     );
     Ok(String::from_utf8(dst)?)
 }
-async fn snapshot(path: &Path) -> Result<Vec<Document>> {
+async fn snapshot(path: &Path, edit_targets: bool) -> Result<Vec<Document>> {
     let db = libsql::Builder::new_local(path)
         .flags(libsql::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .build()
@@ -143,7 +149,11 @@ async fn snapshot(path: &Path) -> Result<Vec<Document>> {
     ensure!(docs.len() == ids.len(), "duplicate document digest");
     let mut rs = con
         .query(
-            "select digest,kind,path,pos,stamp,actor,scope,reason from records order by id",
+            if edit_targets {
+                "select digest,kind,path,pos,stamp,actor,scope,reason,case when kind in ('draft','legacy-draft','edit-evidence','historical-edit') then coalesce(meta,'') else '' end from records order by id"
+            } else {
+                "select digest,kind,path,pos,stamp,actor,scope,reason,'' from records order by id"
+            },
             (),
         )
         .await?;
@@ -159,6 +169,7 @@ async fn snapshot(path: &Path) -> Result<Vec<Document>> {
             actor: r.get(5)?,
             scope: r.get(6)?,
             reason: r.get(7)?,
+            target: r.get(8)?,
         });
     }
     ensure!(
@@ -170,7 +181,7 @@ async fn snapshot(path: &Path) -> Result<Vec<Document>> {
 }
 pub(super) async fn collect(p: &Project, root: &Path) -> Result<Vec<Document>> {
     let mut docs = if let Some(path) = &p.snapshot {
-        snapshot(path).await?
+        snapshot(path, p.edit_targets).await?
     } else {
         vec![]
     };
@@ -196,7 +207,11 @@ pub(super) async fn collect(p: &Project, root: &Path) -> Result<Vec<Document>> {
                     continue;
                 }
                 ensure!(!f.path().starts_with(root), "output inside input");
-                if src.kind != "files" && f.path().extension().is_none_or(|s| s != "jsonl") {
+                if src.kind != "files"
+                    && !f.file_name().to_str().is_some_and(|name| {
+                        name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")
+                    })
+                {
                     continue;
                 }
                 files.push((src, f.into_path()));
@@ -235,6 +250,7 @@ pub(super) async fn collect(p: &Project, root: &Path) -> Result<Vec<Document>> {
                                 actor,
                                 scope: if s.mixed { "review" } else { "direct" }.into(),
                                 reason: "source".into(),
+                                target: String::new(),
                             },
                         )
                     })
@@ -304,6 +320,7 @@ impl Policy {
         let path = |o: &Origin| o.path.replace('\\', "/");
         if d.origins.iter().any(|o| {
             SENSITIVE.is_match(&o.path)
+                || SENSITIVE.is_match(&o.target)
                 || matches!(o.kind.as_str(), "credential-ref" | "library-row" | "binary")
         }) {
             return "local:private".into();
@@ -313,6 +330,7 @@ impl Policy {
         let local = |o: &Origin| {
             self.local.as_ref().is_some_and(|r| {
                 r.is_match(&format!("{}:{}:{}:{}", o.kind, o.scope, o.reason, path(o)))
+                    || (!o.target.is_empty() && r.is_match(&o.target.replace('\\', "/")))
             })
         };
         if d.origins.iter().all(local) {
@@ -339,11 +357,19 @@ impl Policy {
         for (idx, o) in d.origins.iter().enumerate() {
             let path = path(o);
             let key = format!("{}:{}:{}:{}", o.kind, o.scope, o.reason, path);
-            if self.local.as_ref().is_some_and(|r| r.is_match(&key)) {
+            if local(o) {
                 continue;
             }
             all_local = false;
-            let trusted = self.allow.as_ref().is_some_and(|r| r.is_match(&key));
+            let target = o.target.replace('\\', "/");
+            // A proposal is scoped by the file being edited, NOT by the
+            // user's general chat folder. Keep both paths private.
+            let owned_edit = !target.is_empty()
+                && !target.contains("/../")
+                && !target.contains(['\r', '\n', '\0'])
+                && self.roots.is_match(&target)
+                && !self.other.is_match(&target);
+            let trusted = owned_edit || self.allow.as_ref().is_some_and(|r| r.is_match(&key));
             let project = self.roots.is_match(&path);
             related |= project || trusted;
             if !self.other.is_match(&path)
@@ -383,22 +409,24 @@ impl Policy {
             return "hold:unresolved".into();
         }
         if d.origins.iter().any(|o| {
-            matches!(
-                o.kind.as_str(),
-                "claude"
-                    | "codex"
-                    | "legacy-chat"
-                    | "claude-export"
-                    | "rust-supplement"
-                    | "codex-projection"
-                    | "issue"
-                    | "comment"
-                    | "pr"
-                    | "memory"
-                    | "review-report"
-                    | "qa-task"
-                    | "qa-source"
-            )
+            {
+                matches!(
+                    o.kind.as_str(),
+                    "claude"
+                        | "codex"
+                        | "legacy-chat"
+                        | "claude-export"
+                        | "rust-supplement"
+                        | "codex-projection"
+                        | "issue"
+                        | "comment"
+                        | "pr"
+                        | "memory"
+                        | "review-report"
+                        | "qa-task"
+                        | "qa-source"
+                )
+            }
         }) {
             d.text = crate::privacy::redact_pii(&d.text);
         }
