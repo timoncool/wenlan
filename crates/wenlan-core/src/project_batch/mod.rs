@@ -162,7 +162,19 @@ pub fn matches_prompt(root: &Path, cwd: &str, prompt: &str) -> Result<bool> {
     if prompt.trim().is_empty() || input::unsafe_text(prompt) {
         return Ok(false);
     }
-    let project: Project = read(&root.join("project.json"))?;
+    let path = root.join("queue.json");
+    let queue: V = if path.exists() { read(&path)? } else { V::Null };
+    let project: Project = if let Some(profile) = queue["recall_profile"].as_str() {
+        ensure!(
+            profile.len() == 64 && profile.bytes().all(|b| b.is_ascii_hexdigit()),
+            "bad recall profile"
+        );
+        let cfg = fs::read(root.join(format!("{profile}.profile")))?;
+        ensure!(sha(&cfg) == profile, "changed recall profile");
+        serde_json::from_slice(&cfg)?
+    } else {
+        read(&root.join("project.json"))?
+    };
     let anchors = Regex::new(&project.anchors)?;
     let roots = Regex::new(&project.roots)?;
     let other = Regex::new(&project.other_topics)?;

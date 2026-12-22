@@ -13,6 +13,8 @@ struct Queue {
     plan: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     projection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recall_profile: Option<String>,
     jobs: BTreeMap<String, Job>,
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -360,6 +362,7 @@ pub fn adopt(root: &Path, digest: &str) -> Result<V> {
         .collect::<Result<Vec<_>>>()?;
     coverage::check(root, &m, &docs)?;
     q.projection = Some(digest.to_owned());
+    q.recall_profile = Some(m.fingerprint);
     save(&path, &q)?;
     Ok(
         json!({"adopted":digest,"reservations":q.jobs.len(),"packets":m.packets.len(),"submitted":0}),

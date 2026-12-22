@@ -76,12 +76,18 @@ async fn roundtrip_and_tamper() -> Result<()> {
         files.join("newer.rs"),
         format!("{} \n// C:/Users/Private/Notes\n", include_str!("graph.rs")),
     )?;
+    let mut profile: V = read(&root.join("project.json"))?;
+    profile["anchors"] = json!("Wenlan|extended-alias");
+    save(&root.join("delta/project.json"), &profile)?;
     let next = stage(&root).await?;
     let id = next["projection"].as_str().unwrap();
     assert_eq!(next["stats"]["parent"], hash);
     assert_ne!(hash, id);
     assert_eq!(stage(&root).await?["reproduced"], true);
+    assert!(!matches_prompt(&root, "/outside", "extended-alias")?);
     assert_eq!(adopt(&root, id)?["submitted"], 0);
+    assert!(matches_prompt(&root, "/outside", "extended-alias")?);
+    assert!(!matches_prompt(&root, "/outside", "unrelated")?);
     let (latest, _) = active(&root)?;
     assert_eq!(latest.packets[0].digest, *digest);
     assert_eq!(delta(&root).await?["review_prior"], 0);
