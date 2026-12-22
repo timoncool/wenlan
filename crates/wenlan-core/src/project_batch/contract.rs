@@ -33,61 +33,68 @@ fn string<'a>(v: &'a V, k: &str) -> Result<&'a str> {
     );
     Ok(t)
 }
-fn index(v: &V, n: usize) -> Result<usize> {
+pub(super) fn index(v: &V, n: usize) -> Result<usize> {
     let i = v["part"].as_u64().context("invalid part")? as usize;
     ensure!((1..=n).contains(&i), "unknown part");
     Ok(i - 1)
 }
+pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
+    let mut cited = vec![];
+    let claim = string(item, "claim")?;
+    string(item, "topic")?;
+    let state = string(item, "state")?;
+    let evidence = item["evidence"].as_array().context("evidence")?;
+    ensure!(!evidence.is_empty(), "missing proof");
+    let mut quotes = vec![];
+    for q in evidence {
+        let i = index(q, src.len())?;
+        let quote = string(q, "quote")?;
+        ensure!(
+            src[i]["text"]
+                .as_str()
+                .context("source text")?
+                .contains(quote),
+            "unsupported quote"
+        );
+        quotes.push(quote);
+        cited.push(i);
+    }
+    let proof = quotes.join("\n").to_lowercase();
+    static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d+(?:[.,]\d+)*\b").unwrap());
+    for n in NUM.find_iter(claim) {
+        ensure!(
+            NUM.find_iter(&proof).any(|a| a.as_str() == n.as_str()),
+            "number missing from citation"
+        )
+    }
+    if matches!(state, "implemented" | "release") {
+        ensure!(
+            evidence.iter().any(|q| {
+                let i = q["part"].as_u64().unwrap() as usize - 1;
+                !matches!(
+                    src[i]["role"].as_str(),
+                    Some("assistant" | "user" | "draft")
+                )
+            }),
+            "unverified implementation"
+        )
+    }
+    for edge in item["edges"].as_array().context("edges")? {
+        let a = string(edge, "from")?.to_lowercase();
+        let b = string(edge, "to")?.to_lowercase();
+        string(edge, "relation")?;
+        ensure!(
+            a != b && proof.contains(&a) && proof.contains(&b),
+            "unsubstantiated graph edge"
+        );
+    }
+    Ok(cited)
+}
 pub(super) fn validate(src: &[V], out: &V) -> Result<()> {
     let mut covered = vec![false; src.len()];
     for item in out["items"].as_array().context("items")? {
-        let claim = string(item, "claim")?;
-        string(item, "topic")?;
-        let state = string(item, "state")?;
-        let evidence = item["evidence"].as_array().context("evidence")?;
-        ensure!(!evidence.is_empty(), "missing proof");
-        let mut quotes = vec![];
-        for q in evidence {
-            let i = index(q, src.len())?;
-            let quote = string(q, "quote")?;
-            ensure!(
-                src[i]["text"]
-                    .as_str()
-                    .context("source text")?
-                    .contains(quote),
-                "unsupported quote"
-            );
-            quotes.push(quote);
+        for i in check_item(src, item)? {
             covered[i] = true;
-        }
-        let proof = quotes.join("\n").to_lowercase();
-        static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d+(?:[.,]\d+)*\b").unwrap());
-        for n in NUM.find_iter(claim) {
-            ensure!(
-                NUM.find_iter(&proof).any(|a| a.as_str() == n.as_str()),
-                "number missing from citation"
-            )
-        }
-        if matches!(state, "implemented" | "release") {
-            ensure!(
-                evidence.iter().any(|q| {
-                    let i = q["part"].as_u64().unwrap() as usize - 1;
-                    !matches!(
-                        src[i]["role"].as_str(),
-                        Some("assistant" | "user" | "draft")
-                    )
-                }),
-                "unverified implementation"
-            )
-        }
-        for edge in item["edges"].as_array().context("edges")? {
-            let a = string(edge, "from")?.to_lowercase();
-            let b = string(edge, "to")?.to_lowercase();
-            string(edge, "relation")?;
-            ensure!(
-                a != b && proof.contains(&a) && proof.contains(&b),
-                "unsubstantiated graph edge"
-            );
         }
     }
     for skipped in out["skipped"].as_array().context("skipped")? {
@@ -99,7 +106,7 @@ pub(super) fn validate(src: &[V], out: &V) -> Result<()> {
     ensure!(covered.iter().all(|b| *b), "incomplete response coverage");
     Ok(())
 }
-pub(super) fn extract(result: &V, src: &[V]) -> Result<(V, u64, u64)> {
+pub(super) fn decode(result: &V) -> Result<(V, u64, u64)> {
     ensure!(
         result["response"]["status_code"] == 200 && result["error"].is_null(),
         "request failed"
@@ -126,11 +133,15 @@ pub(super) fn extract(result: &V, src: &[V]) -> Result<(V, u64, u64)> {
         }
     }
     let v: V = serde_json::from_str(&text)?;
-    validate(src, &v)?;
     let u = &body["usage"];
     Ok((
         v,
         u["input_tokens"].as_u64().context("input usage")?,
         u["output_tokens"].as_u64().context("output usage")?,
     ))
+}
+pub(super) fn extract(result: &V, src: &[V]) -> Result<(V, u64, u64)> {
+    let (v, i, o) = decode(result)?;
+    validate(src, &v)?;
+    Ok((v, i, o))
 }

@@ -63,6 +63,13 @@ The direct adapter does not reconstruct Git history or unpack archives.
    retains the raw output and checked results; it is not an automatic retry.
    The claim checker verifies structural evidence, not entailment. Check
    meaning independently. Use actual input and output usage for cost.
+   **review** runs offline against the saved results. It produces one
+   private .review.json per returned packet, retaining item/edge indices,
+   unresolved part numbers and hashes. An exact quotation attributed to
+   the wrong part is realigned only when just one source part contains it;
+   this is recorded, not silently accepted. Structural candidate counts
+   are not proof of factual validity or full coverage. Review never changes
+   queue status, overwrites the raw answers or sends a retry.
 6. **apply --target-space <id>** only projects verified packets into native
    OKF concepts. It connects to an existing loopback daemon, checks the
    source Space, and requests a sync. Check the sync counters and the

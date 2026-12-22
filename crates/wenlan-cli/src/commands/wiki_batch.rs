@@ -19,6 +19,8 @@ enum Action {
     Prepare,
     /// Reread and verify the complete ledger and planned provider inputs.
     Verify,
+    /// Account for every returned claim, relation and fragment, locally. Does not authorize new charges.
+    Review,
     /// Inspect the native linked pages offline without a daemon or an API call.
     Preview,
     /// Wait for in-flight batches, download and check each as it finishes. No new jobs.
@@ -46,6 +48,7 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::Audit => project_batch::prepare(&root, true).await?,
         Action::Prepare => project_batch::prepare(&root, false).await?,
         Action::Verify => project_batch::verify(&root).await?,
+        Action::Review => project_batch::review(&root)?,
         Action::Preview => project_batch::materialize(&root)?,
         Action::Wait { key_file } => project_batch::wait_for_wave(&root, &key_file).await?,
         Action::Apply {

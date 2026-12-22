@@ -20,6 +20,8 @@ mod knowledge;
 pub use knowledge::materialize;
 mod plan;
 mod provider;
+mod review;
+pub use review::review;
 #[cfg(test)]
 mod tests;
 pub use plan::{prepare, verify};
