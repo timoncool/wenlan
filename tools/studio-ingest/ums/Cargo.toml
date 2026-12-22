@@ -1,0 +1,14 @@
+[package]
+name="ums-sections"
+edition="2024"
+version="0.1.0"
+[dependencies]
+tokf-common="=0.2.55"
+tokf-filter={version="=0.2.55",default-features=false}
+fastcdc="=5.0.0"
+anyhow="1"
+aho-corasick="1"
+[workspace]
+[profile.release]
+opt-level=1
+strip=true
