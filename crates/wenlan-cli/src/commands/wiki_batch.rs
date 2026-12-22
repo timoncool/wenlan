@@ -19,6 +19,11 @@ enum Action {
     AuditChats {
         #[arg(long)]
         projection: Option<String>,
+        /// Also check new Codex sessions not yet present in the source map.
+        #[arg(long)]
+        codex_dir: Vec<PathBuf>,
+        #[arg(long)]
+        claude_dir: Vec<PathBuf>,
     },
     /// Offline: calculate source changes and missing edit targets, preserving the entire active queue.
     Delta,
@@ -80,9 +85,11 @@ pub async fn run(args: Batch) -> Result<()> {
     let root = args.workspace.canonicalize()?;
     let stats = match args.action {
         Action::Audit => project_batch::prepare(&root, true).await?,
-        Action::AuditChats { projection } => {
-            project_batch::audit_chats(&root, projection.as_deref())?
-        }
+        Action::AuditChats {
+            projection,
+            codex_dir,
+            claude_dir,
+        } => project_batch::audit_chats(&root, projection.as_deref(), &codex_dir, &claude_dir)?,
         Action::Delta => project_batch::delta(&root).await?,
         Action::Stage => project_batch::stage(&root).await?,
         Action::Adopt { projection } => project_batch::adopt(&root, &projection)?,

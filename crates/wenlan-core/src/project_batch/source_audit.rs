@@ -12,7 +12,15 @@ struct Thread {
 fn increment(c: &mut Counts, k: &str) {
     *c.entry(k.into()).or_default() += 1;
 }
-pub fn audit_chats(root: &Path, id: Option<&str>) -> Result<V> {
+fn display_path(s: &str) -> String {
+    s.strip_prefix(r"\\?\").unwrap_or(s).replace('\\', "/")
+}
+pub fn audit_chats(
+    root: &Path,
+    id: Option<&str>,
+    codex: &[PathBuf],
+    claude: &[PathBuf],
+) -> Result<V> {
     let _audit = lock(&root.join("chat-audit"))?;
     let (manifest, ledger) = if let Some(h) = id {
         projection(root, h)?
@@ -44,7 +52,7 @@ pub fn audit_chats(root: &Path, id: Option<&str>) -> Result<V> {
             ) {
                 continue;
             }
-            let path = o.path.replace('\\', "/");
+            let path = display_path(&o.path);
             if !path.ends_with(".jsonl") && !path.ends_with(".jsonl.zst") {
                 increment(&mut counts, "other_session_formats");
                 continue;
@@ -73,6 +81,34 @@ pub fn audit_chats(root: &Path, id: Option<&str>) -> Result<V> {
             t.hashes.insert(e.hash.clone());
         }
         known.insert(e.hash, e.decision);
+    }
+    let mut extra = Vec::new();
+    for (kind, dirs) in [("codex", codex), ("claude", claude)] {
+        for dir in dirs {
+            for f in walkdir::WalkDir::new(dir.canonicalize()?).sort_by_file_name() {
+                let f = f?;
+                if !f.file_type().is_file() {
+                    continue;
+                }
+                let path = display_path(&f.path().to_string_lossy());
+                if !path.ends_with(".jsonl") && !path.ends_with(".jsonl.zst") {
+                    continue;
+                }
+                if let Some(t) = threads.get(&path) {
+                    ensure!(t.kind == kind, "conflicting kind for added source");
+                } else {
+                    extra.push((kind, path.clone()));
+                    threads.insert(
+                        path,
+                        Thread {
+                            kind,
+                            ..Default::default()
+                        },
+                    );
+                    increment(&mut counts, "new_sessions");
+                }
+            }
+        }
     }
     let rows:Vec<_>=threads.par_iter().map(|(path,t)|{
         let mut stats=Counts::new();
@@ -112,12 +148,26 @@ pub fn audit_chats(root: &Path, id: Option<&str>) -> Result<V> {
                         increment(&mut stats,&format!("anchor: {d}"));
                         continue;
                     }
+                    // Classify display-only differences against the exact prior
+                    // source, not a fuzzy match. Never use this to skip import.
+                    let trimmed=s.trim();
+                    let equivalent=|text:&str|{
+                        let digest=sha(text);
+                        t.hashes.contains(&digest).then_some(digest)
+                    };
+                    let normalized=equivalent(trimmed).map(|h|("trim",h))
+                        .or_else(||equivalent(&trimmed.replace("\r\n","\n")).map(|h|("newlines",h)))
+                        .or_else(||equivalent(&input::chats::legacy_normalized(s)).map(|h|("legacy_clean",h)));
+                    let prior=normalized.map(|(why,digest)|{
+                        increment(&mut stats,&format!("normalized: {why}"));
+                        json!({"algorithm":why,"digest":digest,"decision":known.get(&digest)})
+                    });
                     let class=if unrelated.is_match(s){"mixed"}
                         else if input::unsafe_text(s) || crate::quality_gate::check_credentials(s).is_some(){"guarded"}
                         else {"inspect"};
                     increment(&mut stats,&format!("anchor: {state}: {class}"));
                     if class=="inspect"{candidate.insert(hash.clone());}
-                    unresolved.push(json!({"pos":pos,"digest":hash,"actor":actor,"label":class,"match":state,"bytes":s.len()}));
+                    unresolved.push(json!({"pos":pos,"digest":hash,"actor":actor,"label":class,"match":state,"bytes":s.len(),"prior":prior}));
                 }
                 if before!=fs::metadata(raw).and_then(|m|m.modified()).ok(){increment(&mut stats,"changed_during_read");}
                 *stats.entry("prior_positions_not_seen".into()).or_default()+=t.rows.keys().filter(|k|!observed.contains(k)).count();
@@ -140,10 +190,13 @@ pub fn audit_chats(root: &Path, id: Option<&str>) -> Result<V> {
     }
     let stats = json!({"ledger":manifest.ledger,"workers":rayon::current_num_threads(),"sessions":threads.len(),
         "counts":counts,"inspect_distinct":possible.len(),"submitted":0});
-    let file = root
-        .join("chat-audit")
-        .join(format!("{}.json", manifest.ledger));
-    save(&file, &json!({"stats":stats,"files":pending}))?;
+    let name = if codex.is_empty() && claude.is_empty() {
+        manifest.ledger.clone()
+    } else {
+        format!("{}.extended", manifest.ledger)
+    };
+    let file = root.join("chat-audit").join(format!("{name}.json"));
+    save(&file, &json!({"stats":stats,"files":pending,"extra":extra}))?;
     Ok(stats)
 }
 #[tokio::test]
@@ -165,17 +218,23 @@ async fn finds_an_appended_turn_without_touching_the_queue() -> Result<()> {
     )?;
     prepare(&root, false).await?;
     let bytes = fs::read(root.join("plan.json"))?;
-    let first = audit_chats(&root, None)?;
+    let first = audit_chats(&root, None, &[], &[])?;
     assert_eq!(first["counts"]["same_line_exact"], 1);
     let mut f = fs::OpenOptions::new().append(true).open(&file)?;
     f.write_all(b"\0\0\n\xff\n{\"partial\":\n")?;
     f.write_all(turn("Wenlan next revision").as_bytes())?;
     f.write_all(turn("Wenlan unrelated").as_bytes())?;
     f.write_all(turn("Wenlan next revision").as_bytes())?;
-    let next = audit_chats(&root, None)?;
+    f.write_all(turn("  Wenlan source audit \n").as_bytes())?;
+    let next = audit_chats(&root, None, &[], &[])?;
+    assert_eq!(next["counts"]["normalized: trim"], 1);
     assert_eq!(next["counts"]["damaged_records"], 3);
     assert!(input::chats::extract(&file, "codex").is_err());
-    assert_eq!(next["inspect_distinct"], 1);
+    assert_eq!(next["inspect_distinct"], 2);
+    fs::write(sessions.join("added.jsonl"), turn("Wenlan extra turn"))?;
+    let extended = audit_chats(&root, None, &[sessions], &[])?;
+    assert_eq!(extended["counts"]["new_sessions"], 1);
+    assert_eq!(extended["inspect_distinct"], 3);
     assert_eq!(next["counts"]["anchor: no_match: mixed"], 1);
     assert_eq!(next["counts"]["copies_in_session"], 1);
     assert_eq!(fs::read(root.join("plan.json"))?, bytes);

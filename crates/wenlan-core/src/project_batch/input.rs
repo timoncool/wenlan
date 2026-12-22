@@ -4,6 +4,9 @@ use std::collections::BTreeSet;
 pub(super) mod chats {
     use super::*;
     include!("session.rs");
+    pub(in crate::project_batch) fn legacy_normalized(s: &str) -> String {
+        clean(s)
+    }
     type Message = (usize, String, String, String);
     pub(in crate::project_batch) fn extract(path: &Path, k: &str) -> Result<Vec<Message>> {
         read_session(path, k, |pos, reason, bytes| {
