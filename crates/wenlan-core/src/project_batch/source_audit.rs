@@ -121,6 +121,7 @@ pub fn audit_chats(
         let before=fs::metadata(raw).and_then(|m|m.modified()).ok();
         let mut damaged=Vec::new();
         let result=input::chats::read_session(raw,t.kind,|pos,reason,bad|{
+            if reason=="approval_session"{increment(&mut stats,"approval_sessions");}
             if let Some(bytes)=bad{
                 increment(&mut stats,"damaged_records");
                 damaged.push(json!({"pos":pos,"reason":reason,"bytes":bytes.len(),"sha256":sha(bytes)}));
@@ -157,6 +158,8 @@ pub fn audit_chats(
                     };
                     let normalized=equivalent(trimmed).map(|h|("trim",h))
                         .or_else(||equivalent(&trimmed.replace("\r\n","\n")).map(|h|("newlines",h)))
+                        .or_else(||equivalent(&trimmed.replace("\n ","\n")).map(|h|("indent",h)))
+                        .or_else(||equivalent(&trimmed.lines().map(str::trim_end).collect::<Vec<_>>().join("\n")).map(|h|("trailing_space",h)))
                         .or_else(||equivalent(&input::chats::legacy_normalized(s)).map(|h|("legacy_clean",h)));
                     let prior=normalized.map(|(why,digest)|{
                         increment(&mut stats,&format!("normalized: {why}"));
@@ -232,8 +235,14 @@ async fn finds_an_appended_turn_without_touching_the_queue() -> Result<()> {
     assert!(input::chats::extract(&file, "codex").is_err());
     assert_eq!(next["inspect_distinct"], 2);
     fs::write(sessions.join("added.jsonl"), turn("Wenlan extra turn"))?;
+    let g = sessions.join("guardian.jsonl");
+    let meta =
+        json!({"type":"session_meta","payload":{"source":{"subagent":{"other":"guardian"}}}});
+    fs::write(&g, format!("{meta}\n{}", turn("Wenlan mirrored approval")))?;
+    assert!(input::chats::extract(&g, "codex")?.is_empty());
     let extended = audit_chats(&root, None, &[sessions], &[])?;
-    assert_eq!(extended["counts"]["new_sessions"], 1);
+    assert_eq!(extended["counts"]["new_sessions"], 2);
+    assert_eq!(extended["counts"]["approval_sessions"], 1);
     assert_eq!(extended["inspect_distinct"], 3);
     assert_eq!(next["counts"]["anchor: no_match: mixed"], 1);
     assert_eq!(next["counts"]["copies_in_session"], 1);

@@ -145,3 +145,69 @@ fn evidence_rejects_wrong_numbers_missing_parts_and_fake_quotes() {
     v["items"] = json!([]);
     assert!(contract::validate(src.as_array().unwrap(), &v).is_err());
 }
+#[test]
+fn preserve_annotated_rule_without_admitting_the_mixed_parent() -> Result<()> {
+    let p: Project = serde_json::from_value(
+        json!({"name":"Music","roots":"/musical/","anchors":"UMS","other_topics":"other-project|<response-annotations>","packet_tokens":5000,"request_tokens":1024}),
+    )?;
+    let policy = input::Policy::new(&p)?;
+    let anns = json!([{"text":"UMS: install?","annotation":"only after verification"},{"text":"UMS other-project","annotation":"private"}]);
+    let text=format!("<response-annotations>{anns}</response-annotations>\n## My request:\nUMS: do not change the archive");
+    let o = Origin {
+        kind: "codex".into(),
+        actor: "user".into(),
+        path: "a/session.jsonl".into(),
+        reason: "turn:mixed".into(),
+        scope: "review".into(),
+        pos: "123".into(),
+        stamp: "2026-01-01".into(),
+        target: String::new(),
+    };
+    let mut docs = vec![Document {
+        digest: sha(&text),
+        text,
+        origins: vec![o],
+    }];
+    input::supplement_turns(&mut docs, &policy);
+    assert_eq!(docs.len(), 3);
+    assert_eq!(policy.assess(&mut docs[0]), "hold:mixed");
+    assert!(docs[1].text.contains("only after verification"));
+    assert!(!docs[1].text.contains("private"));
+    assert!(docs[2].origins[0].reason.contains(&docs[0].digest));
+    assert_eq!(docs[2].origins[0].pos, "123");
+    let mut chain = vec![];
+    let texts = vec![
+        "UMS rules".to_string(),
+        docs[1].text.clone(),
+        "next turn".to_string(),
+    ];
+    for (i, text) in texts.iter().enumerate() {
+        let mut o = docs[1].origins[0].clone();
+        if i != 1 {
+            o.reason = "turn:context".into();
+            o.scope = "ums".into();
+        }
+        o.pos = (123 + i).to_string();
+        chain.push(Entry {
+            hash: sha(text),
+            bytes: text.len(),
+            origins: vec![o],
+            decision: if i == 2 {
+                "hold:unresolved"
+            } else {
+                "hold:context"
+            }
+            .into(),
+            clean: sha(text),
+            size: text.len(),
+            recipe: vec![],
+        });
+    }
+    policy.conversations(&mut chain, &texts);
+    assert!(chain.iter().all(|e| e.decision == "ready"));
+    chain[0].decision = "hold:mixed".into();
+    chain[2].decision = "hold:unresolved".into();
+    policy.conversations(&mut chain, &texts);
+    assert_eq!(chain[2].decision, "hold:unresolved");
+    Ok(())
+}

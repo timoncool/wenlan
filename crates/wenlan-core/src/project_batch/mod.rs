@@ -69,6 +69,10 @@ struct Project {
     /// Include provenance held in edit metadata. Older snapshots remain reproducible.
     #[serde(default)]
     edit_targets: bool,
+    /// Recover independently scoped turns from annotated Codex envelopes.
+    /// The original document remains in the ledger, including mixed records.
+    #[serde(default)]
+    structured_turns: bool,
     #[serde(default)]
     snapshot: Option<PathBuf>,
     #[serde(default)]

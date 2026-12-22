@@ -58,6 +58,16 @@ pub(super) mod chats {
                     continue;
                 }
             };
+            if k == "codex"
+                && v["type"] == "session_meta"
+                && v["payload"]["source"]["subagent"]["other"] == "guardian"
+            {
+                // Approval transcripts can contain mirrors of unrelated sessions.
+                // They're not an author, a source or a context bridge.
+                omitted(i + 1, "approval_session", None)?;
+                out.clear();
+                break;
+            }
             let start = out.len();
             let ignored = session.ignored;
             let seen = k == "claude"
@@ -334,8 +344,105 @@ pub(super) async fn collect(p: &Project, root: &Path) -> Result<Vec<Document>> {
             docs[i].origins.push(origin);
         }
     }
+    if p.structured_turns {
+        let policy = Policy::new(p)?;
+        supplement_turns(&mut docs, &policy);
+    }
     ensure!(!docs.is_empty(), "no input documents");
     Ok(docs)
+}
+
+pub(super) fn supplement_turns(docs: &mut Vec<Document>, policy: &Policy) {
+    // Only extract a complete, independently attributable unit. No cutting
+    // arbitrary prose at a keyword or moving context between user turns.
+    let extra: Vec<_> = docs
+        .par_iter()
+        .map(|d| {
+            let mut out = vec![];
+            let body = d.text.trim();
+            if !body.contains("<response-annotations>") && !body.contains("## My request:") {
+                return out;
+            }
+            let mut keep = |unit: &str, part: &str| {
+                let unit = unit.trim();
+                if unit.is_empty()
+                    || !policy.anchors.is_match(unit)
+                    || policy.other.is_match(unit)
+                    || NOISE.is_match(unit)
+                    || unsafe_text(unit)
+                    || crate::quality_gate::check_credentials(unit).is_some()
+                {
+                    return;
+                }
+                let digest = sha(unit);
+                for origin in &d.origins {
+                    if origin.actor != "user"
+                        || !matches!(
+                            origin.kind.as_str(),
+                            "codex" | "rust-supplement" | "legacy-chat" | "codex-projection"
+                        )
+                        || origin.reason.contains("summary")
+                        || SENSITIVE.is_match(&origin.path)
+                        || policy.other.is_match(&origin.path.replace('\\', "/"))
+                    {
+                        continue;
+                    }
+                    let mut o = origin.clone();
+                    o.reason = format!("envelope:{}:{part}", d.digest);
+                    o.scope = "review".into();
+                    out.push((digest.clone(), unit.to_owned(), o));
+                }
+            };
+            if let Some((_, tail)) = body.split_once("<response-annotations>") {
+                if let Some((json, _)) = tail.split_once("</response-annotations>") {
+                    if let Ok(items) = serde_json::from_str::<Vec<V>>(json) {
+                        for (i, v) in items.iter().enumerate() {
+                            let (Some(text), Some(comment)) =
+                                (v["text"].as_str(), v["annotation"].as_str())
+                            else {
+                                continue;
+                            };
+                            if text.trim().is_empty() || comment.trim().is_empty() {
+                                continue;
+                            }
+                            keep(
+                                &format!(
+                                    "Цитата агента: {text}\nКомментарий пользователя: {comment}"
+                                ),
+                                &format!("annotation:{i}"),
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some((intro, request)) = body.split_once("## My request:") {
+                if !request.contains("## My request:")
+                    && (intro.contains("</response-annotations>")
+                        || intro.contains("# Files mentioned by the user:")
+                        || intro.contains("# Files pasted by the user:"))
+                {
+                    keep(request, "request");
+                }
+            }
+            out
+        })
+        .collect();
+    let mut ids: HashMap<_, _> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.digest.clone(), i))
+        .collect();
+    for (digest, text, o) in extra.into_iter().flatten() {
+        let i = *ids.entry(digest.clone()).or_insert_with(|| {
+            docs.push(Document {
+                digest,
+                text,
+                origins: vec![],
+            });
+            docs.len() - 1
+        });
+        docs[i].origins.push(o);
+    }
 }
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i-u)-----BEGIN [A-Z0-9 -]*PRIVATE KEY|\b(?:sk[-_]|oc_sk_|github_pat_|gh[pousr]_|hf_|xox[baprs]-|AKIA|AIzaSy|glpat-|eyJhbGci)[\w-]{12,}|\b\d{7,12}:[\w-]{30,}|https?://[a-z0-9._%+-]+:[a-z0-9._%+!=~-]+@|(?:bearer\s+|(?:password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|bot_token|auth_token|private_key|cookie|authorization)\s*["']?\s*[:=]\s*["']?)[a-z0-9_./+~=-]{8,}|data:(?:image|audio|video)/[\w+.-]+;base64,"#).unwrap()
@@ -548,6 +655,16 @@ impl Policy {
                 for (_, idx, occ) in rows {
                     let e = &entries[idx];
                     let o = &e.origins[occ];
+                    if o.reason.starts_with("envelope:") {
+                        // A derived annotation is outside the timeline. Only the
+                        // original turn may open or close a conversation window.
+                        if matches!(e.decision.as_str(), "hold:context" | "ready")
+                            && self.anchors.is_match(&texts[idx])
+                        {
+                            out.push((idx, occ));
+                        }
+                        continue;
+                    }
                     if !matches!(
                         e.decision.as_str(),
                         "hold:context" | "hold:unresolved" | "ready"

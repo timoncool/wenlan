@@ -210,6 +210,24 @@ fn requests(
                     if !labels.is_empty() {
                         v["components"] = json!(labels);
                     }
+                    if matches!(
+                        o.kind.as_str(),
+                        "codex"
+                            | "claude"
+                            | "legacy-chat"
+                            | "codex-projection"
+                            | "rust-supplement"
+                            | "claude-export"
+                    ) {
+                        v.as_object_mut().unwrap().remove("file");
+                        v["thread"] = json!(&sha(&path)[..16]);
+                    }
+                    if o.reason.ends_with("research")
+                        && (path.ends_with(".patch") || path.ends_with(".diff"))
+                    {
+                        v["role"] = json!("draft");
+                        v["revision"] = json!("proposal");
+                    }
                     if v["revision"].is_null() {
                         v["revision"] = json!(match o.scope.as_str() {
                             "reference" => "reference",
