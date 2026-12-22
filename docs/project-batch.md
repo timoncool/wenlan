@@ -1,0 +1,71 @@
+# Project extraction in Wenlan
+
+`wenlan repo batch --workspace <private-folder> <action>` is part of the
+Wenlan CLI and core. The private workspace is not a repository, a source
+folder or the daemon data directory. Its ledgers, requests, provider
+results and literature are private. Do not commit them.
+
+Example project.json for a local project (use absolute paths):
+
+```json
+{
+  "name": "My project",
+  "sources": [
+    {"path": "D:/project/docs", "kind": "files"},
+    {"path": "D:/project/sessions", "kind": "codex", "mixed": true}
+  ],
+  "roots": "(?i)/project/docs/",
+  "anchors": "(?i)my project",
+  "other_topics": "(?i)other project",
+  "packet_tokens": 1000000,
+  "request_tokens": 12000
+}
+```
+
+An optional `snapshot` is an absolute path to an existing studio-ingest
+SQLite snapshot with `records` and FastCDC/Zstandard `documents`; it is opened
+read-only. This reuses the legacy inventory without running an external
+importer. For direct folders, use `files` for text and `claude`, `codex`
+or `posts` for JSONL. A dedicated source is a positive attribution; mark
+shared roots mixed. Do not point files at an entire home directory.
+The direct adapter does not reconstruct Git history or unpack archives.
+
+1. **audit** (offline): verify snapshot structure, backreferences, lengths
+   and SHA-256; review audit.json and audit.jsonl. Each counter triple is
+   documents, occurrences, bytes. A hold is **not** a processed document.
+   Match roots against normalized paths; anchors against text; other_topics
+   against both. Optional trusted_records and local_only match
+   kind:scope:reason:path. They are local policy, not authorization. Check
+   all categories and mixed sessions; patterns cannot prove semantic scope.
+2. **prepare** (offline): write ledger.jsonl, plan.json and named packet
+   files. Only the digests in the current plan are live. Files from older
+   dry runs are not queued. Only unique forward ranges are sent. The ledger
+   lists reuse by document and UTF-8 byte coordinates. Token counts use
+   o200k_base, include instructions and schema, and are estimates.
+3. **verify** (offline): replay from the original source, compare every
+   request, then restore admitted texts from serialized inputs and the
+   reuse map, checking SHA-256. Inspect the transfer projection as well;
+   reversibility alone does not establish safety, coverage or quality.
+4. **advance --key-file <path>** is a paid OpenAI operation. Use only with
+   authorization for the project and after checking provenance and privacy.
+   The token is not a CLI argument. The project lock and queue.json track
+   up to three pending submissions, including uncertain outcomes. Only one
+   queue per project; never start an independent copy for the same operation.
+   Use **advance --key-file <path> --collect-only** for status and results
+   without submitting new work. On an ambiguous create, Wenlan looks up the
+   matching input id and digest instead of charging again. Never clear a
+   pending reservation based on a timeout.
+5. Review receipts and returned knowledge between waves. Completed means
+   the provider finished, not that the result was accepted. Missing,
+   incomplete, ungrounded, or skipped content stops replenishment. A review
+   retains the raw output and checked results; it is not an automatic retry.
+   The claim checker verifies structural evidence, not entailment. Check
+   meaning independently. Use actual input and output usage for cost.
+6. **apply --target-space <id>** only projects verified packets into native
+   OKF concepts. It connects to an existing loopback daemon, checks the
+   source Space, and requests a sync. Check the sync counters and the
+   resulting page links, graph and recall independently. A queued sync
+   isn't proof of retrieval. Do not confuse OKF links with typed KG edges.
+
+Keep an active plan unchanged. Source deltas and reprocessing failed
+parts require separate accounting; never resubmit successful work.
