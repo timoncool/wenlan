@@ -1,0 +1,147 @@
+//! Project-scale knowledge extraction. No provider access while preparing or verifying.
+use anyhow::{ensure, Context, Result};
+use rayon::prelude::*;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as V};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    io::{BufRead, BufReader, BufWriter, Write},
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+use tempfile::NamedTempFile;
+mod contract;
+mod coverage;
+mod input;
+mod plan;
+mod provider;
+pub use plan::{prepare, verify};
+pub use provider::advance;
+
+fn sha(s: impl AsRef<[u8]>) -> String {
+    format!("{:x}", Sha256::digest(s.as_ref()))
+}
+fn read<T: serde::de::DeserializeOwned>(p: &Path) -> Result<T> {
+    Ok(serde_json::from_reader(BufReader::new(
+        fs::File::open(p).with_context(|| format!("open {}", p.display()))?,
+    ))?)
+}
+fn save(p: &Path, v: &impl Serialize) -> Result<()> {
+    let mut f = NamedTempFile::new_in(p.parent().context("no parent")?)?;
+    {
+        let mut w = BufWriter::new(&mut f);
+        serde_json::to_writer(&mut w, v)?;
+        w.flush()?;
+    }
+    f.as_file().sync_all()?;
+    f.persist(p)?;
+    Ok(())
+}
+fn lock(root: &Path) -> Result<fs::File> {
+    fs::create_dir_all(root)?;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("project.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&f).context("another Wenlan batch operation is running")?;
+    Ok(f)
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Project {
+    name: String,
+    #[serde(default)]
+    snapshot: Option<PathBuf>,
+    #[serde(default)]
+    sources: Vec<Source>,
+    /// Positive attribution for local-only discovery. Never an implicit upload grant.
+    roots: String,
+    anchors: String,
+    other_topics: String,
+    #[serde(default)]
+    trusted_records: String,
+    #[serde(default)]
+    local_only: String,
+    packet_tokens: usize,
+    request_tokens: usize,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Source {
+    path: PathBuf,
+    kind: String,
+    #[serde(default)]
+    mixed: bool,
+}
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Origin {
+    kind: String,
+    path: String,
+    pos: String,
+    stamp: String,
+    actor: String,
+    scope: String,
+    reason: String,
+}
+struct Document {
+    digest: String,
+    text: String,
+    origins: Vec<Origin>,
+}
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    hash: String,
+    bytes: usize,
+    origins: Vec<Origin>,
+    decision: String,
+    clean: String,
+    size: usize,
+    recipe: Vec<[usize; 3]>,
+}
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+struct Part {
+    doc: usize,
+    start: usize,
+    end: usize,
+}
+#[derive(Serialize, Deserialize)]
+struct Request {
+    key: String,
+    tokens: usize,
+    parts: Vec<Part>,
+}
+#[derive(Serialize, Deserialize)]
+struct Packet {
+    digest: String,
+    tokens: usize,
+    bytes: usize,
+    requests: Vec<Request>,
+}
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    project: String,
+    fingerprint: String,
+    ledger: String,
+    packets: Vec<Packet>,
+    stats: V,
+}
+fn packet_path(root: &Path, hash: &str) -> PathBuf {
+    root.join(format!("{hash}.jsonl"))
+}
+fn load(root: &Path) -> Result<Manifest> {
+    let m: Manifest = read(&root.join("plan.json"))?;
+    ensure!(
+        m.fingerprint == sha(fs::read(root.join("project.json"))?),
+        "project changed; prepare again"
+    );
+    ensure!(
+        m.ledger == sha(fs::read(root.join("ledger.jsonl"))?),
+        "ledger changed"
+    );
+    Ok(m)
+}

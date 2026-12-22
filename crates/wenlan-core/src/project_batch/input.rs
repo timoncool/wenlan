@@ -1,0 +1,356 @@
+use super::*;
+use std::collections::BTreeSet;
+#[allow(dead_code)]
+mod chats {
+    use super::*;
+    include!("session.rs");
+    pub(super) fn extract(path: &Path, k: &str) -> Result<Vec<(usize, String, String, String)>> {
+        let mut session = Session::default();
+        let mut out = vec![];
+        for (i, line) in BufReader::new(fs::File::open(path)?).lines().enumerate() {
+            let s = line?;
+            if s.trim().is_empty() {
+                continue;
+            }
+            let v: V = serde_json::from_str(&s)
+                .with_context(|| format!("invalid transcript {}:{}", path.display(), i + 1))?;
+            session.parse(k, &v);
+            for e in session.items.drain(..).chain(session.alt.drain(..)) {
+                let mut body = st(&e["text"]);
+                if body.is_empty() && e["via"] == "completed" {
+                    body = st(&v["payload"]["item"]["text"])
+                }
+                if !body.is_empty() {
+                    out.push((
+                        i + 1,
+                        body.to_owned(),
+                        st(&e["role"]).into(),
+                        st(&e["time"]).into(),
+                    ))
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+include!("terminal.rs");
+
+type Blocks = Vec<[usize; 3]>;
+fn decode(packed: Vec<u8>, stored: usize, recipe: Vec<u8>) -> Result<(Vec<u8>, Blocks)> {
+    let data = zstd::bulk::decompress(&packed, stored)?;
+    ensure!(data.len() == stored, "inconsistent zstd length");
+    Ok((data, serde_json::from_slice(&recipe)?))
+}
+fn restore(docs: &[Document], size: usize, data: &[u8], recipe: Blocks) -> Result<String> {
+    let mut dst = Vec::with_capacity(size);
+    let mut offset: usize = 0;
+    for [d, a, b] in recipe {
+        ensure!(
+            a < b && d <= docs.len() && b - a <= size - dst.len(),
+            "invalid reference"
+        );
+        if d < docs.len() {
+            dst.extend_from_slice(
+                docs[d]
+                    .text
+                    .as_bytes()
+                    .get(a..b)
+                    .context("invalid parent span")?,
+            )
+        } else if a == dst.len() {
+            let next = offset.checked_add(b - a).context("span overflow")?;
+            dst.extend_from_slice(data.get(offset..next).context("truncated payload")?);
+            offset = next;
+        } else {
+            ensure!(b <= dst.len(), "forward reference");
+            dst.extend_from_within(a..b);
+        }
+    }
+    ensure!(
+        offset == data.len() && size == dst.len(),
+        "unaccounted bytes"
+    );
+    Ok(String::from_utf8(dst)?)
+}
+async fn snapshot(path: &Path) -> Result<Vec<Document>> {
+    let db = libsql::Builder::new_local(path)
+        .flags(libsql::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .build()
+        .await?;
+    let con = db.connect()?;
+    con.execute_batch("PRAGMA query_only=ON; BEGIN;").await?;
+    let mut rows = con
+        .query(
+            "select id,digest,size,stored,recipe,payload from documents order by id",
+            (),
+        )
+        .await?;
+    let mut docs = Vec::new();
+    loop {
+        let mut batch = vec![];
+        let mut raw = 0;
+        while raw < 128 * 1024 * 1024 {
+            let Some(r) = rows.next().await? else { break };
+            ensure!(
+                r.get::<i64>(0)? as usize == docs.len() + batch.len(),
+                "document index gap"
+            );
+            let size = usize::try_from(r.get::<i64>(2)?)?;
+            let stored = usize::try_from(r.get::<i64>(3)?)?;
+            ensure!(stored <= size, "invalid document length");
+            batch.push((
+                r.get::<String>(1)?,
+                size,
+                stored,
+                r.get::<Vec<u8>>(4)?,
+                r.get::<Vec<u8>>(5)?,
+            ));
+            raw += size;
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let unpacked: Vec<_> = batch
+            .into_par_iter()
+            .map(|(h, n, z, r, p)| decode(p, z, r).map(|(v, b)| (h, n, v, b)))
+            .collect::<Result<_>>()?;
+        let begin = docs.len();
+        for (digest, n, v, recipe) in unpacked {
+            docs.push(Document {
+                digest,
+                text: restore(&docs, n, &v, recipe)?,
+                origins: vec![],
+            });
+        }
+        docs[begin..].par_iter().try_for_each(|doc| -> Result<()> {
+            ensure!(sha(&doc.text) == doc.digest, "snapshot digest mismatch");
+            Ok(())
+        })?;
+        eprintln!("Verified {} document hashes", docs.len());
+    }
+    drop(rows);
+    let ids: HashMap<_, _> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.digest.clone(), i))
+        .collect();
+    ensure!(docs.len() == ids.len(), "duplicate document digest");
+    let mut rs = con
+        .query(
+            "select digest,kind,path,pos,stamp,actor,scope,reason from records order by id",
+            (),
+        )
+        .await?;
+    while let Some(r) = rs.next().await? {
+        let id = *ids
+            .get(&r.get::<String>(0)?)
+            .context("unmatched source record")?;
+        docs[id].origins.push(Origin {
+            kind: r.get(1)?,
+            path: r.get(2)?,
+            pos: r.get(3)?,
+            stamp: r.get(4)?,
+            actor: r.get(5)?,
+            scope: r.get(6)?,
+            reason: r.get(7)?,
+        });
+    }
+    ensure!(
+        docs.iter().all(|d| !d.origins.is_empty()),
+        "document without origin"
+    );
+    con.execute_batch("ROLLBACK;").await?;
+    Ok(docs)
+}
+pub(super) async fn collect(p: &Project, root: &Path) -> Result<Vec<Document>> {
+    let mut docs = if let Some(path) = &p.snapshot {
+        snapshot(path).await?
+    } else {
+        vec![]
+    };
+    if !p.sources.is_empty() {
+        let mut ids: HashMap<_, _> = docs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.digest.clone(), i))
+            .collect();
+        let mut files = vec![];
+        for src in &p.sources {
+            ensure!(
+                matches!(src.kind.as_str(), "claude" | "codex" | "posts" | "files"),
+                "unknown source type"
+            );
+            for f in walkdir::WalkDir::new(src.path.canonicalize()?)
+                .sort_by_file_name()
+                .into_iter()
+                .filter_entry(|e| e.file_name() != ".git")
+            {
+                let f = f?;
+                if !f.file_type().is_file() {
+                    continue;
+                }
+                ensure!(!f.path().starts_with(root), "output inside input");
+                if src.kind != "files" && f.path().extension().is_none_or(|s| s != "jsonl") {
+                    continue;
+                }
+                files.push((src, f.into_path()));
+            }
+        }
+        let parsed: Vec<Vec<_>> = files
+            .into_par_iter()
+            .map(|(s, path)| -> Result<_> {
+                let rows = if s.kind == "files" {
+                    let bytes = fs::read(&path)?;
+                    match String::from_utf8(bytes) {
+                        Ok(text) if !text.contains('\0') => {
+                            vec![(0, text, String::new(), String::new())]
+                        }
+                        _ => vec![(0, String::new(), String::new(), String::new())],
+                    }
+                } else {
+                    chats::extract(&path, &s.kind)?
+                };
+                Ok(rows
+                    .into_iter()
+                    .map(|(line, text, actor, stamp)| {
+                        let binary = text.is_empty() && s.kind == "files";
+                        (
+                            sha(&text),
+                            text,
+                            Origin {
+                                kind: if binary {
+                                    "binary".into()
+                                } else {
+                                    s.kind.clone()
+                                },
+                                path: path.to_string_lossy().into_owned(),
+                                pos: line.to_string(),
+                                stamp,
+                                actor,
+                                scope: if s.mixed { "review" } else { "direct" }.into(),
+                                reason: "source".into(),
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>())
+            })
+            .collect::<Result<_>>()?;
+        for (digest, text, origin) in parsed.into_iter().flatten() {
+            let i = *ids.entry(digest.clone()).or_insert_with(|| {
+                docs.push(Document {
+                    digest,
+                    text,
+                    origins: vec![],
+                });
+                docs.len() - 1
+            });
+            docs[i].origins.push(origin);
+        }
+    }
+    ensure!(!docs.is_empty(), "no input documents");
+    Ok(docs)
+}
+static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)-----BEGIN [^\n]*PRIVATE KEY|(?:sk[-_]|oc_sk_|github_pat_|gh[pousr]_|hf_|xox[baprs]-|AKIA|AIzaSy|glpat-|eyJhbGci)[\w-]{12,}|\b\d{7,12}:[\w-]{30,}|https?://[^/\s:@]+:[^/\s@]+@|(?:bearer\s+|(?:password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|bot_token|auth_token|private_key|cookie|authorization)\s*["']?\s*[:=]\s*["']?)[a-z0-9_./+~=-]{8,}|data:(?:image|audio|video)/[\w+.-]+;base64,"#).unwrap()
+});
+static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[/\\!])(?:\.env(?:\..*)?|id_(?:rsa|ed25519)|\.npmrc|credentials[^/\\]*|[^/\\]*\.(?:pem|pfx|key|kdbx|p12|jks)|КОДЕКС\.txt)$").unwrap()
+});
+static NOISE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^(?:PS [a-z]:\\| *Compiling \S+ v\d|OpenAI Codex v|>>> SENDER USER MESSAGES|(?:\[\d+\] )?tool exec result:|cargo:rerun-if-|<environment_context>|<guardian_|<tool_result|<tool_use|<local-command|<system-reminder>|<subagent_notification>|<permissions instructions>|# AGENTS\.md instructions|Chunk ID: \w+|Process exited with code \d)|\x00|\u{fffd}").unwrap()
+});
+pub(super) fn unsafe_text(t: &str) -> bool {
+    SECRET.is_match(t) || NOISE.is_match(t)
+}
+pub(super) struct Policy {
+    roots: Regex,
+    anchors: Regex,
+    other: Regex,
+    allow: Option<Regex>,
+    local: Option<Regex>,
+}
+impl Policy {
+    pub fn new(p: &Project) -> Result<Self> {
+        let optional = |pat: &str| {
+            if pat.is_empty() {
+                Ok(None)
+            } else {
+                Regex::new(pat).map(Some)
+            }
+        };
+        let me = Self {
+            roots: Regex::new(&p.roots)?,
+            anchors: Regex::new(&p.anchors)?,
+            other: Regex::new(&p.other_topics)?,
+            allow: optional(&p.trusted_records)?,
+            local: optional(&p.local_only)?,
+        };
+        ensure!(
+            !me.roots.is_match("")
+                && !me.anchors.is_match("")
+                && !me.other.is_match("")
+                && !me.allow.as_ref().is_some_and(|r| r.is_match("")),
+            "empty project matcher"
+        );
+        Ok(me)
+    }
+    pub fn assess(&self, d: &mut Document) -> String {
+        let path = |o: &Origin| o.path.replace('\\', "/");
+        if d.origins.iter().any(|o| {
+            SENSITIVE.is_match(&o.path)
+                || matches!(o.kind.as_str(), "credential-ref" | "library-row" | "binary")
+        }) {
+            return "local:private".into();
+        }
+        if SECRET.is_match(&d.text) {
+            return "hold:secrets".into();
+        }
+        if d.text.contains("OpenAI Codex v") {
+            let mut cuts = Exclusions::new();
+            report(&[("report".into(), d.text.clone())], &mut cuts);
+            if let Some(c) = cuts.get("report") {
+                for &(a, b) in c.iter().rev() {
+                    d.text.replace_range(a..b, "")
+                }
+            }
+        }
+        if d.text.trim().is_empty() {
+            return "local:empty".into();
+        }
+        if unsafe_text(&d.text) {
+            return "hold:noise".into();
+        }
+        let mut attributed = false;
+        let mut related = false;
+        let mut all_local = true;
+        for o in &d.origins {
+            let path = path(o);
+            let key = format!("{}:{}:{}:{}", o.kind, o.scope, o.reason, path);
+            if self.local.as_ref().is_some_and(|r| r.is_match(&key)) {
+                continue;
+            }
+            all_local = false;
+            let trusted = self.allow.as_ref().is_some_and(|r| r.is_match(&key));
+            let project = self.roots.is_match(&path);
+            related |= project || trusted;
+            if !self.other.is_match(&path)
+                && (trusted || o.scope == "direct" || (project && o.scope != "review"))
+            {
+                attributed = true
+            }
+        }
+        if all_local {
+            return "local:profile".into();
+        }
+        if self.other.is_match(&d.text) {
+            return "hold:mixed".into();
+        }
+        if attributed {
+            return "ready".into();
+        }
+        if self.anchors.is_match(&d.text) || related {
+            return "hold:context".into();
+        }
+        "hold:unresolved".into()
+    }
+}

@@ -34,6 +34,7 @@ pub mod team;
 pub mod tool;
 pub mod web;
 pub mod wiki;
+pub mod wiki_batch;
 pub mod wiki_refresh;
 pub mod wiki_local;
 

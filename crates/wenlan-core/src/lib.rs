@@ -87,6 +87,7 @@ pub mod post_ingest;
 pub mod post_write;
 pub mod presence;
 pub mod privacy;
+pub mod project_batch;
 pub mod prompts;
 pub mod provenance;
 pub mod quality_gate;

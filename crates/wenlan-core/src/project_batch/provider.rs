@@ -1,0 +1,313 @@
+//! Resumable Responses Batch transport. Files and credentials never pass through a shell.
+use super::*;
+use reqwest::{
+    header,
+    multipart::{Form, Part as Upload},
+    Client, RequestBuilder,
+};
+use std::time::Duration;
+const BASE: &str = "https://api.openai.com/v1";
+const SLOTS: usize = 3;
+#[derive(Default, Serialize, Deserialize)]
+struct Queue {
+    plan: String,
+    jobs: BTreeMap<String, Job>,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Job {
+    file: Option<String>,
+    attempted: bool,
+    batch: Option<String>,
+    phase: String,
+    input: u64,
+    output: u64,
+    verified: usize,
+    failed: usize,
+    skipped: usize,
+    created: Option<i64>,
+    ended: Option<i64>,
+}
+fn connect(key: &Path) -> Result<Client> {
+    let raw = fs::read_to_string(key)?;
+    let s = raw.trim_start_matches('\u{feff}').trim();
+    let re = Regex::new(r"\bsk-[a-zA-Z0-9_-]{16,}")?;
+    let mut found = re.find_iter(s);
+    let token = found.next().context("missing credential")?.as_str();
+    ensure!(found.next().is_none(), "multiple credentials in file");
+    let mut headers = header::HeaderMap::new();
+    let mut value = header::HeaderValue::from_str(&format!("Bearer {token}"))?;
+    value.set_sensitive(true);
+    headers.insert(header::AUTHORIZATION, value);
+    Ok(Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
+        .timeout(Duration::from_secs(600))
+        .connect_timeout(Duration::from_secs(30))
+        .build()?)
+}
+async fn json_reply(r: RequestBuilder) -> Result<V> {
+    let response = r.send().await?.error_for_status()?;
+    ensure!(response.status().is_success(), "unexpected redirect");
+    Ok(response.json().await?)
+}
+fn id(v: &V, key: &str) -> Result<String> {
+    let s = v[key].as_str().context("missing provider id")?;
+    ensure!(
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+        "invalid provider id"
+    );
+    Ok(s.to_owned())
+}
+async fn reconcile(client: &Client, digest: &str, file: &str) -> Result<String> {
+    let mut cursor = String::new();
+    loop {
+        let mut r = client.get(format!("{BASE}/batches?limit=100"));
+        if !cursor.is_empty() {
+            r = r.query(&[("after", &cursor)])
+        }
+        let page = json_reply(r).await?;
+        for job in page["data"].as_array().context("batch page")? {
+            if job["metadata"]["wenlan"] == digest && job["input_file_id"] == file {
+                return id(job, "id");
+            }
+        }
+        if page["has_more"] != true {
+            anyhow::bail!(
+                "unknown batch creation outcome for {digest}; no automatic retry or charge"
+            )
+        }
+        let next = id(&page, "last_id")?;
+        ensure!(next != cursor, "pagination stalled");
+        cursor = next;
+    }
+}
+pub(super) fn read_inputs(root: &Path, p: &Packet) -> Result<Vec<u8>> {
+    let bytes = fs::read(packet_path(root, &p.digest))?;
+    ensure!(
+        sha(&bytes) == p.digest && bytes.len() == p.bytes && bytes.len() < 200_000_000,
+        "input file drift"
+    );
+    let mut n = 0;
+    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let req = p.requests.get(n).context("unexpected request")?;
+        let wire: V = serde_json::from_slice(line)?;
+        let body = &wire["body"];
+        ensure!(
+            sha(body.to_string()) == req.key && wire == contract::envelope(&req.key, body.clone()),
+            "input changed"
+        );
+        let parts: Vec<V> = serde_json::from_str(body["input"].as_str().context("input")?)?;
+        ensure!(
+            req.parts.len() == parts.len()
+                && parts
+                    .iter()
+                    .all(|v| v["text"].as_str().is_some_and(|s| !input::unsafe_text(s))),
+            "unsafe packet"
+        );
+        n += 1;
+    }
+    ensure!(
+        n == p.requests.len() && (1..=50000).contains(&n),
+        "request count mismatch"
+    );
+    Ok(bytes)
+}
+async fn fetch(client: &Client, root: &Path, batch: &V, k: &str) -> Result<Vec<u8>> {
+    if batch[k].is_null() {
+        return Ok(vec![]);
+    }
+    let file = id(batch, k)?;
+    let path = root.join(format!("{file}.result"));
+    if path.exists() {
+        return Ok(fs::read(path)?);
+    }
+    let mut response = client
+        .get(format!("{BASE}/files/{file}/content"))
+        .send()
+        .await?
+        .error_for_status()?;
+    ensure!(response.status().is_success(), "unexpected redirect");
+    let mut f = NamedTempFile::new_in(root)?;
+    while let Some(b) = response.chunk().await? {
+        f.write_all(&b)?
+    }
+    f.as_file().sync_all()?;
+    f.persist_noclobber(&path)?;
+    Ok(fs::read(path)?)
+}
+fn validate_packet(
+    root: &Path,
+    p: &Packet,
+    job: &mut Job,
+    answers: &[u8],
+    errors: &[u8],
+) -> Result<()> {
+    let input = read_inputs(root, p)?;
+    let mut seen = HashMap::new();
+    for data in [answers, errors] {
+        for line in data.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let v: V = serde_json::from_slice(line)?;
+            let key = id(&v, "custom_id")?;
+            ensure!(seen.insert(key, v).is_none(), "duplicate answer");
+        }
+    }
+    let mut rejected = BTreeMap::new();
+    let mut accepted = vec![];
+    job.input = 0;
+    job.output = 0;
+    job.skipped = 0;
+    for line in input.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let req: V = serde_json::from_slice(line)?;
+        let key = id(&req, "custom_id")?;
+        let src: Vec<V> =
+            serde_json::from_str(req["body"]["input"].as_str().context("missing input")?)?;
+        let Some(result) = seen.remove(&key) else {
+            rejected.insert(key, "missing answer".to_owned());
+            continue;
+        };
+        let usage = &result["response"]["body"]["usage"];
+        job.input += usage["input_tokens"].as_u64().unwrap_or(0);
+        job.output += usage["output_tokens"].as_u64().unwrap_or(0);
+        match contract::extract(&result, &src) {
+            Ok((v, _, _)) => {
+                job.skipped += v["skipped"].as_array().unwrap().len();
+                accepted.push(json!({"id":key,"knowledge":v}));
+            }
+            Err(e) => {
+                rejected.insert(key, e.to_string());
+            }
+        }
+    }
+    ensure!(seen.is_empty(), "extraneous response");
+    job.verified = accepted.len();
+    job.failed = rejected.len();
+    save(
+        &root.join(format!("{}.checked.json", p.digest)),
+        &json!({"accepted":accepted,"rejected":rejected}),
+    )?;
+    Ok(())
+}
+fn available(q: &Queue) -> Result<usize> {
+    let active = q.jobs.values().filter(|j| j.phase != "verified").count();
+    ensure!(active <= SLOTS, "too many active batches");
+    Ok(SLOTS - active)
+}
+pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
+    let _guard = lock(root)?;
+    let m = load(root)?;
+    let hash = sha(fs::read(root.join("plan.json"))?);
+    let receipt: V = read(&root.join("verified.json"))?;
+    ensure!(
+        receipt["sha"] == hash,
+        "verify the planned payloads against sources first"
+    );
+    let path = root.join("queue.json");
+    let mut q = if path.exists() {
+        read::<Queue>(&path)?
+    } else {
+        Queue {
+            plan: hash.clone(),
+            ..Default::default()
+        }
+    };
+    ensure!(hash == q.plan, "queue belongs to a different plan");
+    let client = connect(key)?;
+    let mut checked = 0;
+    for packet in &m.packets {
+        let digest = &packet.digest;
+        let Some(job) = q.jobs.get_mut(digest) else {
+            continue;
+        };
+        if job.phase == "verified" || job.phase == "review" || !job.attempted {
+            continue;
+        }
+        if job.batch.is_none() {
+            job.batch = Some(
+                reconcile(
+                    &client,
+                    digest,
+                    job.file.as_deref().context("missing file")?,
+                )
+                .await?,
+            )
+        }
+        let batch =
+            json_reply(client.get(format!("{BASE}/batches/{}", job.batch.as_ref().unwrap())))
+                .await?;
+        ensure!(
+            batch["metadata"]["wenlan"] == *digest
+                && batch["input_file_id"] == job.file.as_deref().unwrap_or_default(),
+            "provider identity mismatch"
+        );
+        job.created = batch["created_at"].as_i64();
+        let status = batch["status"].as_str().context("missing status")?;
+        match status {
+            "completed" | "failed" | "cancelled" | "expired" => {
+                let answers = fetch(&client, root, &batch, "output_file_id").await?;
+                let errors = fetch(&client, root, &batch, "error_file_id").await?;
+                validate_packet(root, packet, job, &answers, &errors)?;
+                job.ended = batch["completed_at"]
+                    .as_i64()
+                    .or_else(|| batch["failed_at"].as_i64());
+                job.phase = if status == "completed"
+                    && job.failed == 0
+                    && job.skipped == 0
+                    && job.verified == packet.requests.len()
+                {
+                    "verified"
+                } else {
+                    "review"
+                }
+                .into();
+                checked += 1;
+            }
+            "validating" | "in_progress" | "finalizing" | "cancelling" => job.phase = status.into(),
+            _ => anyhow::bail!("unrecognized batch state"),
+        }
+        save(&path, &q)?;
+    }
+    let mut submitted = 0;
+    if !collect_only && checked == 0 && !q.jobs.values().any(|j| j.phase == "review") {
+        for packet in &m.packets {
+            let digest = &packet.digest;
+            if let Some(j) = q.jobs.get(digest) {
+                if j.attempted {
+                    continue;
+                }
+            } else if available(&q)? == 0 {
+                break;
+            }
+            let data = read_inputs(root, packet)?;
+            if q.jobs.get(digest).and_then(|j| j.file.as_ref()).is_none() {
+                let form = Form::new().text("purpose", "batch").part(
+                    "file",
+                    Upload::bytes(data)
+                        .file_name(format!("{digest}.jsonl"))
+                        .mime_str("application/jsonl")?,
+                );
+                let uploaded =
+                    json_reply(client.post(format!("{BASE}/files")).multipart(form)).await?;
+                ensure!(uploaded["bytes"] == packet.bytes, "upload length mismatch");
+                q.jobs.entry(digest.clone()).or_default().file = Some(id(&uploaded, "id")?);
+                save(&path, &q)?;
+            }
+            let j = q.jobs.get_mut(digest).context("missing reservation")?;
+            let body = json!({"input_file_id":j.file,"endpoint":contract::ENDPOINT,"completion_window":"24h","metadata":{"wenlan":digest}});
+            j.attempted = true;
+            j.phase = "creating".into();
+            save(&path, &q)?;
+            let response = json_reply(client.post(format!("{BASE}/batches")).json(&body)).await?;
+            let j = q.jobs.get_mut(digest).unwrap();
+            j.batch = Some(id(&response, "id")?);
+            j.phase = "submitted".into();
+            save(&path, &q)?;
+            submitted += 1;
+        }
+    }
+    Ok(
+        json!({"packets":m.packets.len(),"submitted_now":submitted,"collected_now":checked,"jobs":q.jobs}),
+    )
+}
