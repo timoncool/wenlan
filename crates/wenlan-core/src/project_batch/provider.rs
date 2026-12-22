@@ -22,6 +22,8 @@ struct Job {
     input: u64,
     output: u64,
     verified: usize,
+    #[serde(default)]
+    checked_hash: String,
     failed: usize,
     skipped: usize,
     created: Option<i64>,
@@ -188,12 +190,25 @@ fn validate_packet(
         &root.join(format!("{}.checked.json", p.digest)),
         &json!({"accepted":accepted,"rejected":rejected}),
     )?;
+    job.checked_hash = sha(fs::read(root.join(format!("{}.checked.json", p.digest)))?);
     Ok(())
 }
 fn available(q: &Queue) -> Result<usize> {
     let active = q.jobs.values().filter(|j| j.phase != "verified").count();
     ensure!(active <= SLOTS, "too many active batches");
     Ok(SLOTS - active)
+}
+#[test]
+fn reservations_count_before_create_and_across_restarts() {
+    let mut q = Queue::default();
+    for n in 0..3 {
+        assert_eq!(available(&q).unwrap(), 3 - n);
+        q.jobs.insert(n.to_string(), Job::default());
+    }
+    let mut back: Queue = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+    assert_eq!(available(&back).unwrap(), 0);
+    back.jobs.get_mut("1").unwrap().phase = "verified".into();
+    assert_eq!(available(&back).unwrap(), 1);
 }
 pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
     let _guard = lock(root)?;

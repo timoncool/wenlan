@@ -19,6 +19,11 @@ enum Action {
     Prepare,
     /// Reread and verify the complete ledger and planned provider inputs.
     Verify,
+    /// Materialize verified knowledge and synchronize it with a local Wenlan Space.
+    Apply {
+        #[arg(long)]
+        target_space: String,
+    },
     /// Reconcile previously submitted work, then fill at most three slots.
     Advance {
         #[arg(long)]
@@ -34,6 +39,28 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::Audit => project_batch::prepare(&root, true).await?,
         Action::Prepare => project_batch::prepare(&root, false).await?,
         Action::Verify => project_batch::verify(&root).await?,
+        Action::Apply {
+            target_space: space,
+        } => {
+            anyhow::ensure!(!space.trim().is_empty(), "empty Space");
+            let client = crate::client::WenlanClient::for_project_import(&space)?;
+            let mut result = project_batch::materialize(&root)?;
+            let dir = root.join("knowledge").canonicalize()?;
+            let source = super::ingest::register_source(
+                &client,
+                super::ingest::SourceKind::Okf,
+                &dir.to_string_lossy(),
+            )
+            .await?;
+            anyhow::ensure!(
+                source.space.as_deref() == Some(&space),
+                "source registered in a different Space"
+            );
+            let sync = client.sync_source(&source.id).await?;
+            anyhow::ensure!(sync.errors == 0, "knowledge sync reported errors");
+            result["sync"] = serde_json::json!({"files":sync.files_found,"ingested":sync.ingested,"skipped":sync.skipped,"queued":sync.queued_files,"waiting":sync.waiting_files,"paused":sync.paused});
+            result
+        }
         Action::Advance {
             key_file,
             collect_only,

@@ -16,8 +16,12 @@ use tempfile::NamedTempFile;
 mod contract;
 mod coverage;
 mod input;
+mod knowledge;
+pub use knowledge::materialize;
 mod plan;
 mod provider;
+#[cfg(test)]
+mod tests;
 pub use plan::{prepare, verify};
 pub use provider::advance;
 

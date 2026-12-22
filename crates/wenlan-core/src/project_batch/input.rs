@@ -86,11 +86,17 @@ async fn snapshot(path: &Path) -> Result<Vec<Document>> {
         )
         .await?;
     let mut docs = Vec::new();
-    loop {
+    let mut exhausted = false;
+    while !exhausted {
         let mut batch = vec![];
         let mut raw = 0;
         while raw < 128 * 1024 * 1024 {
-            let Some(r) = rows.next().await? else { break };
+            // libSQL's local cursor can restart after SQLITE_DONE. Do not
+            // call next again after flushing the final, partially filled block.
+            let Some(r) = rows.next().await? else {
+                exhausted = true;
+                break;
+            };
             ensure!(
                 r.get::<i64>(0)? as usize == docs.len() + batch.len(),
                 "document index gap"

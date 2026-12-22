@@ -148,6 +148,10 @@ impl WenlanClient {
         Self::from_env_with_options(None, None, true)
     }
 
+    pub fn for_project_import(space: &str) -> Result<Self> {
+        Self::from_env_with_options(Some("wenlan-project"), Some(space), true)
+    }
+
     pub fn for_local_rules_with_identity(
         agent_name: Option<&str>,
         session: Option<&SessionRef>,

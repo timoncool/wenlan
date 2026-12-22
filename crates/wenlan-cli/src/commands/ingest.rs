@@ -396,7 +396,7 @@ fn earlier_space_line(requested: Option<&str>, registered: Option<&str>) -> Opti
 /// the existing id from the source list instead of erroring. A genuine failure
 /// (path missing, reserved root, daemon down) surfaces the original POST error
 /// because the list will not contain the path.
-async fn register_source(
+pub(super) async fn register_source(
     client: &WenlanClient,
     source_type: SourceKind,
     abs_path: &str,
