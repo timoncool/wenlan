@@ -38,6 +38,13 @@ The direct adapter does not reconstruct Git history or unpack archives.
    against both. Optional trusted_records and local_only match
    kind:scope:reason:path. They are local policy, not authorization. Check
    all categories and mixed sessions; patterns cannot prove semantic scope.
+   **audit-chats** reopens physical transcripts referenced by the active
+   ledger (or a candidate with `--projection <sha256>`) and uses the same
+   parser as the direct adapter, independently of snapshot cutoffs. Results
+   under chat-audit/ identify source coordinates and hashes, not message
+   bodies. It distinguishes exact duplicates, changed text at the same
+   position, missing source records and mirrors. It cannot establish that
+   every session on disk was originally discovered. Inspect paths separately.
 2. **prepare** (offline): write ledger.jsonl, plan.json and named packet
    files. Only the digests in the current plan are live. Files from older
    dry runs are not queued. Only unique forward ranges are sent. The ledger
@@ -74,7 +81,7 @@ The direct adapter does not reconstruct Git history or unpack archives.
    this is recorded, not silently accepted. Structural candidate counts
    are not proof of factual validity or full coverage. Review never changes
    queue status, overwrites the raw answers or sends a retry.
-6. **apply --target-space <id>** only projects verified packets into native
+6. **apply --target-space <name>** only projects verified packets into native
    OKF concepts. It connects to an existing loopback daemon, checks the
    source Space, and requests a sync. Check the sync counters and the
    resulting page links, graph and recall independently. A queued sync

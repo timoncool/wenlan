@@ -15,6 +15,8 @@ use std::{
 use tempfile::NamedTempFile;
 mod contract;
 mod coverage;
+mod source_audit;
+pub use source_audit::audit_chats;
 mod graph;
 mod input;
 pub(crate) use graph::{check_receipt, import_project_page};

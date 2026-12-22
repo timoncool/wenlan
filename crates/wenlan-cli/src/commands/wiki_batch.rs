@@ -15,6 +15,11 @@ pub struct Batch {
 enum Action {
     /// Reconstruct and check every document. No provider access.
     Audit,
+    /// Reconcile original chat sessions against a planned generation without uploading.
+    AuditChats {
+        #[arg(long)]
+        projection: Option<String>,
+    },
     /// Offline: calculate source changes and missing edit targets, preserving the entire active queue.
     Delta,
     /// Rebuild unsubmitted requests plus new documents locally. Keeps all paid work.
@@ -75,6 +80,9 @@ pub async fn run(args: Batch) -> Result<()> {
     let root = args.workspace.canonicalize()?;
     let stats = match args.action {
         Action::Audit => project_batch::prepare(&root, true).await?,
+        Action::AuditChats { projection } => {
+            project_batch::audit_chats(&root, projection.as_deref())?
+        }
         Action::Delta => project_batch::delta(&root).await?,
         Action::Stage => project_batch::stage(&root).await?,
         Action::Adopt { projection } => project_batch::adopt(&root, &projection)?,

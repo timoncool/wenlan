@@ -1,0 +1,171 @@
+//! Independently enumerate each physical chat and compare all message
+//! variants, including Codex mirrors, with the local inventory. A matching
+//! position isn't proof of a matching text; unknown is never auto-admitted.
+use super::*;
+type Counts = BTreeMap<String, usize>;
+#[derive(Default)]
+struct Thread {
+    kind: &'static str,
+    rows: HashMap<usize, HashSet<String>>,
+    hashes: HashSet<String>,
+}
+fn increment(c: &mut Counts, k: &str) {
+    *c.entry(k.into()).or_default() += 1;
+}
+pub fn audit_chats(root: &Path, id: Option<&str>) -> Result<V> {
+    let _audit = lock(&root.join("chat-audit"))?;
+    let (manifest, ledger) = if let Some(h) = id {
+        projection(root, h)?
+    } else if root.join("queue.json").exists() {
+        active(root)?
+    } else {
+        (load(root)?, root.join("ledger.jsonl"))
+    };
+    let frozen = root.join(format!("{}.profile", manifest.fingerprint));
+    let cfg = if frozen.exists() {
+        frozen
+    } else {
+        root.join("project.json")
+    };
+    let bytes = fs::read(cfg)?;
+    ensure!(sha(&bytes) == manifest.fingerprint, "profile drift");
+    let profile: Project = serde_json::from_slice(&bytes)?;
+    let anchors = Regex::new(&profile.anchors)?;
+    let unrelated = Regex::new(&profile.other_topics)?;
+    let mut threads = BTreeMap::<String, Thread>::new();
+    let mut known = HashMap::new();
+    let mut counts = Counts::new();
+    for line in BufReader::new(fs::File::open(ledger)?).lines() {
+        let e: Entry = serde_json::from_str(&line?)?;
+        for o in e.origins {
+            if !matches!(
+                o.kind.as_str(),
+                "claude" | "codex" | "legacy-chat" | "rust-supplement" | "codex-projection"
+            ) {
+                continue;
+            }
+            let path = o.path.replace('\\', "/");
+            if !path.ends_with(".jsonl") && !path.ends_with(".jsonl.zst") {
+                increment(&mut counts, "other_session_formats");
+                continue;
+            }
+            let kind = match o.kind.as_str() {
+                "claude" => "claude",
+                "codex" | "codex-projection" => "codex",
+                _ if path.contains("/.claude/") || o.reason.contains(":claude") => "claude",
+                _ if path.contains("/.codex/") => "codex",
+                _ => {
+                    increment(&mut counts, "unclassified_session_formats");
+                    continue;
+                }
+            };
+            let t = threads.entry(path).or_default();
+            ensure!(
+                t.kind.is_empty() || t.kind == kind,
+                "conflicting session kind"
+            );
+            t.kind = kind;
+            if let Ok(pos) = o.pos.parse::<usize>() {
+                t.rows.entry(pos).or_default().insert(e.hash.clone());
+            } else {
+                increment(&mut counts, "invalid_positions");
+            }
+            t.hashes.insert(e.hash.clone());
+        }
+        known.insert(e.hash, e.decision);
+    }
+    let rows:Vec<_>=threads.par_iter().map(|(path,t)|{
+        let mut stats=Counts::new();
+        let mut unresolved=vec![];
+        let mut content=HashSet::new();
+        let mut observed=HashSet::new();
+        let mut candidate=HashSet::new();
+        increment(&mut stats,t.kind);
+        let raw=Path::new(path);
+        let before=fs::metadata(raw).and_then(|m|m.modified()).ok();
+        let result=input::chats::extract(raw,t.kind);
+        match &result{
+            Ok(messages)=>{
+                for (pos,s,actor,_) in messages{
+                    increment(&mut stats,"messages");
+                    let hash=sha(s);
+                    observed.insert(*pos);
+                    if t.rows.get(pos).is_some_and(|v|v.contains(&hash)){increment(&mut stats,"same_line_exact");}
+                    if !content.insert(hash.clone()){increment(&mut stats,"copies_in_session");continue;}
+                    let relevant=anchors.is_match(s);
+                    let state=if t.hashes.contains(&hash){"same_session_exact"}
+                        else if known.contains_key(&hash){"elsewhere_exact"}
+                        else if t.rows.contains_key(pos){"same_position_changed"}
+                        else {"no_match"};
+                    increment(&mut stats,state);
+                    if !relevant {continue;}
+                    increment(&mut stats,"anchored_unique_in_session");
+                    if let Some(d)=known.get(&hash) {
+                        increment(&mut stats,&format!("anchor: {d}"));
+                        continue;
+                    }
+                    let class=if unrelated.is_match(s){"mixed"}
+                        else if input::unsafe_text(s) || crate::quality_gate::check_credentials(s).is_some(){"guarded"}
+                        else {"inspect"};
+                    increment(&mut stats,&format!("anchor: {state}: {class}"));
+                    if class=="inspect"{candidate.insert(hash.clone());}
+                    unresolved.push(json!({"pos":pos,"digest":hash,"actor":actor,"label":class,"match":state,"bytes":s.len()}));
+                }
+                if before!=fs::metadata(raw).and_then(|m|m.modified()).ok(){increment(&mut stats,"changed_during_read");}
+                *stats.entry("prior_positions_not_seen".into()).or_default()+=t.rows.keys().filter(|k|!observed.contains(k)).count();
+            }
+            Err(_)=>increment(&mut stats,"unreadable"),
+        }
+        let error=result.err().map(|e|e.to_string());
+        (path,stats,unresolved,candidate,error)
+    }).collect();
+    let mut pending = Vec::new();
+    let mut possible = HashSet::new();
+    for (path, stats, unresolved, unique, error) in rows {
+        for (k, n) in &stats {
+            *counts.entry(k.to_owned()).or_default() += n;
+        }
+        possible.extend(unique);
+        pending.push(json!({"path":path,"counts":stats,"review":unresolved,"error":error}));
+    }
+    let stats = json!({"ledger":manifest.ledger,"workers":rayon::current_num_threads(),"sessions":threads.len(),
+        "counts":counts,"inspect_distinct":possible.len(),"submitted":0});
+    let file = root
+        .join("chat-audit")
+        .join(format!("{}.json", manifest.ledger));
+    save(&file, &json!({"stats":stats,"files":pending}))?;
+    Ok(stats)
+}
+#[tokio::test]
+async fn finds_an_appended_turn_without_touching_the_queue() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("workspace");
+    let sessions = tmp.path().join("sessions");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&sessions)?;
+    let file = sessions.join("session.jsonl");
+    let turn = |s: &str| {
+        json!({"type":"event_msg","payload":{"type":"user_message","message":s}}).to_string() + "\n"
+    };
+    fs::write(&file, turn("Wenlan source audit"))?;
+    save(
+        &root.join("project.json"),
+        &json!({"name":"Wenlan","sources":[{"path":sessions,"kind":"codex"}],
+       "roots":"sessions","anchors":"Wenlan","other_topics":"unrelated","packet_tokens":1024,"request_tokens":512}),
+    )?;
+    prepare(&root, false).await?;
+    let bytes = fs::read(root.join("plan.json"))?;
+    let first = audit_chats(&root, None)?;
+    assert_eq!(first["counts"]["same_line_exact"], 1);
+    let mut f = fs::OpenOptions::new().append(true).open(file)?;
+    f.write_all(turn("Wenlan next revision").as_bytes())?;
+    f.write_all(turn("Wenlan unrelated").as_bytes())?;
+    f.write_all(turn("Wenlan next revision").as_bytes())?;
+    let next = audit_chats(&root, None)?;
+    assert_eq!(next["inspect_distinct"], 1);
+    assert_eq!(next["counts"]["anchor: no_match: mixed"], 1);
+    assert_eq!(next["counts"]["copies_in_session"], 1);
+    assert_eq!(fs::read(root.join("plan.json"))?, bytes);
+    assert!(!root.join("queue.json").exists());
+    Ok(())
+}

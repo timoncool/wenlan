@@ -1,10 +1,13 @@
 use super::*;
 use std::collections::BTreeSet;
 #[allow(dead_code)]
-mod chats {
+pub(super) mod chats {
     use super::*;
     include!("session.rs");
-    pub(super) fn extract(path: &Path, k: &str) -> Result<Vec<(usize, String, String, String)>> {
+    pub(in crate::project_batch) fn extract(
+        path: &Path,
+        k: &str,
+    ) -> Result<Vec<(usize, String, String, String)>> {
         let mut session = Session::default();
         let mut out = vec![];
         let file = fs::File::open(path)?;
