@@ -25,6 +25,17 @@ pub(super) fn body(project: &str, inputs: &[V]) -> V {
 pub(super) fn envelope(key: &str, body: V) -> V {
     json!({"custom_id":key,"method":"POST","url":ENDPOINT,"body":body})
 }
+pub(super) fn numbered(project: &str, inputs: &mut [V]) -> V {
+    for (i, v) in inputs.iter_mut().enumerate() {
+        v["part"] = json!(i + 1);
+        if v["file"].as_str().is_some_and(|s| s.ends_with("jsonl.zst")) {
+            v.as_object_mut().unwrap().remove("file");
+        }
+    }
+    let mut v = body(project, inputs);
+    v["instructions"]=json!(format!("{}\nСсылайся строго на поле part, не на id или start. quote — точная непрерывная подстрока одного text, без многоточий вместо пропусков. Все численные значения и оба конца каждого ребра должны встречаться целиком в цитатах этого тезиса. Отдельные цитаты для отдельных строк. Не добавляй ребро без подтверждения; edges может быть пустым. Не называй фрагмент готовой функцией только по имени файла. Для draft только proposal или unverified. Не связывай разные записи из-за соседства в этом пакете.", v["instructions"].as_str().unwrap()));
+    v
+}
 fn string<'a>(v: &'a V, k: &str) -> Result<&'a str> {
     let t = v[k].as_str().context("missing field")?;
     ensure!(

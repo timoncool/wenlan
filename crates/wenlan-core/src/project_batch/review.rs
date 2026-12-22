@@ -169,7 +169,7 @@ fn packet(root: &Path, p: &Packet, job: &V) -> Result<Counts> {
 }
 pub fn review(root: &Path) -> Result<V> {
     let _guard = lock(root)?;
-    let m = load(root)?;
+    let (m, _) = active(root)?;
     let q: V = read(&root.join("queue.json"))?;
     ensure!(
         q["plan"] == sha(fs::read(root.join("plan.json"))?),

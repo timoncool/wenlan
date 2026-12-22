@@ -160,6 +160,8 @@ pub(super) async fn sync_okf_source_in_batches(
     let mut file_errors: usize = 0;
     let mut gdrive_errors: usize = 0;
     let mut waiting: usize = 0;
+    let mut batch_paths = Vec::new();
+    let batch_only = std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1");
     let mut renamed_files: HashSet<String> = HashSet::new();
 
     // Only a file that imported before has state to protect, so only it is a
@@ -374,6 +376,11 @@ pub(super) async fn sync_okf_source_in_batches(
         }
         match db.enqueue_document(&id, &file_key, Some(&hash)).await {
             Ok(_) => {
+                if batch_only {
+                    // Resume work left by the previous sync. The atomic
+                    // claim in prepare_queued_documents protects each path.
+                    batch_paths.push(file_key.to_string());
+                }
                 // `ingested` feeds `memory_count`, so counting a row that was
                 // already queued at this same hash would inflate the source's
                 // total on every re-poll. With a 1,000-file batch a bundle is
@@ -444,8 +451,7 @@ pub(super) async fn sync_okf_source_in_batches(
     Ok(DirectorySyncOutcome {
         stats,
         newly_queued,
-        // An OKF bundle keeps its own batched import.
-        queued_paths: Vec::new(),
+        queued_paths: batch_paths,
     })
 }
 

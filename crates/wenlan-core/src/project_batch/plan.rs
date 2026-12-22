@@ -122,6 +122,7 @@ fn requests(
     entries: &[Entry],
     texts: &[String],
     unique: usize,
+    paid: Option<&HashSet<(usize, usize, usize)>>,
 ) -> Result<Vec<(Request, Vec<u8>)>> {
     let pieces: Vec<_> = entries
         .par_iter()
@@ -143,6 +144,10 @@ fn requests(
     let mut used = 0;
     let mut covered = 0;
     for (part, n) in pieces.into_iter().flatten() {
+        if paid.is_some_and(|old| old.contains(&(part.doc, part.start, part.end))) {
+            covered += part.end - part.start;
+            continue;
+        }
         if !group.is_empty() && used + n + 64 > p.request_tokens {
             groups.push(std::mem::take(&mut group));
             used = 0;
@@ -162,11 +167,15 @@ fn requests(
     let rows: Vec<_> = groups
         .into_par_iter()
         .map(|parts| -> Result<_> {
-            let input = parts
+            let mut input = parts
                 .iter()
                 .map(|a| wire(&entries[a.doc], a, &texts[a.doc]))
                 .collect::<Vec<_>>();
-            let body = contract::body(&p.name, &input);
+            let body = if paid.is_some() {
+                contract::numbered(&p.name, &mut input)
+            } else {
+                contract::body(&p.name, &input)
+            };
             let text = body["input"].as_str().context("missing input")?;
             let n = tokens(text) + overhead;
             let key = sha(body.to_string());
@@ -242,18 +251,170 @@ fn pack(
         })
         .collect()
 }
+
+// Run BEFORE chunking so a handle cannot be divided across two requests.
+// Don't apply phone-number rules to source code; they also match constants.
+fn redact_transfer(text: &mut String) {
+    static P: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(?:[A-Z]:[/\\]+(?:Users|Documents and Settings)[/\\]+|/(?:Users|home)/)[^\\/"'<>|:\s]+|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b|[A-Z]:[/\\]+Projects[/\\]+(?:TEMP[/\\]+)?"#).unwrap()
+    });
+    if P.is_match(text) {
+        *text = P
+            .replace_all(text, |c: &regex::Captures<'_>| {
+                let m = c.get(0).unwrap().as_str();
+                if m.contains('@') {
+                    "[EMAIL]"
+                } else if m.to_ascii_lowercase().contains("projects") {
+                    "[PROJECTS]/"
+                } else {
+                    "[HOME]"
+                }
+            })
+            .into_owned()
+    }
+}
+#[test]
+fn masking_keeps_version_identifiers_and_technical_numbers() {
+    let mut text = String::from(
+        r"C:\Users\person\file.rs user@example.test D:/Projects/TEMP/repo/v1.2.3 9876543210",
+    );
+    redact_transfer(&mut text);
+    assert_eq!(
+        text,
+        r"[HOME]\file.rs [EMAIL] [PROJECTS]/repo/v1.2.3 9876543210"
+    );
+}
+fn schedule(
+    root: &Path,
+    base_hash: String,
+    p: &Project,
+    config: String,
+    mapping: HashMap<usize, usize>,
+    mut entries: Vec<Entry>,
+    mut docs: Vec<String>,
+    inventory: V,
+) -> Result<V> {
+    let q: V = read(&root.join("queue.json"))?;
+    ensure!(
+        q["plan"] == base_hash && q["projection"].is_null(),
+        "stage only against original plan"
+    );
+    let known = q["jobs"].as_object().context("missing reservations")?;
+    let mut packets = vec![];
+    let mut keep = HashSet::new();
+    let mut fixed = HashSet::new();
+    for mut packet in load(root)?.packets {
+        if !known.contains_key(&packet.digest) {
+            continue;
+        }
+        for part in packet.requests.iter_mut().flat_map(|r| r.parts.iter_mut()) {
+            part.doc = *mapping
+                .get(&part.doc)
+                .context("reserved document unavailable")?;
+            ensure!(
+                keep.insert((part.doc, part.start, part.end)),
+                "duplicate paid range"
+            );
+            fixed.insert(part.doc);
+        }
+        packets.push(packet);
+    }
+    ensure!(known.len() == packets.len(), "orphan reservation");
+    let corrected = docs
+        .par_iter_mut()
+        .zip(entries.par_iter_mut())
+        .enumerate()
+        .map(|(i, (text, e))| {
+            if e.decision != "ready" || fixed.contains(&i) {
+                return 0usize;
+            }
+            redact_transfer(text);
+            let h = sha(&text);
+            if h == e.clean {
+                return 0;
+            }
+            e.clean = h;
+            e.size = text.len();
+            1
+        })
+        .sum::<usize>();
+    let total = spans::map(&docs, &mut entries)?;
+    let rows = requests(p, &entries, &docs, total, Some(&keep))?;
+    let tokens: usize = rows.iter().map(|r| r.0.tokens).sum();
+    let count = rows.len();
+    for (_, line) in &rows {
+        let v: V = serde_json::from_slice(line)?;
+        let parts: Vec<V> = serde_json::from_str(v["body"]["input"].as_str().context("no input")?)?;
+        for part in parts {
+            let t = part["text"].as_str().context("no text")?;
+            let mut test = t.to_owned();
+            redact_transfer(&mut test);
+            ensure!(test == t, "unmasked range in partially paid source");
+        }
+    }
+    if !rows.is_empty() {
+        packets.extend(pack(root, rows, p.packet_tokens, false)?)
+    }
+    let mut tmp = NamedTempFile::new_in(root)?;
+    {
+        let mut w = BufWriter::with_capacity(1024 * 1024, &mut tmp);
+        for e in &entries {
+            serde_json::to_writer(&mut w, e)?;
+            w.write_all(b"\n")?;
+        }
+        w.flush()?;
+    }
+    tmp.as_file().sync_all()?;
+    let ledger = sha(fs::read(tmp.path())?);
+    let ledger_path = root.join(format!("{ledger}.ledger"));
+    if !ledger_path.exists() {
+        tmp.persist_noclobber(&ledger_path)?;
+    }
+    ensure!(
+        sha(fs::read(&ledger_path)?) == ledger,
+        "staged ledger changed"
+    );
+    let stats = json!({"base":base_hash,"workers":rayon::current_num_threads(),"existing_packets":known.len(),"pending_packets":packets.len()-known.len(),
+        "new_requests":count,"new_tokens_estimate":tokens,"privacy_changes":corrected,"inventory":inventory,"unique_bytes":total});
+    let m = Manifest {
+        project: p.name.clone(),
+        fingerprint: config,
+        ledger,
+        packets,
+        stats,
+    };
+    coverage::check(root, &m, &entries)?;
+    let raw = serde_json::to_vec(&m)?;
+    let digest = sha(&raw);
+    let plan = root.join(format!("{digest}.projection"));
+    if !plan.exists() {
+        save(&plan, &m)?;
+    }
+    ensure!(sha(fs::read(plan)?) == digest, "changed schedule");
+    let previous = root.join("staged.json");
+    let verified = previous.exists() && read::<V>(&previous)?["projection"] == digest;
+    let report = json!({"projection":digest,"reproduced":verified,"stats":m.stats});
+    save(&previous, &report)?;
+    Ok(report)
+}
 pub async fn prepare(root: &Path, audit: bool) -> Result<V> {
     let _guard = lock(root)?;
-    build(root, audit, false, None).await
+    build(root, audit, false, None, false).await
 }
 pub async fn verify(root: &Path) -> Result<V> {
     let _guard = lock(root)?;
-    build(root, false, true, None).await
+    build(root, false, true, None, false).await
 }
 /// Read the current sources and reconcile against the immutable base.
 /// Do not take the transport lock during source discovery: wait must still
 /// be able to collect results. Never create a second paid queue.
 pub async fn delta(root: &Path) -> Result<V> {
+    compare(root, false).await
+}
+pub async fn stage(root: &Path) -> Result<V> {
+    compare(root, true).await
+}
+async fn compare(root: &Path, stage: bool) -> Result<V> {
     let _guard = lock(&root.join("delta"))?;
     let base = load(root)?;
     let hash = sha(fs::read(root.join("plan.json"))?);
@@ -265,13 +426,14 @@ pub async fn delta(root: &Path) -> Result<V> {
         sha(fs::read(root.join("ledger.jsonl"))?) == base.ledger,
         "source ledger changed"
     );
-    build(root, false, false, Some((hash, entries))).await
+    build(root, false, false, Some((hash, entries)), stage).await
 }
 async fn build(
     root: &Path,
     audit: bool,
     replay: bool,
     previous: Option<(String, Vec<Entry>)>,
+    stage: bool,
 ) -> Result<V> {
     let extra = root.join("delta/project.json");
     let config = fs::read(if previous.is_some() && extra.exists() {
@@ -383,7 +545,8 @@ async fn build(
         let mut risks = Vec::new();
         let mut unchanged = 0;
         let mut changes: BTreeMap<String, usize> = BTreeMap::new();
-        for e in old {
+        let mut mapping = HashMap::new();
+        for (orig, e) in old.into_iter().enumerate() {
             let Some(i) = lookup.remove(&e.hash) else {
                 risks.push(json!({"hash":e.hash,"previous":e.decision,"now":"missing"}));
                 continue;
@@ -396,6 +559,7 @@ async fn build(
             }
             if e.decision == "ready" {
                 if new.decision == "ready" && e.clean == new.clean {
+                    mapping.insert(orig, priority.len());
                     priority.push(i);
                     unchanged += 1;
                 } else {
@@ -412,6 +576,22 @@ async fn build(
             let (e, t) = pool[i].take().context("duplicate delta id")?;
             sorted.push(e);
             docs.push(t);
+        }
+        if stage {
+            ensure!(
+                risks.is_empty(),
+                "previous material changed; inspect delta first"
+            );
+            return schedule(
+                root,
+                base_hash,
+                &p,
+                sha(config),
+                mapping,
+                sorted,
+                docs,
+                stats,
+            );
         }
         let total = spans::map(&docs, &mut sorted)?;
         let mut extra_bytes = 0;
@@ -478,6 +658,7 @@ async fn build(
         &entries,
         &texts,
         stats["unique_ready_bytes"].as_u64().unwrap() as usize,
+        None,
     )?;
     stats["requests"] = json!(rows.len());
     stats["estimated_input_tokens"] = json!(rows.iter().map(|r| r.0.tokens).sum::<usize>());

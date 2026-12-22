@@ -24,8 +24,8 @@ mod review;
 pub use review::review;
 #[cfg(test)]
 mod tests;
-pub use plan::{delta, prepare, verify};
-pub use provider::{advance, wait_for_wave};
+pub use plan::{delta, prepare, stage, verify};
+pub use provider::{adopt, advance, wait_for_wave};
 
 fn sha(s: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(s.as_ref()))
@@ -155,4 +155,45 @@ fn load(root: &Path) -> Result<Manifest> {
         "ledger changed"
     );
     Ok(m)
+}
+fn projection(root: &Path, digest: &str) -> Result<(Manifest, PathBuf)> {
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid projection id"
+    );
+    let raw = fs::read(root.join(format!("{digest}.projection")))?;
+    ensure!(sha(&raw) == digest, "projection modified");
+    let m: Manifest = serde_json::from_slice(&raw)?;
+    ensure!(
+        m.stats["base"] == sha(fs::read(root.join("plan.json"))?),
+        "wrong base plan"
+    );
+    ensure!(
+        m.ledger.len() == 64 && m.ledger.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid ledger id"
+    );
+    let ledger = root.join(format!("{}.ledger", m.ledger));
+    ensure!(
+        sha(fs::read(&ledger)?) == m.ledger,
+        "projection ledger changed"
+    );
+    let profile = root.join("delta/project.json");
+    ensure!(
+        m.fingerprint
+            == sha(fs::read(if profile.exists() {
+                profile
+            } else {
+                root.join("project.json")
+            })?),
+        "projection profile changed"
+    );
+    Ok((m, ledger))
+}
+fn active(root: &Path) -> Result<(Manifest, PathBuf)> {
+    let q: V = read(&root.join("queue.json"))?;
+    if let Some(id) = q["projection"].as_str() {
+        projection(root, id)
+    } else {
+        Ok((load(root)?, root.join("ledger.jsonl")))
+    }
 }

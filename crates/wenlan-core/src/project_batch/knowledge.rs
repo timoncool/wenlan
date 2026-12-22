@@ -136,13 +136,13 @@ impl Pages {
 }
 pub fn materialize(root: &Path) -> Result<V> {
     let _guard = lock(root)?;
-    let m = load(root)?;
+    let (m, ledger) = active(root)?;
     let queue: V = read(&root.join("queue.json"))?;
     ensure!(
         queue["plan"] == sha(fs::read(root.join("plan.json"))?),
         "wrong queue"
     );
-    let entries: Vec<Entry> = BufReader::new(fs::File::open(root.join("ledger.jsonl"))?)
+    let entries: Vec<Entry> = BufReader::new(fs::File::open(ledger)?)
         .lines()
         .map(|s| Ok(serde_json::from_str(&s?)?))
         .collect::<Result<_>>()?;

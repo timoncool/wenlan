@@ -53,6 +53,25 @@ async fn roundtrip_and_tamper() -> Result<()> {
     assert!(verify(&root).await.is_err());
     // Check the original payload independently of source drift.
     let m = load(&root)?;
+    let digest = &m.packets[0].digest;
+    let mock = json!({"file":"local","attempted":true,"batch":"local","phase":"review","input":0,"output":0,"verified":0,"failed":0,"skipped":0});
+    save(
+        &root.join("queue.json"),
+        &json!({"plan":sha(&original_plan),"jobs":{(digest):mock}}),
+    )?;
+    let staged = stage(&root).await?;
+    assert_eq!(staged["reproduced"], false);
+    let hash = staged["projection"].as_str().unwrap();
+    assert!(adopt(&root, hash).is_err());
+    let replay = stage(&root).await?;
+    assert_eq!(replay["reproduced"], true);
+    assert_eq!(adopt(&root, hash)?["submitted"], 0);
+    let (live, _) = active(&root)?;
+    assert_eq!(live.packets[0].digest, *digest);
+    let journal: V = read(&root.join("queue.json"))?;
+    assert_eq!(journal["jobs"][digest]["phase"], "review");
+    assert_eq!(fs::read(root.join("plan.json"))?, original_plan);
+    assert_eq!(fs::read(root.join("ledger.jsonl"))?, original_ledger);
     let path = packet_path(&root, &m.packets[0].digest);
     assert!(provider::read_inputs(&root, &m.packets[0]).is_ok());
     fs::OpenOptions::new()

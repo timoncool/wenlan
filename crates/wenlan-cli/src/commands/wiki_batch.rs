@@ -17,6 +17,13 @@ enum Action {
     Audit,
     /// Offline: calculate source changes and missing edit targets, preserving the entire active queue.
     Delta,
+    /// Rebuild unsubmitted requests plus new documents locally. Keeps all paid work.
+    Stage,
+    /// Adopt an independently reproduced projection in the existing queue, offline.
+    Adopt {
+        #[arg(long)]
+        projection: String,
+    },
     /// Prepare content-addressed JSONL and a reversible source map locally.
     Prepare,
     /// Reread and verify the complete ledger and planned provider inputs.
@@ -49,6 +56,8 @@ pub async fn run(args: Batch) -> Result<()> {
     let stats = match args.action {
         Action::Audit => project_batch::prepare(&root, true).await?,
         Action::Delta => project_batch::delta(&root).await?,
+        Action::Stage => project_batch::stage(&root).await?,
+        Action::Adopt { projection } => project_batch::adopt(&root, &projection)?,
         Action::Prepare => project_batch::prepare(&root, false).await?,
         Action::Verify => project_batch::verify(&root).await?,
         Action::Review => project_batch::review(&root)?,
@@ -71,7 +80,30 @@ pub async fn run(args: Batch) -> Result<()> {
                 source.space.as_deref() == Some(&space),
                 "source registered in a different Space"
             );
-            let sync = client.sync_source(&source.id).await?;
+            let mut sync = client.sync_source(&source.id).await?;
+            let mut ingested = sync.ingested;
+            let mut rounds = 1;
+            while std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1") {
+                anyhow::ensure!(
+                    sync.errors == 0 && sync.paused.is_none(),
+                    "OKF import paused or failed"
+                );
+                let remaining = sync.queued_files.unwrap_or(0) + sync.waiting_files.unwrap_or(0);
+                if remaining == 0 {
+                    break;
+                }
+                let next = client.sync_source(&source.id).await?;
+                let after = next.queued_files.unwrap_or(0) + next.waiting_files.unwrap_or(0);
+                anyhow::ensure!(
+                    after < remaining,
+                    "no import progress: {after} remaining; check daemon and source"
+                );
+                ingested += next.ingested;
+                rounds += 1;
+                sync = next;
+            }
+            result["sync_rounds"] = serde_json::json!(rounds);
+            result["ingested_total"] = serde_json::json!(ingested);
             anyhow::ensure!(sync.errors == 0, "knowledge sync reported errors");
             result["sync"] = serde_json::json!({"files":sync.files_found,"ingested":sync.ingested,"skipped":sync.skipped,"queued":sync.queued_files,"waiting":sync.waiting_files,"paused":sync.paused});
             result

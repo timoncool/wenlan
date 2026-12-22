@@ -96,3 +96,27 @@ delta) to resolve proposed and historical edits using the local target
 path in records.meta as well as the session path. The absolute target
 remains local. A proposal is not evidence of an implementation. This
 option expects the records.meta column.
+
+**stage** replays the delta with the original reservations pinned. It
+preserves the old request IDs and payload hashes, masks email addresses
+and local user/project directories before splitting the other documents,
+numbers input parts explicitly, then checks that the original paid and
+new pending packet bytes together reconstruct every planned document.
+It writes a content-addressed ledger and projection, not another queue.
+Check the pending inputs and privacy before use. Run stage again from
+the sources: both runs must result in the same SHA-256.
+**adopt --projection <sha256>** works offline after collection, verifies
+the combined projection again and switches the existing queue atomically.
+It does not free a review slot or retry any request. Do not run an older
+CLI or a concurrent collector across the switch. The staged workflow
+currently extends an initial base queue once, not an arbitrary series of
+subsequent revisions.
+
+An isolated local daemon and CLI can both set `WENLAN_BATCH_ONLY=1`
+for this workflow. Use a dedicated `WENLAN_DATA_DIR`, a loopback bind
+and matching CLI `WENLAN_HOST`. This skips model preload, automatic
+inference, telemetry workers, team listener and the scheduler; it is not
+an access control boundary. OKF sync then performs the native deterministic
+document preparation in the foreground. The CLI repeats sync while the
+queue is making progress and stops on a stalled import. No local model
+is needed for the content/links. This is not a vector-search benchmark.

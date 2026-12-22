@@ -1276,7 +1276,17 @@ pub async fn handle_sync_source(
     }
 
     if matches!(source.source_type, SourceType::Directory | SourceType::Okf) {
-        let outcome = sync_directory_source(db.clone(), &source, &config).await?;
+        let mut outcome = sync_directory_source(db.clone(), &source, &config).await?;
+        if source.source_type == SourceType::Okf
+            && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
+        {
+            // Without a scheduler use the native foreground preparation
+            // path, then report the real queue. No second model pass.
+            prepare_queued_documents(&state, &db, &source.id, &outcome.queued_paths).await;
+            outcome.stats.queued_files =
+                Some(db.count_unprepared_documents_for_source(&source.id).await?);
+            return Ok(Json(outcome.stats));
+        }
         // Prepare what this sync queued now, so a changed file's text and its
         // source page are current when the request returns instead of after
         // the background lane gets to it (`wenlan sources add` again). An

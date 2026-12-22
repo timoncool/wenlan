@@ -11,6 +11,8 @@ const SLOTS: usize = 3;
 #[derive(Default, Serialize, Deserialize)]
 struct Queue {
     plan: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    projection: Option<String>,
     jobs: BTreeMap<String, Job>,
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -249,9 +251,51 @@ fn reservations_count_before_create_and_across_restarts() {
     back.jobs.get_mut("1").unwrap().phase = "verified".into();
     assert_eq!(available(&back).unwrap(), 1);
 }
+/// Atomically attach a reproduced projection to the SAME durable queue.
+/// Completed or review receipts remain attached to their original hashes.
+pub fn adopt(root: &Path, digest: &str) -> Result<V> {
+    let _guard = lock(root)?;
+    let _staging = lock(&root.join("delta"))?;
+    let path = root.join("queue.json");
+    let mut q: Queue = read(&path)?;
+    let staged: V = read(&root.join("staged.json"))?;
+    ensure!(
+        staged["projection"] == digest && staged["reproduced"] == true,
+        "replay staging from the source first"
+    );
+    ensure!(
+        q.plan == sha(fs::read(root.join("plan.json"))?) && q.projection.is_none(),
+        "queue no longer at base"
+    );
+    ensure!(
+        q.jobs
+            .values()
+            .all(|j| matches!(j.phase.as_str(), "verified" | "review")),
+        "collect running jobs first"
+    );
+    let (m, ledger) = projection(root, digest)?;
+    ensure!(
+        m.project == load(root)?.project && m.stats["existing_packets"] == q.jobs.len(),
+        "reservation count changed"
+    );
+    let ids: HashSet<_> = m.packets.iter().map(|p| p.digest.as_str()).collect();
+    ensure!(
+        ids.len() == m.packets.len() && q.jobs.keys().all(|k| ids.contains(k.as_str())),
+        "reservation identities changed"
+    );
+    let docs = BufReader::new(fs::File::open(ledger)?)
+        .lines()
+        .map(|s| Ok(serde_json::from_str::<Entry>(&s?)?))
+        .collect::<Result<Vec<_>>>()?;
+    coverage::check(root, &m, &docs)?;
+    q.projection = Some(digest.to_owned());
+    save(&path, &q)?;
+    Ok(
+        json!({"adopted":digest,"reservations":q.jobs.len(),"packets":m.packets.len(),"submitted":0}),
+    )
+}
 pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
     let _guard = lock(root)?;
-    let m = load(root)?;
     let hash = sha(fs::read(root.join("plan.json"))?);
     let receipt: V = read(&root.join("verified.json"))?;
     ensure!(
@@ -264,10 +308,16 @@ pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
     } else {
         Queue {
             plan: hash.clone(),
+            projection: None,
             ..Default::default()
         }
     };
     ensure!(hash == q.plan, "queue belongs to a different plan");
+    let m = if let Some(id) = &q.projection {
+        projection(root, id)?.0
+    } else {
+        load(root)?
+    };
     let client = connect(key)?;
     let mut checked = 0;
     for packet in &m.packets {
@@ -343,6 +393,10 @@ pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
     }
     let mut submitted = 0;
     if !collect_only && checked == 0 && !q.jobs.values().any(|j| j.phase == "review") {
+        ensure!(
+            q.projection.is_some() || !root.join("staged.json").exists(),
+            "review and adopt staged changes before further uploads"
+        );
         for packet in &m.packets {
             let digest = &packet.digest;
             if let Some(j) = q.jobs.get(digest) {
