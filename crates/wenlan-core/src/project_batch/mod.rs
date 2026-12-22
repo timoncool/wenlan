@@ -25,7 +25,7 @@ pub use review::review;
 #[cfg(test)]
 mod tests;
 pub use plan::{delta, prepare, stage, verify};
-pub use provider::{adopt, advance, wait_for_wave};
+pub use provider::{adopt, advance, status, wait_for_wave};
 
 fn sha(s: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(s.as_ref()))

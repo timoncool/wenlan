@@ -57,7 +57,10 @@ The direct adapter does not reconstruct Git history or unpack archives.
    On an ambiguous create, Wenlan looks up the
    matching input id and digest instead of charging again. Never clear a
    pending reservation based on a timeout.
-5. Review receipts and returned knowledge between waves. Completed means
+5. **status** prints an offline summary of provider counts, reservations,
+   validated responses, usage from downloaded files and any staged change.
+   Zero usage while results are pending is not a statement about cost.
+   Review receipts and returned knowledge between waves. Completed means
    the provider finished, not that the result was accepted. Missing,
    incomplete, ungrounded, or skipped content stops replenishment. A review
    retains the raw output and checked results; it is not an automatic retry.

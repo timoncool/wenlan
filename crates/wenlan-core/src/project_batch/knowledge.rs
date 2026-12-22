@@ -97,7 +97,7 @@ impl Pages {
                 okf::parse_concept(&dir, &file, &text).map_err(anyhow::Error::msg)?;
             ensure!(
                 concept.concept_id == id
-                    && concept.title == plain(name)
+                    && concept.title == plain(name).trim()
                     && !concept.is_deprecated(),
                 "invalid OKF projection"
             );
@@ -133,6 +133,53 @@ impl Pages {
         save(&receipt, &manifest)?;
         Ok(work.len())
     }
+}
+
+#[test]
+fn verified_pages_have_native_links_provenance_and_stable_identity() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let text = include_str!("exact.rs");
+    let source = json!([{"role":"source","text":text}]);
+    let v = json!({"items":[{"topic":"FastCDC","state":"observed",
+      "claim":"MIN: 96","evidence":[{"part":1,"quote":"const MIN: usize = 96;"}],
+      "edges":[{"from":"MIN","relation":"type","to":"usize"}]}],"skipped":[]});
+    let e = Entry {
+        hash: sha(text),
+        bytes: text.len(),
+        origins: vec![Origin {
+            kind: "code".into(),
+            scope: "current".into(),
+            path: "exact.rs".into(),
+            stamp: "2026-12-23".into(),
+            pos: "1".into(),
+            reason: "source".into(),
+            actor: String::new(),
+            target: String::new(),
+        }],
+        decision: "ready".into(),
+        size: text.len(),
+        clean: sha(text),
+        recipe: vec![],
+    };
+    let part = Part {
+        doc: 0,
+        start: 0,
+        end: text.len(),
+    };
+    let mut pages = Pages::default();
+    pages.accept(source.as_array().unwrap(), &v, &[part], &[e])?;
+    assert_eq!(pages.write(root.path(), "Wenlan")?, 3);
+    assert_eq!(pages.write(root.path(), "Wenlan")?, 3);
+    let dir = root.path().join("knowledge");
+    let p = dir.join(format!("{}.md", page_id("topic", "FastCDC")));
+    let body = fs::read_to_string(&p)?;
+    let (topic, _) = okf::parse_concept(&dir, &p, &body).map_err(anyhow::Error::msg)?;
+    assert!(topic.links.contains(&page_id("entity", "MIN")));
+    assert!(topic.links.contains(&page_id("entity", "usize")));
+    assert!(body.contains(&sha(text)[..16]) && body.contains("2026-12-23"));
+    fs::write(&p, format!("{body}\nAn independent local edit."))?;
+    assert!(pages.write(root.path(), "Wenlan").is_err());
+    Ok(())
 }
 pub fn materialize(root: &Path) -> Result<V> {
     let _guard = lock(root)?;

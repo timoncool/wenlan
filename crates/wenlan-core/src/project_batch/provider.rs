@@ -210,6 +210,63 @@ fn available(q: &Queue) -> Result<usize> {
     ensure!(active <= SLOTS, "too many active batches");
     Ok(SLOTS - active)
 }
+
+/// Offline summary. A poll, download, accepted request, and usable piece
+/// of knowledge are different milestones. Never infer one from another.
+pub fn status(root: &Path) -> Result<V> {
+    let (m, _) = active(root)?;
+    let q: Queue = read(&root.join("queue.json"))?;
+    ensure!(
+        q.plan == sha(fs::read(root.join("plan.json"))?),
+        "wrong queue"
+    );
+    let mut counts = BTreeMap::<String, usize>::new();
+    let mut reserved = 0usize;
+    let mut done = 0u64;
+    let mut failed = 0u64;
+    let mut accepted = 0usize;
+    let mut skipped = 0usize;
+    let mut input = 0u64;
+    let mut output = 0u64;
+    let mut requests = 0usize;
+    let mut known = 0usize;
+    for p in &m.packets {
+        requests += p.requests.len();
+        if let Some(j) = q.jobs.get(&p.digest) {
+            known += 1;
+            reserved += p.requests.len();
+            *counts
+                .entry(if j.attempted {
+                    j.phase.clone()
+                } else {
+                    "reserved".into()
+                })
+                .or_default() += 1;
+            input += j.input;
+            output += j.output;
+            done += j.provider_counts["completed"].as_u64().unwrap_or_default();
+            failed += j.provider_counts["failed"].as_u64().unwrap_or_default();
+            accepted += j.verified;
+            skipped += j.skipped;
+        }
+    }
+    ensure!(known == q.jobs.len(), "untracked job");
+    let draft = if root.join("staged.json").exists() {
+        let draft: V = read(&root.join("staged.json"))?;
+        let stats = &draft["stats"];
+        Some(
+            json!({"id":draft["projection"],"reproduced":draft["reproduced"],"adopted":q.projection.as_deref()==draft["projection"].as_str(),"unsent_at_staging":stats["pending_packets"],"requests_at_staging":stats["new_requests"],"input_tokens_estimate_at_staging":stats["new_tokens_estimate"]}),
+        )
+    } else {
+        None
+    };
+    Ok(
+        json!({"project":m.project,"active_projection":q.projection,"packet_states":counts,
+        "live_plan":{"packets":m.packets.len(),"requests":requests,"unreserved":requests-reserved},
+        "requests":{"reserved":reserved,"provider_completed":done,"provider_failed":failed,"structurally_valid":accepted,"skipped_parts_in_valid_responses":skipped},
+        "usage_in_downloads":{"input":input,"output":output},"staged":draft}),
+    )
+}
 /// Poll existing jobs only. Release the workspace lock between polls; a
 /// restart consults the same durable reservations. No retry of a paid POST.
 pub async fn wait_for_wave(root: &Path, key: &Path) -> Result<V> {
