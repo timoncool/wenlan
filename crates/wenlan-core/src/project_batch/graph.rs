@@ -23,7 +23,7 @@ struct Receipts {
     generation: Option<(PathBuf, std::time::SystemTime, u64)>,
     hashes: BTreeMap<String, String>,
 }
-fn check_receipt(root: &Path, id: &str, hash: &str) -> Result<()> {
+pub(crate) fn check_receipt(root: &Path, id: &str, hash: &str) -> Result<()> {
     static CACHE: LazyLock<std::sync::Mutex<Receipts>> = LazyLock::new(Default::default);
     let file = root
         .parent()

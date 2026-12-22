@@ -569,24 +569,157 @@ pub async fn fact_context(
         .into_iter()
         .filter(|hit| !leave_out.contains(&hit.source_id))
         .collect();
-    let picked: Vec<String> = pick_facts(prompt, &hits, floor, max)
+    let mut picked: Vec<String> = pick_facts(prompt, &hits, floor, max)
         .into_iter()
         .map(|hit| hit.source_id.clone())
         .collect();
+    // A model-free reciprocal-rank FTS hit has a different score scale.
+    // Do not lower FACT_FLOOR for normal memories. Batch results must
+    // separately match an individual, attested statement and its page.
+    if !db.embedder_ready() && floor == FACT_FLOOR && max > 0 {
+        for hit in hits.iter().filter(|hit| {
+            hit.source == "memory"
+                && !hit.is_archived
+                && hit.score.is_finite()
+                && hit.score > 0.
+                && hit.source_agent.as_deref() == Some(crate::project_batch::PAGE_AGENT)
+        }) {
+            if !picked.contains(&hit.source_id) {
+                picked.push(hit.source_id.clone());
+            }
+        }
+    }
     // The whole memory, read again in the same scope, for its full text and
     // version; one the scope does not hold is not handed out.
     let memories = db.get_memories_by_source_ids_scoped(&picked, scope).await?;
     let mut out = Vec::new();
+    let query = tokens(prompt);
     for id in &picked {
         let Some(memory) = memories.iter().find(|m| &m.source_id == id) else {
             continue;
         };
-        out.push(RememberedFact {
-            fact: decided_text(memory),
-            source: decision_source(db, memory, scope).await?,
-        });
+        if memory.source_agent.as_deref() == Some(crate::project_batch::PAGE_AGENT) {
+            let Some(fact) = project_statement(&memory.content, &memory.title, &query, floor)
+            else {
+                continue;
+            };
+            let mut source = decision_source(db, memory, scope).await?;
+            // OKF source pages can cite a particular chunk, not the document ID.
+            let mut found = false;
+            for hit in hits.iter().filter(|h| &h.source_id == id) {
+                let mut pages = db.get_pages_for_memory(&hit.id).await?;
+                if pages.is_empty() {
+                    pages = db.get_pages_for_memory(id).await?;
+                }
+                for page in pages
+                    .into_iter()
+                    .filter(|p| p.status == "active" && scope.matches(p.space.as_deref()))
+                {
+                    let Some(meta) = db.get_okf_concept(&page.id).await? else {
+                        continue;
+                    };
+                    if meta.frontmatter["wenlan_batch"]["version"] != 1
+                        || !meta.concept_id.starts_with("topic-")
+                    {
+                        continue;
+                    }
+                    source.link = page_link(&page.id);
+                    source.page = Some(SourcePageRef {
+                        page_id: page.id,
+                        version: page.version,
+                        title: page.title,
+                    });
+                    found = true;
+                    break;
+                }
+                if found {
+                    break;
+                }
+            }
+            if found {
+                out.push(RememberedFact { fact, source });
+            }
+        } else {
+            out.push(RememberedFact {
+                fact: decided_text(memory),
+                source: decision_source(db, memory, scope).await?,
+            });
+        }
+        if out.len() >= max {
+            break;
+        }
     }
     Ok(out)
+}
+
+// Do not include raw evidence, filenames, logs or graph markup in prompts.
+fn project_statement(
+    body: &str,
+    title: &str,
+    query: &HashSet<String>,
+    floor: FactFloor,
+) -> Option<String> {
+    let subject = tokens(title);
+    body.lines()
+        .filter_map(|line| {
+            let (kind, rest) = line.strip_prefix("- **")?.split_once("** · ")?;
+            if !matches!(
+                kind,
+                "implemented"
+                    | "observed"
+                    | "rule"
+                    | "release"
+                    | "preference"
+                    | "historical"
+                    | "report"
+                    | "research"
+            ) {
+                return None;
+            }
+            let (claim, proof) = rest.split_once(" — Источники: ")?;
+            if !proof.contains('«') || !proof.contains('»') {
+                return None;
+            }
+            let mut terms = tokens(claim);
+            let own = terms.intersection(query).count();
+            terms.extend(subject.iter().cloned());
+            let shared = terms.intersection(query).count();
+            if shared < floor.shared_words || own == 0 {
+                return None;
+            }
+            Some((shared, format!("[{kind}] {title}: {claim}")))
+        })
+        .max_by_key(|x| x.0)
+        .map(|x| x.1)
+}
+
+#[test]
+fn project_context_never_uses_quote_only_hits_or_truncates_rule_conditions() {
+    let text="- **rule** · keep_lines для tokf — только после проверки — Источники: code «raw private quoted source»";
+    assert_eq!(
+        project_statement(
+            text,
+            "tokf",
+            &tokens("Что делает keep_lines для tokf?"),
+            FACT_FLOOR
+        )
+        .as_deref(),
+        Some("[rule] tokf: keep_lines для tokf — только после проверки")
+    );
+    assert!(project_statement(
+        text,
+        "tokf",
+        &tokens("raw private quoted source"),
+        FACT_FLOOR
+    )
+    .is_none());
+    assert!(project_statement(
+        &text.replace("**rule**", "**proposal**"),
+        "tokf",
+        &tokens("keep_lines для tokf"),
+        FACT_FLOOR
+    )
+    .is_none());
 }
 
 /// The context block the UserPromptSubmit hook hands the AI: the past

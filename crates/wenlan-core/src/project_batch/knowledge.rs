@@ -58,7 +58,7 @@ impl Pages {
                 ));
             }
             let evidence = notes.into_iter().collect::<Vec<_>>().join("; ");
-            let mut line = format!("**{}** · {} — {}", plain(state), fact, evidence);
+            let mut line = format!("**{}** · {} — Источники: {}", plain(state), fact, evidence);
             let mut edges = vec![];
             for edge in item["edges"].as_array().context("no relations")? {
                 let a = edge["from"].as_str().context("no subject")?.trim();
@@ -311,6 +311,52 @@ async fn real_rust_calls_reach_the_native_directed_graph_without_a_model() -> Re
         .await?
         .is_empty());
     assert_eq!(db.count_memory_entity_links().await?, 2);
+    // Same route as UserPromptSubmit, production thresholds, no model.
+    use crate::{chat_check, read_scope::ReadScope};
+    let mut diagnostics = vec![];
+    for q in [
+        "Что использует keep_lines для сбора секций tokf?",
+        "What does keep_lines call to collect tokf sections?",
+    ] {
+        for space in ["Wenlan", "Other"] {
+            let scope = ReadScope::Space(space.into());
+            let facts = chat_check::fact_context(
+                &db,
+                q,
+                &scope,
+                &HashSet::new(),
+                chat_check::FACT_FLOOR,
+                chat_check::FACTS_PER_PROMPT,
+            )
+            .await?;
+            if space == "Other" {
+                assert!(facts.is_empty());
+                continue;
+            }
+            assert!(facts.iter().all(|f| f.source.page.is_some()
+                && !f.fact.contains('«')
+                && !f.fact.contains("Источники:")));
+            if !facts.iter().any(|f| f.fact.contains("collect_sections")) {
+                let hits = db
+                    .search_memory(q, 10, None, &scope, None, None, None, None)
+                    .await?;
+                diagnostics.push((
+                    q,
+                    hits.into_iter()
+                        .map(|h| {
+                            (
+                                h.score,
+                                h.source,
+                                h.title,
+                                h.content.chars().take(105).collect::<String>(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                ));
+            }
+        }
+    }
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
     // Even a new filesystem claim with the correct revised hash cannot
     // turn user-edited Markdown into an authorized machine extraction.
     let mut changed = entry.clone();

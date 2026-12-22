@@ -335,6 +335,15 @@ async fn run_document_enrichment_with_request_budget(
             if std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
                 && concept.frontmatter.get("wenlan_batch").is_some()
             {
+                if let Err(e) = crate::project_batch::check_receipt(
+                    &profile.bundle_root,
+                    &concept.concept_id,
+                    parsed_hash,
+                ) {
+                    log::warn!("[doc-enrich] unauthenticated Batch page: {e}");
+                    pause(db, entry, "missing or stale project receipt").await;
+                    return DocumentEnrichmentOutcome::paused_no_page(doc_source_id);
+                }
                 batch_page = Some((profile, concept.clone()));
             }
             let page_id = source_page_id(&source_id, &file_path);
@@ -414,7 +423,14 @@ async fn run_document_enrichment_with_request_budget(
             content: body,
             last_modified,
             metadata,
-            source_agent: Some("folder".to_string()),
+            source_agent: Some(
+                if batch_page.is_some() {
+                    crate::project_batch::PAGE_AGENT
+                } else {
+                    "folder"
+                }
+                .to_string(),
+            ),
             content_hash,
             space: document_space,
             ..Default::default()
