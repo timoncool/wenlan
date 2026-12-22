@@ -166,6 +166,93 @@ fn write_if_changed(path: &Path, contents: &str) -> anyhow::Result<()> {
     write_atomic(path, contents)
 }
 
+pub(super) fn project_prompt(
+    home: &Path,
+    exe: &Path,
+    workspace: &Path,
+    space: &str,
+    port: u16,
+    install: bool,
+) -> anyhow::Result<Value> {
+    let path = home.join("hooks.json");
+    let current = match fs::read(&path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut root: Value = match &current {
+        Some(bytes) => serde_json::from_slice(bytes)?,
+        None => json!({}),
+    };
+    // Pass only fixed paths and a space name, never prompt text as arguments.
+    let path_arg = |p: &Path| -> anyhow::Result<String> {
+        let s = std::path::absolute(p)?;
+        let s = s.to_str().context("non-UTF-8 path")?;
+        Ok(if cfg!(windows) {
+            s.strip_prefix(r"\\?\").unwrap_or(s).replace('\\', "/")
+        } else {
+            s.into()
+        })
+    };
+    let exe = path_arg(exe)?;
+    let ws = path_arg(workspace)?;
+    for arg in [exe.as_str(), ws.as_str(), space] {
+        if arg.trim().is_empty()
+            || !arg
+                .chars()
+                .all(|c| c.is_alphanumeric() || " .-_/:".contains(c))
+        {
+            bail!("invalid path or Space for hook");
+        }
+    }
+    let command = format!(
+        r#""{exe}" repo batch --workspace "{ws}" context --target-space "{space}" --port {port}"#
+    );
+    let changed = add_hook(&mut root, "UserPromptSubmit", &command)?;
+    if install && changed {
+        let previous = match fs::read(&path) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        anyhow::ensure!(previous == current, "hooks changed during installation");
+        write_atomic(
+            &path,
+            &format!("{}\n", serde_json::to_string_pretty(&root)?),
+        )?;
+    }
+    Ok(json!({"command":command,"changed":changed&&install,"installed":install || !changed}))
+}
+#[test]
+fn project_prompt_hook_preserves_existing_entries() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let file = home.join("hooks.json");
+    let before = json!({"hooks":{"Stop":[{"hooks":[]}]}});
+    fs::write(&file, before.to_string())?;
+    let hook = |apply| {
+        project_prompt(
+            home,
+            &home.join("wenlan.exe"),
+            &home.join("Music Project"),
+            "Music",
+            17883,
+            apply,
+        )
+    };
+    assert_eq!(hook(false)?["installed"], false);
+    assert_eq!(fs::read_to_string(&file)?, before.to_string());
+    assert_eq!(hook(true)?["changed"], true);
+    assert_eq!(hook(true)?["changed"], false);
+    let after: Value = serde_json::from_slice(&fs::read(file)?)?;
+    assert_eq!(after["hooks"]["Stop"], before["hooks"]["Stop"]);
+    assert_eq!(
+        after["hooks"]["UserPromptSubmit"].as_array().unwrap().len(),
+        1
+    );
+    Ok(())
+}
+
 pub(super) fn apply(plan: &HookPlan) -> anyhow::Result<()> {
     let hooks_path = plan.codex_home.join("hooks.json");
     let (current_exists, current_json) = match fs::read(&hooks_path) {

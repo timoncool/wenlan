@@ -17,6 +17,7 @@ Example project.json for a local project (use absolute paths):
   "roots": "(?i)/project/docs/",
   "anchors": "(?i)my project",
   "other_topics": "(?i)other project",
+  "labels": {"Audio engine": "(?i)/project/docs/audio/"},
   "packet_tokens": 1000000,
   "request_tokens": 12000
 }
@@ -94,11 +95,15 @@ configuration for this comparison; it is a full same-project profile.
 An unchanged **planned** document is not necessarily a paid or processed
 one. This is an inventory check, not an upload or permission to upload.
 
-For new snapshot projects use `"edit_targets": true` (always enabled by
-delta) to resolve proposed and historical edits using the local target
+New snapshots and delta resolve proposed and historical edits using the local target
 path in records.meta as well as the session path. The absolute target
 remains local. A proposal is not evidence of an implementation. This
-option expects the records.meta column.
+requires the records.meta column. A labels map is optional. Its patterns are
+applied locally to normalized source or edit paths. Only the matching public
+component names are added to the input, not the path. The labels do not
+constitute evidence of a dependency. Embedded binary resources are represented
+in the transfer text by type, length and digest, leaving surrounding source
+intact; the authoritative bytes remain in the local source.
 
 **stage** replays the delta with the original reservations pinned. It
 preserves the old request IDs and payload hashes, masks email addresses
@@ -111,9 +116,11 @@ the sources: both runs must result in the same SHA-256.
 **adopt --projection <sha256>** works offline after collection, verifies
 the combined projection again and switches the existing queue atomically.
 It does not free a review slot or retry any request. Do not run an older
-CLI or a concurrent collector across the switch. The staged workflow
-currently extends an initial base queue once, not an arbitrary series of
-subsequent revisions.
+CLI or a concurrent collector across the switch. Further stages are based
+on the adopted generation. They also verify the parent ID. Keep the initial
+project.json fixed and put changes in delta/project.json. A previously
+admitted text that disappears stops staging: preserve its historical snapshot
+when replacing a worktree. A stale generation cannot replace the active one.
 
 An isolated local daemon and CLI can both set `WENLAN_BATCH_ONLY=1`
 for this workflow. Use a dedicated `WENLAN_DATA_DIR`, a loopback bind
@@ -123,3 +130,24 @@ an access control boundary. OKF sync then performs the native deterministic
 document preparation in the foreground. The CLI repeats sync while the
 queue is making progress and stops on a stalled import. No local model
 is needed for the content/links. This is not a vector-search benchmark.
+
+For a generated topic, the importer checks the workspace receipt and full
+file hash, stores the complete article rather than a preview and writes
+directed current-source edges into the native graph. Historical, proposed
+and uncertain statements are not proof of current edges. Check any pending
+edges on the page. Neither Markdown links nor a count of pages establish
+that the graph is complete.
+
+### Automatic prompt context
+
+The native `hook --codex-home <folder> --target-space <Space> --port <port>`
+action previews a single project-scoped Codex UserPromptSubmit command.
+Add `--install` to merge that command into the selected hooks.json. Existing
+entries are preserved. It does not change trust settings. The hook reads its
+event from stdin via `context`, checks project anchors or the checkout locally,
+and uses only the loopback /api/check/context endpoint. It never opens an
+API key or starts a daemon. No match or offline daemon means no contextual
+output. Check claim text and the page link, not just that the hook launched.
+The model-free path checks words on the cited claim, not just its surrounding
+document. This is lexical retrieval, not proof that unrelated paraphrases
+or cross-language queries are handled correctly.

@@ -151,6 +151,23 @@ impl WenlanClient {
     pub fn for_project_import(space: &str) -> Result<Self> {
         Self::from_env_with_options(Some("wenlan-project"), Some(space), true)
     }
+    /// Use the existing scoped check route, never autostart, follow redirects
+    /// or contact a configured remote team host from a local prompt hook.
+    pub async fn project_context(space: &str, port: u16, prompt: String) -> Result<String> {
+        let mut client = Self::for_project_import(space)?;
+        client.base_url = format!("http://127.0.0.1:{port}");
+        let req = wenlan_types::chat_check::ChatContextRequest {
+            prompt,
+            space: Some(space.into()),
+            ..Default::default()
+        };
+        let reply: wenlan_types::chat_check::ChatContextResponse = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.post_json("/api/check/context", &req),
+        )
+        .await??;
+        Ok(reply.context)
+    }
 
     pub fn for_local_rules_with_identity(
         agent_name: Option<&str>,

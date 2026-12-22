@@ -150,6 +150,23 @@ struct Manifest {
 fn packet_path(root: &Path, hash: &str) -> PathBuf {
     root.join(format!("{hash}.jsonl"))
 }
+/// Resolve only a declared project topic or a project checkout. This
+/// runs per prompt. Do not read the corpus, ledger, or provider key here.
+pub fn matches_prompt(root: &Path, cwd: &str, prompt: &str) -> Result<bool> {
+    if prompt.trim().is_empty() || input::unsafe_text(prompt) {
+        return Ok(false);
+    }
+    let project: Project = read(&root.join("project.json"))?;
+    let anchors = Regex::new(&project.anchors)?;
+    let roots = Regex::new(&project.roots)?;
+    let other = Regex::new(&project.other_topics)?;
+    ensure!(
+        !anchors.is_match("") && !roots.is_match(""),
+        "empty project matcher"
+    );
+    let cwd = format!("{}/", cwd.replace('\\', "/").trim_end_matches('/'));
+    Ok(anchors.is_match(prompt) || (roots.is_match(&cwd) && !other.is_match(prompt)))
+}
 fn load(root: &Path) -> Result<Manifest> {
     let m: Manifest = read(&root.join("plan.json"))?;
     ensure!(
