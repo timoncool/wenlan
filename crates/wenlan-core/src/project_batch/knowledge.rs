@@ -55,12 +55,13 @@ impl Pages {
                 let a = edge["from"].as_str().context("no subject")?.trim();
                 let b = edge["to"].as_str().context("no object")?.trim();
                 let relation = plain(edge["relation"].as_str().context("no predicate")?);
+                if !matches!(state, "observed" | "implemented" | "release" | "rule") {
+                    line += &format!(" · {} → {relation} → {}", plain(a), plain(b));
+                    continue;
+                }
                 let x = link("entity", a);
                 let y = link("entity", b);
                 line += &format!(" · {x} → {relation} → {y}");
-                if !matches!(state, "observed" | "implemented" | "release" | "rule") {
-                    continue;
-                }
                 let via = link("topic", topic);
                 self.add("entity", a, format!("→ {relation} → {y} · {state} · {via}"));
                 self.add("entity", b, format!("← {relation} ← {x} · {state} · {via}"));

@@ -308,8 +308,15 @@ impl Policy {
         }) {
             return "local:private".into();
         }
-        if SECRET.is_match(&d.text) {
-            return "hold:secrets".into();
+        // Classify known local artefacts before scanning very large SQL dumps
+        // or generated files. A second eligible origin still needs inspection.
+        let local = |o: &Origin| {
+            self.local.as_ref().is_some_and(|r| {
+                r.is_match(&format!("{}:{}:{}:{}", o.kind, o.scope, o.reason, path(o)))
+            })
+        };
+        if d.origins.iter().all(local) {
+            return "local:profile".into();
         }
         if d.text.contains("OpenAI Codex v") {
             let mut cuts = Exclusions::new();
@@ -323,13 +330,16 @@ impl Policy {
         if d.text.trim().is_empty() {
             return "local:empty".into();
         }
-        if unsafe_text(&d.text) {
+        if SECRET.is_match(&d.text) {
+            return "hold:secrets".into();
+        }
+        if NOISE.is_match(&d.text) {
             return "hold:noise".into();
         }
-        let mut attributed = false;
+        let mut attributed = None;
         let mut related = false;
         let mut all_local = true;
-        for o in &d.origins {
+        for (idx, o) in d.origins.iter().enumerate() {
             let path = path(o);
             let key = format!("{}:{}:{}:{}", o.kind, o.scope, o.reason, path);
             if self.local.as_ref().is_some_and(|r| r.is_match(&key)) {
@@ -342,7 +352,7 @@ impl Policy {
             if !self.other.is_match(&path)
                 && (trusted || o.scope == "direct" || (project && o.scope != "review"))
             {
-                attributed = true
+                attributed.get_or_insert(idx);
             }
         }
         if all_local {
@@ -351,12 +361,96 @@ impl Policy {
         if self.other.is_match(&d.text) {
             return "hold:mixed".into();
         }
-        if attributed {
+        if let Some(idx) = attributed {
+            d.origins.swap(0, idx);
             return "ready".into();
         }
         if self.anchors.is_match(&d.text) || related {
             return "hold:context".into();
         }
         "hold:unresolved".into()
+    }
+
+    /// Resolve complete conversational spans on the original timeline, not
+    /// on digest order. Never propagate from a project to a mixed-topic turn.
+    pub fn conversations(&self, entries: &mut [Entry], texts: &[String]) {
+        let mut threads = HashMap::<&str, Vec<(usize, usize, usize)>>::new();
+        for (doc, e) in entries.iter().enumerate() {
+            for (occ, o) in e.origins.iter().enumerate() {
+                if matches!(
+                    o.kind.as_str(),
+                    "codex"
+                        | "claude"
+                        | "legacy-chat"
+                        | "claude-export"
+                        | "rust-supplement"
+                        | "codex-projection"
+                ) {
+                    if let Ok(pos) = o.pos.parse::<usize>() {
+                        threads
+                            .entry(o.path.as_str())
+                            .or_default()
+                            .push((pos, doc, occ));
+                    }
+                }
+            }
+        }
+        let accepted: Vec<Vec<_>> = threads
+            .into_par_iter()
+            .map(|(path, mut rows)| {
+                rows.sort_unstable();
+                let mut out = vec![];
+                if self.other.is_match(&path.replace('\\', "/")) {
+                    return out;
+                }
+                let mut pending = vec![];
+                let mut active = false;
+                for (_, idx, occ) in rows {
+                    let e = &entries[idx];
+                    let o = &e.origins[occ];
+                    if !matches!(
+                        e.decision.as_str(),
+                        "hold:context" | "hold:unresolved" | "ready"
+                    ) || o.reason.contains("summary")
+                        || o.reason.contains("projection-mirror")
+                        || texts[idx].starts_with(['<'])
+                    {
+                        active = false;
+                        pending.clear();
+                        continue;
+                    }
+                    if self.anchors.is_match(&texts[idx]) {
+                        if active {
+                            out.append(&mut pending)
+                        }
+                        pending.clear();
+                        out.push((idx, occ));
+                        active = true;
+                    } else if active {
+                        // Only carry context through the matching project's turns.
+                        // Parent-only and mixed material needs both bounding anchors.
+                        if !matches!(o.scope.as_str(), "ums" | "linked" | "direct")
+                            || o.reason.contains("parent-only")
+                        {
+                            pending.push((idx, occ));
+                        } else if pending.is_empty() {
+                            out.push((idx, occ));
+                        } else {
+                            pending.push((idx, occ));
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
+        let mut assignments = accepted.into_iter().flatten().collect::<Vec<_>>();
+        assignments.par_sort_unstable();
+        for (id, occ) in assignments {
+            let e = &mut entries[id];
+            if e.decision != "ready" {
+                e.decision = "ready".into();
+                e.origins.swap(0, occ);
+            }
+        }
     }
 }

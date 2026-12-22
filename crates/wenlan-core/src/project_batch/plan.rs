@@ -266,6 +266,7 @@ pub(super) async fn build(root: &Path, audit: bool, replay: bool) -> Result<V> {
         })
         .collect();
     let mut texts: Vec<_> = docs.into_iter().map(|d| d.text).collect();
+    policy.conversations(&mut entries, &texts);
     let mut ordered: Vec<_> = entries.into_iter().zip(texts).collect();
     ordered.par_sort_unstable_by(|(a, _), (b, _)| {
         let x = &a.origins[0];
