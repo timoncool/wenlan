@@ -332,7 +332,7 @@ fn is_single_word_ack(lower: &str) -> bool {
 // ── Credential checks ──────────────────────────────────────────────────────
 
 /// Returns the name of the first credential pattern matched, or None.
-fn check_credentials(text: &str) -> Option<String> {
+pub(crate) fn check_credentials(text: &str) -> Option<String> {
     if RE_SK_LIVE_TEST.is_match(text) {
         return Some("sk_live/test".to_string());
     }

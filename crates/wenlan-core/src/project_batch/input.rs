@@ -257,7 +257,7 @@ pub(super) async fn collect(p: &Project, root: &Path) -> Result<Vec<Document>> {
     Ok(docs)
 }
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)-----BEGIN [^\n]*PRIVATE KEY|(?:sk[-_]|oc_sk_|github_pat_|gh[pousr]_|hf_|xox[baprs]-|AKIA|AIzaSy|glpat-|eyJhbGci)[\w-]{12,}|\b\d{7,12}:[\w-]{30,}|https?://[^/\s:@]+:[^/\s@]+@|(?:bearer\s+|(?:password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|bot_token|auth_token|private_key|cookie|authorization)\s*["']?\s*[:=]\s*["']?)[a-z0-9_./+~=-]{8,}|data:(?:image|audio|video)/[\w+.-]+;base64,"#).unwrap()
+    Regex::new(r#"(?i-u)-----BEGIN [A-Z0-9 -]*PRIVATE KEY|\b(?:sk[-_]|oc_sk_|github_pat_|gh[pousr]_|hf_|xox[baprs]-|AKIA|AIzaSy|glpat-|eyJhbGci)[\w-]{12,}|\b\d{7,12}:[\w-]{30,}|https?://[a-z0-9._%+-]+:[a-z0-9._%+!=~-]+@|(?:bearer\s+|(?:password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|bot_token|auth_token|private_key|cookie|authorization)\s*["']?\s*[:=]\s*["']?)[a-z0-9_./+~=-]{8,}|data:(?:image|audio|video)/[\w+.-]+;base64,"#).unwrap()
 });
 static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[/\\!])(?:\.env(?:\..*)?|id_(?:rsa|ed25519)|\.npmrc|credentials[^/\\]*|[^/\\]*\.(?:pem|pfx|key|kdbx|p12|jks)|КОДЕКС\.txt)$").unwrap()
@@ -330,9 +330,6 @@ impl Policy {
         if d.text.trim().is_empty() {
             return "local:empty".into();
         }
-        if SECRET.is_match(&d.text) {
-            return "hold:secrets".into();
-        }
         if NOISE.is_match(&d.text) {
             return "hold:noise".into();
         }
@@ -352,6 +349,10 @@ impl Policy {
             if !self.other.is_match(&path)
                 && (trusted || o.scope == "direct" || (project && o.scope != "review"))
             {
+                if o.scope == "current" {
+                    attributed = Some(idx);
+                    break;
+                }
                 attributed.get_or_insert(idx);
             }
         }
@@ -359,6 +360,52 @@ impl Policy {
             return "local:profile".into();
         }
         if self.other.is_match(&d.text) {
+            return "hold:mixed".into();
+        }
+        // Keep original digest/provenance in the local ledger. Apply Wenlan's
+        // personal-data redaction only to the transfer projection. Numeric
+        // literals in code and checksums are not phone numbers.
+        if attributed.is_none()
+            && !related
+            && !d.origins.iter().any(|o| {
+                matches!(
+                    o.kind.as_str(),
+                    "claude"
+                        | "codex"
+                        | "legacy-chat"
+                        | "claude-export"
+                        | "rust-supplement"
+                        | "codex-projection"
+                )
+            })
+            && !self.anchors.is_match(&d.text)
+        {
+            return "hold:unresolved".into();
+        }
+        if d.origins.iter().any(|o| {
+            matches!(
+                o.kind.as_str(),
+                "claude"
+                    | "codex"
+                    | "legacy-chat"
+                    | "claude-export"
+                    | "rust-supplement"
+                    | "codex-projection"
+                    | "issue"
+                    | "comment"
+                    | "pr"
+                    | "memory"
+                    | "review-report"
+                    | "qa-task"
+                    | "qa-source"
+            )
+        }) {
+            d.text = crate::privacy::redact_pii(&d.text);
+        }
+        if SECRET.is_match(&d.text) || crate::quality_gate::check_credentials(&d.text).is_some() {
+            return "hold:secrets".into();
+        }
+        if attributed.is_none() && d.origins.iter().any(|o| self.other.is_match(&path(o))) {
             return "hold:mixed".into();
         }
         if let Some(idx) = attributed {

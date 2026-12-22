@@ -56,6 +56,15 @@ fn wire(entry: &Entry, part: &Part, text: &str) -> V {
         .get(..10)
         .filter(|s| s.chars().all(|c| c.is_ascii_digit() || c == '-'));
     let mut v = json!({"id":&entry.hash[..16],"kind":o.kind,"role":role,"date":stamp,"start":part.start,"text":&text[part.start..part.end]});
+    if o.scope == "current" {
+        v["revision"] = json!("current");
+    }
+    if matches!(o.kind.as_str(), "issue" | "pr" | "comment")
+        && o.pos.chars().all(|c| c.is_ascii_digit())
+        && !o.pos.is_empty()
+    {
+        v["number"] = json!(o.pos);
+    }
     let name = o.path.rsplit(['\\', '/', '!']).next().unwrap_or_default();
     if name.len() < 128
         && name.is_ascii()
@@ -178,24 +187,23 @@ fn pack(
     verify: bool,
 ) -> Result<Vec<Packet>> {
     let total: usize = rows.iter().map(|r| r.0.tokens).sum();
-    let mut lanes: Vec<(usize, usize, Vec<_>)> = (0..total.div_ceil(target).max(1).min(rows.len()))
-        .map(|_| (0, 0, vec![]))
-        .collect();
-    let mut indexed: Vec<_> = rows.into_iter().enumerate().collect();
-    indexed.sort_by_key(|(_, r)| std::cmp::Reverse(r.0.tokens));
-    for (idx, (req, line)) in indexed {
+    // Equalize by cumulative input tokens, preserving locality: do not
+    // interleave all source families in every packet.
+    let count = total.div_ceil(target).max(1).min(rows.len());
+    let mut lanes: Vec<(usize, usize, Vec<_>)> = vec![(0, 0, vec![])];
+    let mut assigned = 0usize;
+    for (idx, (req, line)) in rows.into_iter().enumerate() {
         ensure!(line.len() < 200_000_000, "oversized request");
-        let j = lanes
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.2.len() < 50000 && l.1 + line.len() < 200_000_000)
-            .min_by_key(|(_, l)| l.0)
-            .map(|(i, _)| i)
-            .unwrap_or_else(|| {
-                lanes.push((0, 0, vec![]));
-                lanes.len() - 1
-            });
-        let lane = &mut lanes[j];
+        let last = lanes.last().unwrap();
+        if !last.2.is_empty()
+            && ((assigned + req.tokens / 2) * count > total * lanes.len()
+                || last.2.len() >= 50000
+                || last.1 + line.len() >= 200_000_000)
+        {
+            lanes.push((0, 0, vec![]));
+        }
+        let lane = lanes.last_mut().unwrap();
+        assigned += req.tokens;
         lane.0 += req.tokens;
         lane.1 += line.len();
         lane.2.push((idx, req, line))
@@ -268,15 +276,47 @@ pub(super) async fn build(root: &Path, audit: bool, replay: bool) -> Result<V> {
     let mut texts: Vec<_> = docs.into_iter().map(|d| d.text).collect();
     policy.conversations(&mut entries, &texts);
     let mut ordered: Vec<_> = entries.into_iter().zip(texts).collect();
+    let rank = |o: &Origin| match o.scope.as_str() {
+        "current" => 0,
+        _ if matches!(
+            o.kind.as_str(),
+            "release" | "changelog" | "rules" | "memory" | "issue" | "comment" | "pr"
+        ) =>
+        {
+            1
+        }
+        _ if matches!(
+            o.kind.as_str(),
+            "claude"
+                | "codex"
+                | "legacy-chat"
+                | "claude-export"
+                | "rust-supplement"
+                | "codex-projection"
+        ) =>
+        {
+            2
+        }
+        "reference" => 4,
+        _ => 3,
+    };
     ordered.par_sort_unstable_by(|(a, _), (b, _)| {
         let x = &a.origins[0];
         let y = &b.origins[0];
-        (&x.path, &x.stamp, x.pos.parse::<usize>().ok(), &a.hash).cmp(&(
-            &y.path,
-            &y.stamp,
-            y.pos.parse::<usize>().ok(),
-            &b.hash,
-        ))
+        (
+            rank(x),
+            &x.path,
+            &x.stamp,
+            x.pos.parse::<usize>().ok(),
+            &a.hash,
+        )
+            .cmp(&(
+                rank(y),
+                &y.path,
+                &y.stamp,
+                y.pos.parse::<usize>().ok(),
+                &b.hash,
+            ))
     });
     (entries, texts) = ordered.into_iter().unzip();
     let mut counts = BTreeMap::<String, [usize; 3]>::new();
@@ -291,6 +331,7 @@ pub(super) async fn build(root: &Path, audit: bool, replay: bool) -> Result<V> {
         a[2] += e.size;
     }
     let mut stats = json!({"project":p.name,"records":origins,"documents":entries.len(),"source_bytes":bytes,"by_status_documents_records_bytes":counts,"workers":rayon::current_num_threads()});
+    stats["cleaned_texts"] = json!(entries.iter().filter(|e| e.hash != e.clean).count());
     eprintln!("{stats}");
     if !audit {
         let unique = spans::map(&texts, &mut entries)?;
