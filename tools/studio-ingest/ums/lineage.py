@@ -43,7 +43,7 @@ def main(stage='lineage',roots=ROOTS,lab=LAB):
             else:missing.append(p)
     sparse(idx,meta,missing)
     db=connect('files')
-    for p,why in db.execute("select path,verdict from inventory where verdict in ('not-ums','other-code','self-review','protected')"):
+    for p,why in (() if stage=='catalog-refs' else db.execute("select path,verdict from inventory where verdict in ('not-ums','other-code','self-review','protected')")):
         if stage!='lineage' and not re.search(r'(?i)bulka|foundation[-_ ]music|studio-hub-client',p):continue
         path=P(p)
         if any(x in norm(path) for x in OMIT) or ext(path)=='jsonl' or not path.is_file():continue
@@ -63,4 +63,6 @@ def main(stage='lineage',roots=ROOTS,lab=LAB):
     helper.close()
     idx.db.execute("update evidence set scope='linked' where scope in ('current','ums','shared') and reason not like 'search%'")
     idx.db.execute("update evidence set scope='review' where reason like 'search%'")
+    if stage=='catalog-refs':
+        idx.db.execute("update evidence set scope='reference' where scope!='review'")
     print('legacy files',len(jobs),len(archives),len(missing),flush=True);idx.finish()

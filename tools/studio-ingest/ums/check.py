@@ -19,6 +19,24 @@ def previous(idx,path):
                 text=r.get(label)
                 if not isinstance(text,str) or not text.strip():continue
                 idx.add('edit-evidence',path,text,'review',label,no,m.get('timestamp'),meta=origin)
+def git_blobs(repo,objects):
+    """Stream and validate local blobs. No fetching, checkout or writes in the source repo."""
+    proc=subprocess.Popen(['git','--no-optional-locks','-C',repo,'cat-file','--batch'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,env={**os.environ,'GIT_NO_LAZY_FETCH':'1','GIT_ALLOW_PROTOCOL':'file','GIT_TERMINAL_PROMPT':'0'})
+    try:
+        for key in objects:
+            proc.stdin.write(key+b'\n');proc.stdin.flush()
+            metadata=proc.stdout.readline().split()
+            if len(metadata)!=3:
+                yield None
+                continue
+            assert metadata[:2]==[key,b'blob']
+            b=proc.stdout.read(int(metadata[-1]));assert proc.stdout.read(1)==b'\n'
+            assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()==key.decode()
+            yield b
+    finally:
+        proc.stdin.close();proc.stdout.close()
+        assert proc.wait()==0
+
 def sparse(idx,repos=None,missing=None):
     if repos is None:
         db=connect('extra');repos=j.loads((OUT/'worktrees.json').read_bytes())
@@ -33,15 +51,12 @@ def sparse(idx,repos=None,missing=None):
             if item:
                 pre,f=item.split(b'\t',1)
                 tree[p/f.decode('utf8','replace')]=pre.split()[-1]
-        proc=subprocess.Popen(['git','--no-optional-locks','-C',repo,'cat-file','--batch'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,env={**os.environ,'GIT_NO_LAZY_FETCH':'1','GIT_ALLOW_PROTOCOL':'file','GIT_TERMINAL_PROMPT':'0'})
         for x in files:
-            if x not in tree:idx.alert(x,'not-in-tree');continue
+            if x not in tree:idx.alert(x,'not-in-tree')
+        selected=[x for x in files if x in tree]
+        for x,b in zip(selected,git_blobs(repo,(tree[x] for x in selected)),strict=True):
+            if b is None:idx.alert(x,'not-in-odb');continue
             key=tree[x]
-            proc.stdin.write(key+b'\n');proc.stdin.flush()
-            metadata=proc.stdout.readline().split()
-            if len(metadata)!=3:idx.alert(x,'not-in-odb');continue
-            b=proc.stdout.read(int(metadata[-1]));assert proc.stdout.read(1)==b'\n'
-            assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()==key.decode()
             status='binary/asset'
             if ext(x) in EXT and not PRIVATE.search(norm(x)) and not EXCLUDE.search(norm(x)):
                 status,r=extract(x,'worktree',b)
@@ -51,7 +66,6 @@ def sparse(idx,repos=None,missing=None):
                 elif status=='structured':
                     for kind,s,scope,role,num,ts,who,meta2 in r:idx.add(kind,x,s,scope,role,num,ts,who,sha(b),meta2)
             idx.inv(x,'git:'+status,sha(b),head+':'+key.decode())
-        proc.stdin.close();assert proc.wait()==0
 def workflows(p):
     try:v=j.loads(p.read_bytes())
     except Exception:return

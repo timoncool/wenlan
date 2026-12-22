@@ -13,7 +13,7 @@ def members(f):
 def stamp(pack):
     sizes=collections.Counter();failed=[]
     for p,verdict in pack:
-        try:sizes[verdict]+=P(p).stat().st_size
+        try:sizes[verdict]+=P(p).lstat().st_size
         except Exception as e:failed.append((p,type(e).__name__))
     return sizes,failed
 def read_archives(root):
@@ -32,11 +32,14 @@ def main():
     inventory=set(docs)
     recordpaths={p for p, in d.execute('select distinct path from records')}
     trees={}
-    for item in ('worktrees','extra-trees','legacy-trees','related-trees'):
+    for item in ('worktrees','extra-trees','legacy-trees','related-trees','catalog-refs-trees'):
         trees.update(j.loads((OUT/(item+'.json')).read_bytes()))
     absences=[];counters={};conflicts=[];archives=set()
     additional=[M/'bulka',M/'_site-wt/bulka',M/'Foundation-Music-Lab',M/'studio-hub-client',T/'superpowers/bulka']
     folders=set([p for p,m in roots()]+[T/'superpowers/yue2-studio',T/'superpowers/cluster']+ROOTS+LAB+additional+[P(p) for p in trees])
+    from music_sources import NOTES,LABS
+    folders.update(NOTES+LABS)
+    archives.update(P(x) for x in j.loads((OUT/'music-archives.json').read_bytes()))
     sizecounts=collections.Counter()
     excluded=[(p,v) for p,v in docs.items() if v in ('protected','non-text/extension','binary','log/generated','not-ums','other-code','empty','blank','no-text-layer','typed-history-only','private/system','guardian/self/excluded') and '!' not in p and '#' not in p]
     with cf.ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
@@ -84,6 +87,12 @@ def main():
     out['stages']=d.execute('select check_name from verification').fetchall()
     out['status']='incomplete' if any((absences,issues,omissions,conflicts,out['absent_body'],out['absent_message'],out['unbacked_entries'],out['protected_as_content'],out['qa_projection_only'],out['db_check']!='ok')) else 'checked-files-only'
     out['verified']=0
+    out['bytes_before_dedup']=scalar("select sum(size) from records join documents using(digest)")
+    out['only_review']=scalar("select count(*) from (select digest from records group by digest having min(scope='review')=1)")
+    out['pin_gaps']=scalar("select count(distinct i.path) from inventory i where i.verdict='no-blob' and not exists(select 1 from records r where r.path=i.path)")
+    out['private_tables']=scalar("select count(*) from inventory where verdict='unmapped-table'")
+    out['pin_unbacked']=scalar("select count(*) from inventory i where i.verdict='pin-text' and not exists(select 1 from records r where r.path=i.path and r.raw=i.checksum)")
+    if out['pin_gaps'] or out['private_tables'] or out['pin_unbacked']:out['status']='incomplete'
     report('results',out)
     print({k:v for k,v in out.items() if k not in ('counts','scope','git_problems')},flush=True)
     rebuilt=verify_documents(d);out['verified']=len(rebuilt)

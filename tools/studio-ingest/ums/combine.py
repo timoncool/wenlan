@@ -1,10 +1,10 @@
 from verify import *
 from check import merge
-def main():
-    if not (OUT/'music-evidence.sqlite').exists():
-        idx=Index('music-evidence')
+def combine(stage,parts):
+    if not (OUT/(stage+'.sqlite')).exists():
+        idx=Index(stage)
         db=idx.db
-        for part in ('lineage','music-history','related'):
+        for part in parts:
             db.execute('attach database ? as src',((OUT/(part+'.sqlite')).as_uri()+'?mode=ro',))
             assert db.execute("select count(*) from src.sqlite_master where type='index' and name='dig'").fetchone()[0]
             db.execute('insert or ignore into bodies select * from src.bodies')
@@ -15,4 +15,7 @@ def main():
             db.commit();db.execute('detach database src')
         db.execute("update evidence set scope='review' where kind='legacy-chat' and reason like '%:completed' and scope!='review'")
         idx.finish()
-    merge('music-evidence')
+    assert connect(stage).execute("select 1 from sqlite_master where name='dig'").fetchone()
+    merge(stage)
+def main():
+    combine('music-evidence',('lineage','music-history','related'))

@@ -6,7 +6,7 @@ def snapshots(path):
     out=set()
     with P(path).open('rb') as f:
         for l in f:
-            if b'"file-history-snapshot"' not in l[:160]:continue
+            if b'"file-history-snapshot"' not in l:continue
             try:v=j.loads(l)
             except Exception:continue
             for key,rec in (v.get('snapshot',{}).get('trackedFileBackups') or {}).items():
