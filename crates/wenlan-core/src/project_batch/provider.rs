@@ -321,8 +321,8 @@ pub fn adopt(root: &Path, digest: &str) -> Result<V> {
         "replay staging from the source first"
     );
     ensure!(
-        q.plan == sha(fs::read(root.join("plan.json"))?) && q.projection.is_none(),
-        "queue no longer at base"
+        q.plan == sha(fs::read(root.join("plan.json"))?),
+        "queue belongs to a different project"
     );
     ensure!(
         q.jobs
@@ -331,6 +331,20 @@ pub fn adopt(root: &Path, digest: &str) -> Result<V> {
         "collect running jobs first"
     );
     let (m, ledger) = projection(root, digest)?;
+    ensure!(
+        m.stats["parent"] == json!(q.projection),
+        "stale projection generation"
+    );
+    let profile = root.join("delta/project.json");
+    ensure!(
+        m.fingerprint
+            == sha(fs::read(if profile.exists() {
+                profile
+            } else {
+                root.join("project.json")
+            })?),
+        "edited project profile: stage again"
+    );
     ensure!(
         m.project == load(root)?.project && m.stats["existing_packets"] == q.jobs.len(),
         "reservation count changed"
@@ -451,7 +465,9 @@ pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
     let mut submitted = 0;
     if !collect_only && checked == 0 && !q.jobs.values().any(|j| j.phase == "review") {
         ensure!(
-            q.projection.is_some() || !root.join("staged.json").exists(),
+            !root.join("staged.json").exists()
+                || (q.projection.is_some()
+                    && read::<V>(&root.join("staged.json"))?["projection"] == json!(q.projection)),
             "review and adopt staged changes before further uploads"
         );
         for packet in &m.packets {

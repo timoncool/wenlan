@@ -163,7 +163,14 @@ fn requests(
         covered == unique && unique > 0,
         "no eligible input or byte coverage mismatch"
     );
-    let overhead = tokens(&contract::body(&p.name, &[]).to_string());
+    let overhead = tokens(
+        &if paid.is_some() {
+            contract::numbered(&p.name, &mut [])
+        } else {
+            contract::body(&p.name, &[])
+        }
+        .to_string(),
+    );
     let rows: Vec<_> = groups
         .into_par_iter()
         .map(|parts| -> Result<_> {
@@ -287,8 +294,9 @@ fn masking_keeps_version_identifiers_and_technical_numbers() {
 fn schedule(
     root: &Path,
     base_hash: String,
+    parent: V,
     p: &Project,
-    config: String,
+    config: Vec<u8>,
     mapping: HashMap<usize, usize>,
     mut entries: Vec<Entry>,
     mut docs: Vec<String>,
@@ -296,14 +304,14 @@ fn schedule(
 ) -> Result<V> {
     let q: V = read(&root.join("queue.json"))?;
     ensure!(
-        q["plan"] == base_hash && q["projection"].is_null(),
-        "stage only against original plan"
+        q["plan"] == base_hash && q["projection"] == parent,
+        "live generation changed; stage again"
     );
     let known = q["jobs"].as_object().context("missing reservations")?;
     let mut packets = vec![];
     let mut keep = HashSet::new();
     let mut fixed = HashSet::new();
-    for mut packet in load(root)?.packets {
+    for mut packet in active(root)?.0.packets {
         if !known.contains_key(&packet.digest) {
             continue;
         }
@@ -374,11 +382,20 @@ fn schedule(
         sha(fs::read(&ledger_path)?) == ledger,
         "staged ledger changed"
     );
-    let stats = json!({"base":base_hash,"workers":rayon::current_num_threads(),"existing_packets":known.len(),"pending_packets":packets.len()-known.len(),
+    let fingerprint = sha(&config);
+    let frozen = root.join(format!("{fingerprint}.profile"));
+    if !frozen.exists() {
+        let mut f = NamedTempFile::new_in(root)?;
+        f.write_all(&config)?;
+        f.as_file().sync_all()?;
+        f.persist_noclobber(&frozen)?;
+    }
+    ensure!(fs::read(frozen)? == config, "project profile changed");
+    let stats = json!({"base":base_hash,"parent":parent,"workers":rayon::current_num_threads(),"existing_packets":known.len(),"pending_packets":packets.len()-known.len(),
         "new_requests":count,"new_tokens_estimate":tokens,"privacy_changes":corrected,"inventory":inventory,"unique_bytes":total});
     let m = Manifest {
         project: p.name.clone(),
-        fingerprint: config,
+        fingerprint,
         ledger,
         packets,
         stats,
@@ -416,23 +433,30 @@ pub async fn stage(root: &Path) -> Result<V> {
 }
 async fn compare(root: &Path, stage: bool) -> Result<V> {
     let _guard = lock(&root.join("delta"))?;
-    let base = load(root)?;
+    let queue = root.join("queue.json");
+    let (base, ledger, parent) = if queue.exists() {
+        let q: V = read(&queue)?;
+        let (m, path) = active(root)?;
+        (m, path, q["projection"].clone())
+    } else {
+        (load(root)?, root.join("ledger.jsonl"), V::Null)
+    };
     let hash = sha(fs::read(root.join("plan.json"))?);
-    let entries = BufReader::new(fs::File::open(root.join("ledger.jsonl"))?)
+    let entries = BufReader::new(fs::File::open(&ledger)?)
         .lines()
         .map(|line| Ok(serde_json::from_str::<Entry>(&line?)?))
         .collect::<Result<Vec<_>>>()?;
     ensure!(
-        sha(fs::read(root.join("ledger.jsonl"))?) == base.ledger,
+        sha(fs::read(&ledger)?) == base.ledger,
         "source ledger changed"
     );
-    build(root, false, false, Some((hash, entries)), stage).await
+    build(root, false, false, Some((hash, parent, entries)), stage).await
 }
 async fn build(
     root: &Path,
     audit: bool,
     replay: bool,
-    previous: Option<(String, Vec<Entry>)>,
+    previous: Option<(String, V, Vec<Entry>)>,
     stage: bool,
 ) -> Result<V> {
     let extra = root.join("delta/project.json");
@@ -442,7 +466,10 @@ async fn build(
         root.join("project.json")
     })?;
     let mut p: Project = serde_json::from_slice(&config)?;
-    if previous.is_some() {
+    // Preserve reproducibility of the initial v1 plan. New projects use the
+    // corrected wire format and redaction from their first request.
+    let numbered = previous.is_none() && (!replay || load(root)?.stats["wire_version"] == 2);
+    if previous.is_some() || numbered {
         p.edit_targets = true
     }
     ensure!(
@@ -473,6 +500,18 @@ async fn build(
         .collect();
     let mut texts: Vec<_> = docs.into_iter().map(|d| d.text).collect();
     policy.conversations(&mut entries, &texts);
+    if numbered {
+        entries
+            .par_iter_mut()
+            .zip(texts.par_iter_mut())
+            .for_each(|(e, text)| {
+                if e.decision == "ready" {
+                    redact_transfer(text);
+                    e.clean = sha(&text);
+                    e.size = text.len();
+                }
+            });
+    }
     let mut ordered: Vec<_> = entries.into_iter().zip(texts).collect();
     let rank = |o: &Origin| match o.scope.as_str() {
         "current" => 0,
@@ -530,8 +569,11 @@ async fn build(
     }
     let mut stats = json!({"project":p.name,"records":origins,"documents":entries.len(),"source_bytes":bytes,"by_status_documents_records_bytes":counts,"workers":rayon::current_num_threads()});
     stats["cleaned_texts"] = json!(entries.iter().filter(|e| e.hash != e.clean).count());
+    if numbered {
+        stats["wire_version"] = json!(2);
+    }
     eprintln!("{stats}");
-    if let Some((base_hash, old)) = previous {
+    if let Some((base_hash, parent, old)) = previous {
         ensure!(
             load(root)?.project == p.name,
             "delta for a different project"
@@ -551,7 +593,14 @@ async fn build(
                 risks.push(json!({"hash":e.hash,"previous":e.decision,"now":"missing"}));
                 continue;
             };
-            let new = &entries[i];
+            let new = &mut entries[i];
+            // A projection hashes the post-redaction view. Compare like
+            // with like, without changing already-reserved legacy inputs.
+            if new.decision == "ready" && e.clean != new.clean {
+                redact_transfer(&mut texts[i]);
+                new.clean = sha(&texts[i]);
+                new.size = texts[i].len();
+            }
             if e.decision != new.decision || e.clean != new.clean {
                 *changes
                     .entry(format!("{} -> {}", e.decision, new.decision))
@@ -583,14 +632,7 @@ async fn build(
                 "previous material changed; inspect delta first"
             );
             return schedule(
-                root,
-                base_hash,
-                &p,
-                sha(config),
-                mapping,
-                sorted,
-                docs,
-                stats,
+                root, base_hash, parent, &p, config, mapping, sorted, docs, stats,
             );
         }
         let total = spans::map(&docs, &mut sorted)?;
@@ -658,7 +700,7 @@ async fn build(
         &entries,
         &texts,
         stats["unique_ready_bytes"].as_u64().unwrap() as usize,
-        None,
+        numbered.then_some(&HashSet::new()),
     )?;
     stats["requests"] = json!(rows.len());
     stats["estimated_input_tokens"] = json!(rows.iter().map(|r| r.0.tokens).sum::<usize>());

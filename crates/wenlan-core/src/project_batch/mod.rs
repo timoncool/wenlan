@@ -179,10 +179,17 @@ fn projection(root: &Path, digest: &str) -> Result<(Manifest, PathBuf)> {
         sha(fs::read(&ledger)?) == m.ledger,
         "projection ledger changed"
     );
+    ensure!(
+        m.fingerprint.len() == 64 && m.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
+        "bad profile digest"
+    );
+    let frozen = root.join(format!("{}.profile", m.fingerprint));
     let profile = root.join("delta/project.json");
     ensure!(
         m.fingerprint
-            == sha(fs::read(if profile.exists() {
+            == sha(fs::read(if frozen.exists() {
+                frozen
+            } else if profile.exists() {
                 profile
             } else {
                 root.join("project.json")

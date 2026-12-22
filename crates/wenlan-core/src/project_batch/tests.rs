@@ -70,6 +70,27 @@ async fn roundtrip_and_tamper() -> Result<()> {
     assert_eq!(live.packets[0].digest, *digest);
     let journal: V = read(&root.join("queue.json"))?;
     assert_eq!(journal["jobs"][digest]["phase"], "review");
+    // A second source addition must be possible after an adopted, redacted
+    // generation. The first paid request cannot drift or be assigned twice.
+    fs::write(
+        files.join("newer.rs"),
+        format!("{} \n// C:/Users/Private/Notes\n", include_str!("graph.rs")),
+    )?;
+    let next = stage(&root).await?;
+    let id = next["projection"].as_str().unwrap();
+    assert_eq!(next["stats"]["parent"], hash);
+    assert_ne!(hash, id);
+    assert_eq!(stage(&root).await?["reproduced"], true);
+    assert_eq!(adopt(&root, id)?["submitted"], 0);
+    let (latest, _) = active(&root)?;
+    assert_eq!(latest.packets[0].digest, *digest);
+    assert_eq!(delta(&root).await?["review_prior"], 0);
+    assert_eq!(delta(&root).await?["unique_extra_bytes"], 0);
+    assert!(adopt(&root, id).is_err());
+    for packet in latest.packets.iter().skip(1) {
+        let s = String::from_utf8(provider::read_inputs(&root, packet)?)?;
+        assert!(!s.contains("C:/Users/Private/Notes"));
+    }
     assert_eq!(fs::read(root.join("plan.json"))?, original_plan);
     assert_eq!(fs::read(root.join("ledger.jsonl"))?, original_ledger);
     let path = packet_path(&root, &m.packets[0].digest);
