@@ -28,6 +28,16 @@ struct Job {
     skipped: usize,
     created: Option<i64>,
     ended: Option<i64>,
+    #[serde(default)]
+    provider_counts: V,
+    #[serde(default)]
+    provider_status: String,
+    #[serde(default)]
+    response_file: Option<String>,
+    #[serde(default)]
+    errors_file: Option<String>,
+    #[serde(default)]
+    error_codes: Vec<String>,
 }
 fn connect(key: &Path) -> Result<Client> {
     let raw = fs::read_to_string(key)?;
@@ -259,8 +269,26 @@ pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
         );
         job.created = batch["created_at"].as_i64();
         let status = batch["status"].as_str().context("missing status")?;
+        job.provider_counts = batch["request_counts"].clone();
+        job.provider_status = status.to_owned();
+        job.error_codes = batch["errors"]["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["code"].as_str().map(str::to_owned))
+            .collect();
         match status {
             "completed" | "failed" | "cancelled" | "expired" => {
+                job.response_file = if batch["output_file_id"].is_null() {
+                    None
+                } else {
+                    Some(id(&batch, "output_file_id")?)
+                };
+                job.errors_file = if batch["error_file_id"].is_null() {
+                    None
+                } else {
+                    Some(id(&batch, "error_file_id")?)
+                };
                 let answers = fetch(&client, root, &batch, "output_file_id").await?;
                 let errors = fetch(&client, root, &batch, "error_file_id").await?;
                 validate_packet(root, packet, job, &answers, &errors)?;
@@ -322,7 +350,9 @@ pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
             submitted += 1;
         }
     }
+    let input = q.jobs.values().map(|j| j.input).sum::<u64>();
+    let output = q.jobs.values().map(|j| j.output).sum::<u64>();
     Ok(
-        json!({"packets":m.packets.len(),"submitted_now":submitted,"collected_now":checked,"jobs":q.jobs}),
+        json!({"packets":m.packets.len(),"submitted_now":submitted,"collected_now":checked,"billed_usage_reported":{"input":input,"output":output},"jobs":q.jobs}),
     )
 }

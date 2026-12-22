@@ -19,6 +19,8 @@ enum Action {
     Prepare,
     /// Reread and verify the complete ledger and planned provider inputs.
     Verify,
+    /// Inspect the native linked pages offline without a daemon or an API call.
+    Preview,
     /// Materialize verified knowledge and synchronize it with a local Wenlan Space.
     Apply {
         #[arg(long)]
@@ -39,6 +41,7 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::Audit => project_batch::prepare(&root, true).await?,
         Action::Prepare => project_batch::prepare(&root, false).await?,
         Action::Verify => project_batch::verify(&root).await?,
+        Action::Preview => project_batch::materialize(&root)?,
         Action::Apply {
             target_space: space,
         } => {
