@@ -23,7 +23,7 @@ mod provider;
 #[cfg(test)]
 mod tests;
 pub use plan::{prepare, verify};
-pub use provider::advance;
+pub use provider::{advance, wait_for_wave};
 
 fn sha(s: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(s.as_ref()))

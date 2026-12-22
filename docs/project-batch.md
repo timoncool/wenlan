@@ -52,7 +52,9 @@ The direct adapter does not reconstruct Git history or unpack archives.
    up to three pending submissions, including uncertain outcomes. Only one
    queue per project; never start an independent copy for the same operation.
    Use **advance --key-file <path> --collect-only** for status and results
-   without submitting new work. On an ambiguous create, Wenlan looks up the
+   without submitting new work. **wait --key-file <path>** polls the same
+   queue until the current wave has returned; it never adds another packet.
+   On an ambiguous create, Wenlan looks up the
    matching input id and digest instead of charging again. Never clear a
    pending reservation based on a timeout.
 5. Review receipts and returned knowledge between waves. Completed means

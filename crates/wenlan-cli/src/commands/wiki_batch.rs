@@ -21,6 +21,11 @@ enum Action {
     Verify,
     /// Inspect the native linked pages offline without a daemon or an API call.
     Preview,
+    /// Wait for in-flight batches, download and check each as it finishes. No new jobs.
+    Wait {
+        #[arg(long)]
+        key_file: PathBuf,
+    },
     /// Materialize verified knowledge and synchronize it with a local Wenlan Space.
     Apply {
         #[arg(long)]
@@ -42,6 +47,7 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::Prepare => project_batch::prepare(&root, false).await?,
         Action::Verify => project_batch::verify(&root).await?,
         Action::Preview => project_batch::materialize(&root)?,
+        Action::Wait { key_file } => project_batch::wait_for_wave(&root, &key_file).await?,
         Action::Apply {
             target_space: space,
         } => {

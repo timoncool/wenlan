@@ -208,6 +208,35 @@ fn available(q: &Queue) -> Result<usize> {
     ensure!(active <= SLOTS, "too many active batches");
     Ok(SLOTS - active)
 }
+/// Poll existing jobs only. Release the workspace lock between polls; a
+/// restart consults the same durable reservations. No retry of a paid POST.
+pub async fn wait_for_wave(root: &Path, key: &Path) -> Result<V> {
+    loop {
+        let result = advance(root, key, true).await?;
+        let jobs = result["jobs"].as_object().context("missing jobs")?;
+        let count = |key: &str| {
+            jobs.values()
+                .filter_map(|j| j["provider_counts"][key].as_u64())
+                .sum::<u64>()
+        };
+        let pending = jobs
+            .values()
+            .filter(|j| {
+                j["attempted"] == true && j["phase"] != "review" && j["phase"] != "verified"
+            })
+            .count();
+        eprintln!(
+            "pending={pending} completed={} failed={} total={}",
+            count("completed"),
+            count("failed"),
+            count("total")
+        );
+        if pending == 0 {
+            return Ok(result);
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
 #[test]
 fn reservations_count_before_create_and_across_restarts() {
     let mut q = Queue::default();
