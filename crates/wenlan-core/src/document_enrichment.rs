@@ -239,6 +239,7 @@ async fn run_document_enrichment_with_request_budget(
     let doc_source_id = document_source_id(&source_id, Path::new(&file_path), knowledge_path);
 
     let is_fresh = entry.last_completed_chunk < 0;
+    let mut batch_page = None;
     let mut prepared_chunks = None;
     let mut title = Path::new(&file_path)
         .file_stem()
@@ -331,6 +332,11 @@ async fn run_document_enrichment_with_request_budget(
         // the source's Space.
         let mut document_space: Option<String> = None;
         if let (Some(concept), Some(profile)) = (&okf_concept, profile) {
+            if std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
+                && concept.frontmatter.get("wenlan_batch").is_some()
+            {
+                batch_page = Some((profile, concept.clone()));
+            }
             let page_id = source_page_id(&source_id, &file_path);
             if let Err(error) = db
                 .upsert_okf_concept(
@@ -592,7 +598,27 @@ async fn run_document_enrichment_with_request_budget(
     if llm_failed || llm.is_none() {
         // Deterministic stub SOURCE page so the document is ALWAYS represented.
         // An OKF concept's own description stands in for the missing summary.
-        let body = stub_page_body(&title, &chunks);
+        let generated = batch_page.is_some();
+        let body = if let Some((source, concept)) = batch_page {
+            match crate::project_batch::import_project_page(
+                db,
+                &doc_source_id,
+                entry,
+                source,
+                &concept,
+            )
+            .await
+            {
+                Ok(full) => full,
+                Err(e) => {
+                    log::warn!("[doc-enrich] {file_path}: project graph rejected: {e}");
+                    pause(db, entry, "project graph verification failed").await;
+                    return DocumentEnrichmentOutcome::paused_no_page(doc_source_id);
+                }
+            }
+        } else {
+            stub_page_body(&title, &chunks)
+        };
         let description = match profile {
             Some(_) => okf_description(db, &page_id).await,
             None => None,
@@ -610,6 +636,10 @@ async fn run_document_enrichment_with_request_budget(
         .await
         {
             log::warn!("[doc-enrich] {file_path}: stub source page write failed: {e}");
+            if generated {
+                pause(db, entry, "project page write failed").await;
+                return DocumentEnrichmentOutcome::paused_no_page(doc_source_id);
+            }
         }
         if llm_failed {
             pause(db, entry, "analysis LLM failed").await;
@@ -623,9 +653,9 @@ async fn run_document_enrichment_with_request_budget(
                 paused: true,
             };
         }
-        // The deterministic preparation is searchable, but model-derived
-        // enrichment remains parked until the user authorizes a provider.
-        if !complete_with_sync_receipt(db, entry, true, None).await {
+        // Ordinary stubs still await enrichment. Checked project pages
+        // already contain the extraction: do not enqueue a second LLM pass.
+        if !complete_with_sync_receipt(db, entry, !generated, None).await {
             return DocumentEnrichmentOutcome {
                 doc_source_id,
                 page_id,
@@ -642,7 +672,7 @@ async fn run_document_enrichment_with_request_budget(
             chunk_ids,
             summary: body,
             entities: Vec::new(),
-            completed: false,
+            completed: generated,
             paused: false,
         };
     }

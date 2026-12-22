@@ -1,10 +1,11 @@
 //! Import checked claims as a native OKF source. Materialize deterministically,
 //! keeping evidence references and typed links; never ask a second LLM to rewrite them.
+use super::graph::Edge;
 use super::*;
 use crate::sources::okf;
 use std::collections::BTreeSet;
 
-fn plain(s: &str) -> String {
+pub(super) fn plain(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -13,11 +14,14 @@ fn plain(s: &str) -> String {
 fn page_id(kind: &str, name: &str) -> String {
     format!("{kind}-{}", &sha(name)[..32])
 }
-fn link(kind: &str, name: &str) -> String {
+pub(super) fn link(kind: &str, name: &str) -> String {
     format!("[{}]({}.md)", plain(name), page_id(kind, name))
 }
 #[derive(Default)]
-struct Pages(BTreeMap<(String, String), BTreeSet<String>>);
+struct Pages(
+    BTreeMap<(String, String), BTreeSet<String>>,
+    BTreeMap<String, BTreeSet<Edge>>,
+);
 impl Pages {
     fn add(&mut self, k: &str, name: &str, line: String) {
         self.0
@@ -33,11 +37,15 @@ impl Pages {
             let state = item["state"].as_str().context("missing state")?;
             let fact = plain(item["claim"].as_str().context("missing claim")?);
             let mut notes = BTreeSet::new();
+            let mut current_source = true;
             for q in item["evidence"].as_array().context("no citations")? {
                 let i = q["part"].as_u64().context("no part")? as usize - 1;
                 let part = &refs[i];
                 let e = &entries[part.doc];
                 let o = &e.origins[0];
+                current_source &= matches!(o.scope.as_str(), "current" | "direct")
+                    && src[i]["role"] == "source"
+                    && !o.kind.contains("draft");
                 let quote = plain(q["quote"].as_str().context("no quotation")?);
                 notes.insert(format!(
                     "{} {} · {}:{}–{} «{}»",
@@ -51,6 +59,7 @@ impl Pages {
             }
             let evidence = notes.into_iter().collect::<Vec<_>>().join("; ");
             let mut line = format!("**{}** · {} — {}", plain(state), fact, evidence);
+            let mut edges = vec![];
             for edge in item["edges"].as_array().context("no relations")? {
                 let a = edge["from"].as_str().context("no subject")?.trim();
                 let b = edge["to"].as_str().context("no object")?.trim();
@@ -62,9 +71,21 @@ impl Pages {
                 let x = link("entity", a);
                 let y = link("entity", b);
                 line += &format!(" · {x} → {relation} → {y}");
+                if current_source {
+                    edges.push((a, edge["relation"].as_str().unwrap(), b));
+                }
                 let via = link("topic", topic);
                 self.add("entity", a, format!("→ {relation} → {y} · {state} · {via}"));
                 self.add("entity", b, format!("← {relation} ← {x} · {state} · {via}"));
+            }
+            for (from, relation, to) in edges {
+                self.1.entry(topic.to_owned()).or_default().insert(Edge {
+                    subject: from.into(),
+                    predicate: relation.trim().into(),
+                    object: to.into(),
+                    state: state.into(),
+                    line_hash: sha(&line),
+                });
             }
             self.add("topic", topic, line);
         }
@@ -84,8 +105,14 @@ impl Pages {
         for ((kind, name), lines) in &self.0 {
             let id = page_id(kind, name);
             let file = dir.join(format!("{id}.md"));
+            let edges = if kind == "topic" {
+                self.1.get(name)
+            } else {
+                None
+            };
+            let graph = json!({"version":1,"edges":edges.cloned().unwrap_or_default()});
             let mut text = format!(
-                "---\ntitle: {}\ntype: {kind}\ntags: [{}]\n---\n\n# {}\n",
+                "---\ntitle: {}\ntype: {kind}\ntags: [{}]\nwenlan_batch: {graph}\n---\n\n# {}\n",
                 json!(plain(name)),
                 json!(project),
                 plain(name)
@@ -98,6 +125,7 @@ impl Pages {
             ensure!(
                 concept.concept_id == id
                     && concept.title == plain(name).trim()
+                    && concept.frontmatter.get("wenlan_batch") == Some(&graph)
                     && !concept.is_deprecated(),
                 "invalid OKF projection"
             );
@@ -179,6 +207,125 @@ fn verified_pages_have_native_links_provenance_and_stable_identity() -> Result<(
     assert!(body.contains(&sha(text)[..16]) && body.contains("2026-12-23"));
     fs::write(&p, format!("{body}\nAn independent local edit."))?;
     assert!(pages.write(root.path(), "Wenlan").is_err());
+    Ok(())
+}
+#[tokio::test]
+async fn real_rust_calls_reach_the_native_directed_graph_without_a_model() -> Result<()> {
+    use crate::db::{MemoryDB, MemoryEmbeddingRecovery};
+    use crate::document_enrichment::{run_document_enrichment_with_profile, OkfSourceProfile};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let emitter = std::sync::Arc::new(crate::NoopEmitter);
+    let db = MemoryDB::new_with_embedding_recovery(
+        &root.join("db"),
+        emitter,
+        MemoryEmbeddingRecovery::Deferred,
+    )
+    .await?;
+    db.create_space("Wenlan", None, false).await?;
+    let text = include_str!("terminal.rs");
+    let citation = &text[text.find("fn keep_lines").unwrap()..text.find(".into_values()").unwrap()];
+    let src = json!([{"role":"source","revision":"current","text":text}]);
+    let v = json!({"items":[{"topic":"tokf","state":"implemented","claim":"keep_lines использует collect_sections",
+        "evidence":[{"part":1,"quote":citation}],"edges":[{"from":"keep_lines","relation":"uses","to":"collect_sections"}]}],"skipped":[]});
+    let e = Entry {
+        hash: sha(text),
+        bytes: text.len(),
+        origins: vec![Origin {
+            kind: "code".into(),
+            scope: "current".into(),
+            path: "terminal.rs".into(),
+            stamp: String::new(),
+            pos: String::new(),
+            reason: "source".into(),
+            actor: String::new(),
+            target: String::new(),
+        }],
+        decision: "ready".into(),
+        size: text.len(),
+        clean: sha(text),
+        recipe: vec![],
+    };
+    let mut pages = Pages::default();
+    pages.accept(
+        src.as_array().unwrap(),
+        &v,
+        &[Part {
+            doc: 0,
+            start: 0,
+            end: text.len(),
+        }],
+        &[e],
+    )?;
+    assert_eq!(pages.write(root, "Wenlan")?, 3);
+    let bundle = root.join("knowledge");
+    let path = bundle.join(format!("{}.md", page_id("topic", "tokf")));
+    let file = path.to_string_lossy();
+    let hash = sha(fs::read(&path)?);
+    db.enqueue_document("test-project", &file, Some(&hash))
+        .await?;
+    let entry = db
+        .claim_fresh_document("test-project", &file)
+        .await?
+        .context("claim")?;
+    let profile = OkfSourceProfile {
+        bundle_root: bundle.clone(),
+        space: Some("Wenlan".into()),
+    };
+    let outcome = temp_env::async_with_vars([("WENLAN_BATCH_ONLY", Some("1"))], async {
+        run_document_enrichment_with_profile(
+            &db,
+            &entry,
+            Some(&root.join("pages")),
+            None,
+            &crate::prompts::PromptRegistry::default(),
+            Some(&profile),
+        )
+        .await
+    })
+    .await;
+    ensure!(
+        !outcome.paused && outcome.completed && !outcome.chunk_ids.is_empty(),
+        "native ingestion paused: {:?}",
+        outcome
+    );
+    let (concept, _) = okf::parse_concept(&bundle, &path, &fs::read_to_string(&path)?)
+        .map_err(anyhow::Error::msg)?;
+    let replay =
+        graph::import_project_page(&db, &outcome.doc_source_id, &entry, &profile, &concept).await?;
+    assert!(!replay.contains("ожидающие проверки"), "{replay}");
+    let subject = db
+        .search_entities_by_name("keep_lines")
+        .await?
+        .pop()
+        .context("subject")?;
+    let object = db
+        .search_entities_by_name("collect_sections")
+        .await?
+        .pop()
+        .context("object")?;
+    let rows = db.list_relations_between(&subject.id, &object.id).await?;
+    assert_eq!(rows.len(), 1);
+    assert!(db
+        .list_relations_between(&object.id, &subject.id)
+        .await?
+        .is_empty());
+    assert_eq!(db.count_memory_entity_links().await?, 2);
+    // Even a new filesystem claim with the correct revised hash cannot
+    // turn user-edited Markdown into an authorized machine extraction.
+    let mut changed = entry.clone();
+    let new_text = format!(
+        "{}\nAn independent local edit.\n",
+        fs::read_to_string(&path)?
+    );
+    fs::write(&path, &new_text)?;
+    changed.content_hash = Some(sha(&new_text));
+    assert!(
+        graph::import_project_page(&db, &outcome.doc_source_id, &changed, &profile, &concept)
+            .await
+            .is_err()
+    );
+    assert!(!db.embedder_ready());
     Ok(())
 }
 pub fn materialize(root: &Path) -> Result<V> {

@@ -49,6 +49,29 @@ pub(super) fn index(v: &V, n: usize) -> Result<usize> {
     ensure!((1..=n).contains(&i), "unknown part");
     Ok(i - 1)
 }
+// A substring is insufficient for named nodes (CUDA 1 vs CUDA 12,
+// version 6.1 vs 6.1.0, or MAX vs MAX_SIZE). Keep code punctuation.
+fn names(proof: &str, name: &str) -> bool {
+    let token = |ch: char| ch.is_alphanumeric() || ch == '_';
+    proof.match_indices(name).any(|(i, _)| {
+        let before = &proof[..i];
+        let after = &proof[i + name.len()..];
+        (!name.starts_with(token) || !before.ends_with(token))
+            && (!name.ends_with(token) || !after.starts_with(token))
+            && !(name.ends_with(|c: char| c.is_ascii_digit())
+                && after
+                    .strip_prefix('.')
+                    .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit())))
+    })
+}
+#[test]
+fn graph_nodes_are_not_substrings() {
+    assert!(!names("CUDA 12, CUDA 13", "CUDA 1"));
+    assert!(!names("v6.1.0", "v6.1"));
+    assert!(!names("MEGA_MAX, MAX_SIZE", "MAX"));
+    assert!(names("call foo::bar(x)", "bar"));
+    assert!(names("код (ggml.cpp)", "ggml.cpp"));
+}
 pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
     let mut cited = vec![];
     let claim = string(item, "claim")?;
@@ -95,7 +118,7 @@ pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
         let b = string(edge, "to")?.to_lowercase();
         string(edge, "relation")?;
         ensure!(
-            a != b && proof.contains(&a) && proof.contains(&b),
+            a != b && names(&proof, a.trim()) && names(&proof, b.trim()),
             "unsubstantiated graph edge"
         );
     }

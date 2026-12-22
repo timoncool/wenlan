@@ -15,7 +15,9 @@ use std::{
 use tempfile::NamedTempFile;
 mod contract;
 mod coverage;
+mod graph;
 mod input;
+pub(crate) use graph::import_project_page;
 mod knowledge;
 pub use knowledge::materialize;
 mod plan;
