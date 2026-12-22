@@ -4,10 +4,26 @@ use std::collections::BTreeSet;
 pub(super) mod chats {
     use super::*;
     include!("session.rs");
-    pub(in crate::project_batch) fn extract(
+    type Message = (usize, String, String, String);
+    pub(in crate::project_batch) fn extract(path: &Path, k: &str) -> Result<Vec<Message>> {
+        read_session(path, k, |pos, reason, bytes| {
+            ensure!(
+                bytes.is_none(),
+                "invalid transcript {}:{} ({})",
+                path.display(),
+                pos,
+                reason
+            );
+            Ok(())
+        })
+    }
+    // A corrupt or filtered event must not hide subsequent turns from the
+    // audit. Direct unreviewed imports still fail closed on damaged input.
+    pub(in crate::project_batch) fn read_session(
         path: &Path,
         k: &str,
-    ) -> Result<Vec<(usize, String, String, String)>> {
+        mut omitted: impl FnMut(usize, &str, Option<&[u8]>) -> Result<()>,
+    ) -> Result<Vec<Message>> {
         let mut session = Session::default();
         let mut out = vec![];
         let file = fs::File::open(path)?;
@@ -16,13 +32,35 @@ pub(super) mod chats {
         } else {
             Box::new(file)
         };
-        for (i, line) in BufReader::new(reader).lines().enumerate() {
+        for (i, line) in BufReader::with_capacity(256 * 1024, reader)
+            .split(b'\n')
+            .enumerate()
+        {
             let s = line?;
-            if s.trim().is_empty() {
+            if s.iter().all(u8::is_ascii_whitespace) {
+                omitted(i + 1, "blank", None)?;
                 continue;
             }
-            let v: V = serde_json::from_str(&s)
-                .with_context(|| format!("invalid transcript {}:{}", path.display(), i + 1))?;
+            let v: V = match serde_json::from_slice(&s) {
+                Ok(v) => v,
+                Err(e) => {
+                    let why = if s.iter().all(|b| *b == 0) {
+                        "nul"
+                    } else if e.is_eof() {
+                        "truncated"
+                    } else {
+                        "malformed"
+                    };
+                    omitted(i + 1, why, Some(&s))?;
+                    continue;
+                }
+            };
+            let start = out.len();
+            let ignored = session.ignored;
+            let seen = k == "claude"
+                && v["uuid"]
+                    .as_str()
+                    .is_some_and(|id| session.seen.contains(id));
             session.parse(k, &v);
             for e in session.items.drain(..).chain(session.alt.drain(..)) {
                 let mut body = st(&e["text"]);
@@ -37,6 +75,27 @@ pub(super) mod chats {
                         st(&e["time"]).into(),
                     ))
                 }
+            }
+            if start == out.len() {
+                let category = if v["isMeta"] == true {
+                    "metadata"
+                } else if v["isCompactSummary"] == true {
+                    "compact"
+                } else if seen {
+                    "duplicate_id"
+                } else if ignored != session.ignored {
+                    "service_text"
+                } else if k == "claude"
+                    && v["message"]["content"].as_array().is_some_and(|a| {
+                        a.iter()
+                            .any(|i| i["type"] == "tool_result" || i["type"] == "tool_use")
+                    })
+                {
+                    "tool"
+                } else {
+                    "non_message"
+                };
+                omitted(i + 1, category, None)?;
             }
         }
         Ok(out)

@@ -83,7 +83,15 @@ pub fn audit_chats(root: &Path, id: Option<&str>) -> Result<V> {
         increment(&mut stats,t.kind);
         let raw=Path::new(path);
         let before=fs::metadata(raw).and_then(|m|m.modified()).ok();
-        let result=input::chats::extract(raw,t.kind);
+        let mut damaged=Vec::new();
+        let result=input::chats::read_session(raw,t.kind,|pos,reason,bad|{
+            if let Some(bytes)=bad{
+                increment(&mut stats,"damaged_records");
+                damaged.push(json!({"pos":pos,"reason":reason,"bytes":bytes.len(),"sha256":sha(bytes)}));
+            }
+            if t.rows.contains_key(&pos){increment(&mut stats,&format!("prior_not_seen: {reason}"));}
+            Ok(())
+        });
         match &result{
             Ok(messages)=>{
                 for (pos,s,actor,_) in messages{
@@ -117,16 +125,18 @@ pub fn audit_chats(root: &Path, id: Option<&str>) -> Result<V> {
             Err(_)=>increment(&mut stats,"unreadable"),
         }
         let error=result.err().map(|e|e.to_string());
-        (path,stats,unresolved,candidate,error)
+        (path,stats,unresolved,candidate,error,damaged)
     }).collect();
     let mut pending = Vec::new();
     let mut possible = HashSet::new();
-    for (path, stats, unresolved, unique, error) in rows {
+    for (path, stats, unresolved, unique, error, damaged) in rows {
         for (k, n) in &stats {
             *counts.entry(k.to_owned()).or_default() += n;
         }
         possible.extend(unique);
-        pending.push(json!({"path":path,"counts":stats,"review":unresolved,"error":error}));
+        pending.push(
+            json!({"path":path,"counts":stats,"review":unresolved,"error":error,"damaged":damaged}),
+        );
     }
     let stats = json!({"ledger":manifest.ledger,"workers":rayon::current_num_threads(),"sessions":threads.len(),
         "counts":counts,"inspect_distinct":possible.len(),"submitted":0});
@@ -157,11 +167,14 @@ async fn finds_an_appended_turn_without_touching_the_queue() -> Result<()> {
     let bytes = fs::read(root.join("plan.json"))?;
     let first = audit_chats(&root, None)?;
     assert_eq!(first["counts"]["same_line_exact"], 1);
-    let mut f = fs::OpenOptions::new().append(true).open(file)?;
+    let mut f = fs::OpenOptions::new().append(true).open(&file)?;
+    f.write_all(b"\0\0\n\xff\n{\"partial\":\n")?;
     f.write_all(turn("Wenlan next revision").as_bytes())?;
     f.write_all(turn("Wenlan unrelated").as_bytes())?;
     f.write_all(turn("Wenlan next revision").as_bytes())?;
     let next = audit_chats(&root, None)?;
+    assert_eq!(next["counts"]["damaged_records"], 3);
+    assert!(input::chats::extract(&file, "codex").is_err());
     assert_eq!(next["inspect_distinct"], 1);
     assert_eq!(next["counts"]["anchor: no_match: mixed"], 1);
     assert_eq!(next["counts"]["copies_in_session"], 1);
