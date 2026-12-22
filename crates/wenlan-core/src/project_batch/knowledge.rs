@@ -47,8 +47,21 @@ impl Pages {
                     && src[i]["role"] == "source"
                     && !o.kind.contains("draft");
                 let quote = plain(q["quote"].as_str().context("no quotation")?);
+                let names = src[i]["components"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(V::as_str)
+                    .map(plain)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let label = if names.is_empty() {
+                    String::new()
+                } else {
+                    format!("{names} · ")
+                };
                 notes.insert(format!(
-                    "{} {} · {}:{}–{} «{}»",
+                    "{label}{} {} · {}:{}–{} «{}»",
                     plain(&o.kind),
                     plain(&o.stamp),
                     &e.hash[..16],

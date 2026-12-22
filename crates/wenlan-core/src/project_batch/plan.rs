@@ -171,6 +171,21 @@ fn requests(
         }
         .to_string(),
     );
+    let label_rules = p
+        .labels
+        .iter()
+        .map(|(name, re)| -> Result<_> {
+            ensure!(
+                !name.trim().is_empty()
+                    && !input::unsafe_text(name)
+                    && !name.contains(['/', '\\', ':', '@', '\n', '\r']),
+                "invalid component name"
+            );
+            let r = Regex::new(re)?;
+            ensure!(!r.is_match(""), "empty component matcher");
+            Ok((name, r))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let rows: Vec<_> = groups
         .into_par_iter()
         .map(|parts| -> Result<_> {
@@ -179,6 +194,34 @@ fn requests(
                 .map(|a| wire(&entries[a.doc], a, &texts[a.doc]))
                 .collect::<Vec<_>>();
             let body = if paid.is_some() {
+                for (part, v) in parts.iter().zip(&mut input) {
+                    let o = &entries[part.doc].origins[0];
+                    let path = if o.target.is_empty() {
+                        &o.path
+                    } else {
+                        &o.target
+                    }
+                    .replace('\\', "/");
+                    let labels: Vec<_> = label_rules
+                        .iter()
+                        .filter(|(_, r)| r.is_match(&path))
+                        .map(|(s, _)| s)
+                        .collect();
+                    if !labels.is_empty() {
+                        v["components"] = json!(labels);
+                    }
+                    if v["revision"].is_null() {
+                        v["revision"] = json!(match o.scope.as_str() {
+                            "reference" => "reference",
+                            _ if o.kind.contains("draft") => "proposal",
+                            _ if o.kind.contains("commit")
+                                || o.kind.contains("git-")
+                                || o.kind.contains("legacy-tag") =>
+                                "historical",
+                            _ => "unspecified",
+                        });
+                    }
+                }
                 contract::numbered(&p.name, &mut input)
             } else {
                 contract::body(&p.name, &input)
@@ -279,6 +322,78 @@ fn redact_transfer(text: &mut String) {
             })
             .into_owned()
     }
+    compact_embedded_data(text);
+}
+
+// Preserve the enclosing source, symbol and attachment identity. An embedded
+// PNG / compiled Wasm blob isn't text for the LLM. Neither size nor entropy
+// alone warrants removing a block. The unmodified bytes stay in the source.
+fn compact_embedded_data(text: &mut String) {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    if text.len() < 600 {
+        return;
+    }
+    static ENCODED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[a-zA-Z0-9+/]{600,}={0,2}").unwrap());
+    let mut compact = String::new();
+    let mut at = 0;
+    for mat in ENCODED.find_iter(text) {
+        let s = mat.as_str();
+        let bytes = s.as_bytes();
+        let marker = if bytes.iter().all(|x| *x == bytes[0]) {
+            format!("[repeated ASCII {} x {}]", bytes[0], bytes.len())
+        } else {
+            let Ok(raw) = STANDARD.decode(bytes) else {
+                continue;
+            };
+            let kind = if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+                "PNG"
+            } else if raw.starts_with(b"\0asm") {
+                "WASM"
+            } else if raw.starts_with(b"\xff\xd8\xff") {
+                "JPEG"
+            } else if raw.starts_with(b"RIFF") {
+                "RIFF"
+            } else if raw.starts_with(b"\x1f\x8b") {
+                "GZIP"
+            } else if raw.contains(&0) && std::str::from_utf8(&raw).is_err() {
+                "binary"
+            } else {
+                continue;
+            };
+            format!(
+                "[embedded {kind}, bytes={}, sha256={}]",
+                raw.len(),
+                sha(&raw)
+            )
+        };
+        compact.push_str(&text[at..mat.start()]);
+        compact.push_str(&marker);
+        at = mat.end();
+    }
+    if at > 0 {
+        compact.push_str(&text[at..]);
+        *text = compact;
+    }
+}
+#[test]
+fn attachments_are_named_without_losing_text() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let png = include_bytes!("../../../../app/icons/32x32.png");
+    let txt = STANDARD.encode(include_str!("exact.rs"));
+    let mut payload = format!("icon='{}'; data='{txt}';", STANDARD.encode(png));
+    compact_embedded_data(&mut payload);
+    assert_eq!(
+        payload,
+        format!(
+            "icon='[embedded PNG, bytes={}, sha256={}]'; data='{txt}';",
+            png.len(),
+            sha(png)
+        )
+    );
+    let copy = payload.clone();
+    compact_embedded_data(&mut payload);
+    assert_eq!(copy, payload);
 }
 #[test]
 fn masking_keeps_version_identifiers_and_technical_numbers() {

@@ -79,6 +79,9 @@ struct Project {
     trusted_records: String,
     #[serde(default)]
     local_only: String,
+    /// Safe public component name -> matcher used only on local paths.
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
     packet_tokens: usize,
     request_tokens: usize,
 }
