@@ -1,7 +1,7 @@
 """Offline one-time Claude Code export. No models or network."""
 from pathlib import Path as P
 import orjson as js, os, re, zipfile, hashlib, collections, time, sys, concurrent.futures
-B=P('F:/AI/Wenlan'); T=P('D:/Projects/TEMP'); H=P.home(); C=H/'.claude'; S=B/'studios'; M=B/'audit'; M.mkdir(exist_ok=True)
+B=P('F:/AI/Wenlan'); T=P('D:/Projects/TEMP'); H=P.home(); C=H/'.claude'; S=B/'studios'; M=B/'audit'
 patterns={
 'YuE2':r'yue[- ._]?2|ю[эе][- ]?2|юэту|юешк|yue[- ]?studio',
 'ACE-Step':r'ace[- _]?step|ace[- _]studio|эйс[- ]?ст[еэ]п|эйс[- ]?студи|hot[-_ ]?step',
@@ -33,6 +33,14 @@ def save(group,key,header,body):
   if not dest.exists() or dest.read_bytes()!=data:dest.write_bytes(data)
   files.append([str(path),len(data),digest(data)]);start=end
  return files
+def draft_parts(part):
+ if part.get('type')!='tool_use' or part.get('name') not in ('Write','Edit','MultiEdit'):return
+ args=part.get('input')
+ if not isinstance(args,dict):return
+ path=args.get('file_path') or args.get('path')
+ if not path or not isinstance(path,str):return
+ for edit in args.get('edits') or [args]:
+  if isinstance(edit,dict):yield path,edit
 def parse(f):
  p,rel,stream=f; stat=collections.Counter(); topic=collections.Counter(); msgs=[];paths=set();edits=[];seen=set()
  sid=rel.parts[1].split('.')[0]; child=len(rel.parts)>2
@@ -63,8 +71,9 @@ def parse(f):
     if isinstance(path,str) and path:
      paths.add(path)
      if part.get('name') in ('Write','Edit','MultiEdit') and tags(path) and not re.search(r'(?i)(secret|\.env\b|credentials|\.pem|password|token\.|\.key$)',path):
-      text=args.get('content') or args.get('new_string') or ''
-      if text and isinstance(text,str):edits.append((stamp,path,text))
+      for path,edit in draft_parts(part):
+       text=edit.get('content') or edit.get('new_string') or ''
+       if text and isinstance(text,str):edits.append((stamp,path,text))
     elif part.get('name')=='Bash':
      cmd=args.get('command','')
      if isinstance(cmd,str) and re.search(r'(?i)music-studios[/\\]|superpowers[/\\](?:speech-studio|dub-studio|art-studio|yue2-studio|ace-studio|bulka)',cmd):topic.update(tags(cmd[:1600]))
@@ -89,6 +98,7 @@ def parse(f):
 def scan(path):
  with path.open('rb') as st:return parse((path,path.relative_to(C/'projects'),st))
 def histories():
+ M.mkdir(exist_ok=True)
  seen=set(); files=list((C/'projects').glob('*/*.jsonl'))+list((C/'projects').glob('*/*/**/*.jsonl'))
  with (M/'history.jsonl').open('wb') as out, concurrent.futures.ThreadPoolExecutor(4) as pool:
   def add(row):

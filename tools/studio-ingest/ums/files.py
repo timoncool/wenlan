@@ -114,10 +114,8 @@ def extract(p,mode,b):
                 events=list(gh(obj,d))
                 if events:return ('structured',events)
                 if isinstance(obj,dict) and any(k in obj for k in ('task_id','worker_profile','runner','exit_code','preflight_id','contract_hash')):
-                    keep={k:v for k,v in obj.items() if k in ('task_id','title','task','goal','acceptance','brief','status','summary','findings','verdict','result','final_message','final_answer','owned_paths','tests','artifacts','changed_files','changes','contract','report','answer','outcome','notes','decision','error','risks') and isinstance(v,(str,list,dict))}
-                    if not keep:return ('run-metadata',None)
-                    s=j.dumps(keep,option=j.OPT_INDENT_2).decode();kind='qa-task'
-                    if set(keep)&{'result','contract','error'}:scope='review'
+                    # Preserve the original structure; fields.py audits every key including nested ones.
+                    kind='qa-source';scope='review'
                 elif mode=='research' and scope!='reference':scope='review'
         elif e=='jsonl' and name!='engine-verdicts.jsonl':scope='review'
     if MECH.search(s) or 'tools.exec_command(' in s or re.search(r'(?m)^(\[\d+\] (?:user:|assistant:)|diff --git .+|[+][+][+] b/)',s):scope='review'
@@ -140,7 +138,30 @@ def scan(pair):
     except Exception as e:return str(p),'error','','',type(e).__name__
 def name_is_source(p):
     return (ext(p) in ('rs','ts','tsx','mjs','py','md','cpp','h','js') or p.name.lower()=='.env.example') and '/.claude/secrets/' not in norm(p)
-def batch(batch):return [scan(t) for t in batch]
+def batch(batch):
+    # Return compressed, redacted rows instead of transferring all source text
+    # to the process that owns the SQLite transaction.
+    enc=zs.ZstdCompressor(level=2)
+    packed=[]
+    for path,mode in batch:
+        p,status,h,stamp,r=scan((path,mode))
+        if status=='text':
+            kind,s,scope=r
+            r=(kind,prepare(s,scope,mode,h,enc))
+        elif status=='structured':
+            r=[(kind,prepare(s,scope,role,h,enc),num,ts,who,meta) for kind,s,scope,role,num,ts,who,meta in r]
+        packed.append((p,status,h,stamp,r))
+    return packed
+def write_batch(idx,pack,modes,helper):
+    for p,status,h,stamp,r in pack:
+        if status not in ('text','structured'):
+            save(idx,(p,status,h,stamp,r),helper,modes[p])
+            continue
+        idx.inv(p,status,h,modes[p])
+        if status=='text':
+            idx.insert(r[0],p,r[1],stamp=stamp)
+        else:
+            for kind,prepared,num,ts,who,meta in r:idx.insert(kind,p,prepared,num,ts,who,meta)
 def save(idx,row,helper,mode):
     p,status,h,stamp,r=row
     idx.inv(p,status,h,mode)
@@ -164,7 +185,7 @@ def main():
     print('candidates',len(todo),os.cpu_count(),round(time.time()-start,2),flush=True)
     with cf.ProcessPoolExecutor(max_workers=min(os.cpu_count() or 1,61)) as pool:
         for i,pack in enumerate(pool.map(batch,(todo[i:i+64] for i in range(0,len(todo),64)))):
-            for row in pack:save(idx,row,helper,modes[row[0]])
+            write_batch(idx,pack,modes,helper)
             if i%400==0:idx.db.commit();print(i*64,round(time.time()-start,2),flush=True)
     for f in (HOME/'.codex/visualizations').glob('2026/12/01/*/studio-handoff-20261202/yue2/worktrees/*.zip'):
         with zipfile.ZipFile(f) as z:

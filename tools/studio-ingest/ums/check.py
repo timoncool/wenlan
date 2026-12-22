@@ -19,9 +19,10 @@ def previous(idx,path):
                 text=r.get(label)
                 if not isinstance(text,str) or not text.strip():continue
                 idx.add('edit-evidence',path,text,'review',label,no,m.get('timestamp'),meta=origin)
-def sparse(idx):
-    db=connect('extra');repos=j.loads((OUT/'worktrees.json').read_bytes())
-    missing=[P(p) for p, in db.execute("select path from inventory where verdict='git-absent'")]
+def sparse(idx,repos=None,missing=None):
+    if repos is None:
+        db=connect('extra');repos=j.loads((OUT/'worktrees.json').read_bytes())
+        missing=[P(p) for p, in db.execute("select path from inventory where verdict='git-absent'")]
     for repo,meta in repos.items():
         p=P(repo);files=[x for x in missing if x.is_relative_to(p)]
         if not files:continue
@@ -79,15 +80,18 @@ def gather_extras():
             if 'корпус UMS' not in s and (UM.search(s) or 'studio-iteration' in s):
                 idx.add('rules',p,s,'shared','section',n,utc(p.stat().st_mtime))
     idx.finish()
-def merge():
+def merge(stage='supplement'):
     # One local transaction. Retain the original extraction manifest for provenance.
     db=sqlite3.connect(OUT/'corpus.sqlite',uri=True)
     db.executescript("pragma temp_store=memory; pragma cache_size=-524288;pragma synchronous=normal;")
-    if db.execute("select count(*) from records where stage='supplement'").fetchone()[0]:return
-    db.execute('attach database ? as src',((OUT/'supplement.sqlite').as_uri()+'?mode=ro',))
-    db.execute("insert into records select null,'supplement',* from src.evidence")
-    db.execute("insert into inventory select 'supplement',* from src.inventory")
-    db.execute("insert into issues select 'supplement',* from src.alerts")
+    if db.execute("select count(*) from records where stage=?",(stage,)).fetchone()[0]:return
+    db.execute('attach database ? as src',((OUT/(stage+'.sqlite')).as_uri()+'?mode=ro',))
+    db.execute("insert into records select null,?,* from src.evidence",(stage,))
+    db.execute("insert into inventory select ?,* from src.inventory",(stage,))
+    db.execute("insert into issues select ?,* from src.alerts",(stage,))
+    if stage=='fields':
+        db.execute("insert into credential_refs select * from src.credential_refs")
+        db.execute("update records set scope='review',reason=reason||':projection-only' where kind='qa-task' and path in(select path from src.evidence)")
     docs=verify_documents(db)
     old=len(docs)
     d=zs.ZstdDecompressor();enc=zs.ZstdCompressor(level=2)
@@ -113,7 +117,7 @@ def merge():
     del docs
     assert len(verify_documents(db))==old+len(new)
     assert db.execute('select count(*) from records left join documents using(digest) where documents.id is null').fetchone()[0]==0
-    db.execute("insert into verification values('supplement','verified')")
+    db.execute("insert into verification values(?,'verified')",(stage,))
     db.commit();db.close()
 def main():
     if not (OUT/'supplement.sqlite').exists():gather_extras()

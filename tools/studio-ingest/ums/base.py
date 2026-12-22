@@ -21,11 +21,20 @@ def canon(s):
 def report(name,d):
     (OUT/(name+'.json')).write_bytes(j.dumps(d,option=j.OPT_INDENT_2|j.OPT_NON_STR_KEYS))
 def norm(s):return str(s).replace('\\','/').lower()
+def prepare(s,scope,reason,raw,compressor):
+    if not s or not s.strip():return
+    s=canon(s)
+    raw=raw or sha(s.encode())
+    s,n=MASK.subn('[REDACTED]',s)
+    if NOISE.search(s) or '\x00' in s or '\ufffd' in s:
+        scope='review';reason+=':inspect'
+    b=s.encode()
+    return (scope,reason,raw,sha(b),n,len(b),compressor.compress(b))
 class Index:
     def __init__(self,name):
         p=OUT/(name+'.sqlite')
         if p.exists():raise FileExistsError(p)
-        db=self.db=sqlite3.connect(p)
+        db=self.db=sqlite3.connect(p,uri=True)
         db.executescript('''
         pragma journal_mode=delete; pragma temp_store=memory; pragma cache_size=-65536;
         create table inventory(path text primary key, verdict text, checksum text, detail text) without rowid;
@@ -40,15 +49,12 @@ class Index:
     def alert(self,p,reason,detail=''):
         self.db.execute('insert into alerts values(?,?,?)',(str(p),reason,str(detail)))
     def add(self,kind,path,s,scope,reason='',pos='',stamp='',actor='',raw='',meta=''):
-        if not s or not s.strip():return
-        s=canon(s)
-        raw=raw or sha(s.encode())
-        s,n=MASK.subn('[REDACTED]',s)
-        if NOISE.search(s) or '\x00' in s or '\ufffd' in s:
-            scope='review';reason+=':inspect'
-        b=s.encode();h=sha(b)
+        return self.insert(kind,path,prepare(s,scope,reason,raw,self.z),pos,stamp,actor,meta)
+    def insert(self,kind,path,prepared,pos='',stamp='',actor='',meta=''):
+        if not prepared:return
+        scope,reason,raw,h,n,length,compressed=prepared
         if h not in self.seen:
-            self.db.execute('insert into bodies values(?,?,?)',(h,len(b),self.z.compress(b)))
+            self.db.execute('insert into bodies values(?,?,?)',(h,length,compressed))
             self.seen.add(h)
         self.db.execute('insert into evidence values(null,?,?,?,?,?,?,?,?,?,?,?)',(kind,str(path),str(pos),str(stamp or ''),str(actor or ''),scope,reason,raw,h,n,str(meta)))
         return h
