@@ -58,6 +58,9 @@ enum Action {
         /// A reviewed missing line for an existing held edge. Receipt:claim:line, both one-based.
         #[arg(long)]
         cite: Vec<String>,
+        /// Reuse checked claims from a superseded identical source (receipt:1,2,...).
+        #[arg(long)]
+        supplement: Vec<String>,
     },
     /// Inspect or execute ONE synchronous Responses call. Never fills a queue.
     Direct {
@@ -161,9 +164,11 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::Prepare => project_batch::prepare(&root, false).await?,
         Action::Verify => project_batch::verify(&root).await?,
         Action::Review => project_batch::review(&root)?,
-        Action::AcceptDirect { through, cite } => {
-            project_batch::accept_direct(&root, &through, &cite)?
-        }
+        Action::AcceptDirect {
+            through,
+            cite,
+            supplement,
+        } => project_batch::accept_direct(&root, &through, &cite, &supplement)?,
         Action::Direct {
             packet,
             key_file,
