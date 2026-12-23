@@ -88,6 +88,10 @@ struct Project {
     /// Preserve mixed parents and recover complete independently scoped sections.
     #[serde(default)]
     structured_documents: bool,
+    /// Reviewed public cross-references in individual releases or fork
+    /// subjects. Never approve the parent, a whole topic or another version.
+    #[serde(default)]
+    reviewed_references: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     snapshot: Option<PathBuf>,
     #[serde(default)]

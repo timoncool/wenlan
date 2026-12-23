@@ -3,8 +3,11 @@
 use super::*;
 use pulldown_cmark::{Event, Parser, Tag};
 type Unit = (String, String, Origin);
+#[path = "references.rs"]
+mod references;
 #[path = "release_sections.rs"]
 mod release_sections;
+pub(super) use references::{review_candidates, reviewed_document};
 
 fn sections(t: &str, policy: &Policy) -> Vec<std::ops::Range<usize>> {
     let mut stack: Vec<(pulldown_cmark::HeadingLevel, (usize, usize, bool))> = vec![];
@@ -139,7 +142,20 @@ fn units(d: &Document, p: &Policy) -> Vec<Unit> {
     out
 }
 pub(super) fn supplement(docs: &mut Vec<Document>, p: &Policy) {
-    let extra = docs.par_iter().map(|d| units(d, p)).collect();
+    let extra = docs
+        .par_iter()
+        .map(|d| {
+            let mut rows = units(d, p);
+            if !rows.is_empty() && !p.reviewed.is_empty() {
+                let add = references::from_sections(d, &rows, p);
+                rows.extend(
+                    add.into_iter()
+                        .filter(|(id, body, _)| references::approved(id, body, p)),
+                );
+            }
+            rows
+        })
+        .collect();
     merge_units(docs, extra)
 }
 

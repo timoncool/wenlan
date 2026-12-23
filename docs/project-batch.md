@@ -255,6 +255,21 @@ the positions of U+FFFD already in the original. Its marker is not a guess
 at the missing character. Unreleased sections are drafts. Check section
 coverage against the original headings: unsupported layouts and residual
 foreign markers are not automatically approved.
+
+An owned release can describe a project integration, for example a shared
+runtime in another application. `audit-holds` reports `reviewable_units`
+(digest and local parent offsets/index, never the text) for whole change
+items and comparison subjects. Inspect the original in context. Only for
+in-scope changes, map the exact SHA-256 to the exact set of public names
+matched by `other_topics` under `reviewed_references` in the local project
+profile. The covered payload is the version heading + LF + original list
+item, or "commit " + revision + LF + subject. Changing even the release
+heading requires a fresh review. Neither whole files nor keyword matches
+are approved. Provenance and the previous partial section stay intact.
+The added record is a reference or draft, not proof of a current feature.
+All secret, path and noise checks still apply. Use stage and trace to
+verify what was actually newly admitted before adopting any delta.
+
 The same visible U+FFFD marker is used for direct UTF-8 files in this
 mode. Invalid UTF-8 is not decoded lossily. For example, a parser's own
 test of the replacement character must not hide the whole source file.

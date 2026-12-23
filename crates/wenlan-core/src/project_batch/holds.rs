@@ -157,8 +157,20 @@ pub async fn audit_holds(root: &Path, id: Option<&str>) -> Result<V> {
             add(&mut details, format!("{name}/{reason}"), n);
         }
     }
+    let candidates = if p.structured_documents {
+        let mut rows = held
+            .par_iter()
+            .filter(|e| matches!(e.decision.as_str(), "hold:mixed" | "hold:noise"))
+            .flat_map_iter(|e| sections::review_candidates(index[e.hash.as_str()], &policy))
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    } else {
+        vec![]
+    };
     Ok(
-        json!({"ledger":m.ledger,"held":held.len(),"document_count_bytes":scopes,
+        json!({"ledger":m.ledger,"held":held.len(),"document_count_bytes":scopes,"reviewable_units":candidates,
         "overlapping_flags":details,"workers":rayon::current_num_threads(),"elapsed_ms":started.elapsed().as_millis()}),
     )
 }

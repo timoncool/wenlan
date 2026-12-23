@@ -478,6 +478,7 @@ pub(super) fn unsafe_text(t: &str) -> bool {
     source_symbols::suspect(t) || NOISE.is_match(t)
 }
 pub(super) struct Policy {
+    reviewed: BTreeMap<String, Vec<String>>,
     structured_files: bool,
     research: Option<Regex>,
     symbols: bool,
@@ -497,6 +498,7 @@ impl Policy {
             }
         };
         let me = Self {
+            reviewed: p.reviewed_references.clone(),
             structured_files: p.structured_documents,
             research: optional(&p.research_evidence)?,
             symbols: p.source_symbols,
@@ -514,6 +516,20 @@ impl Policy {
                 && !me.allow.as_ref().is_some_and(|r| r.is_match("")),
             "empty project matcher"
         );
+        for (digest, names) in &me.reviewed {
+            ensure!(
+                p.structured_documents
+                    && digest.len() == 64
+                    && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !names.is_empty()
+                    && names.iter().all(|name| !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || c == ' ' || c == '-')
+                        && me.other.find(name).is_some_and(|m| m.as_str() == name)),
+                "invalid reviewed reference"
+            );
+        }
         Ok(me)
     }
     pub fn assess(&self, d: &mut Document) -> String {
@@ -610,7 +626,7 @@ impl Policy {
         if all_local {
             return "local:profile".into();
         }
-        if self.other.is_match(&d.text) {
+        if self.other.is_match(&d.text) && !sections::reviewed_document(d, self) {
             return "hold:mixed".into();
         }
         // Keep original digest/provenance in the local ledger. Apply Wenlan's
