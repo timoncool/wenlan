@@ -785,6 +785,7 @@ async fn respond_ordered(
         Ok((end, meta, body))
     };
     if let Some(window) = stream {
+        ensure!(!window.ready.is_closed(), "publication stopped");
         ensure!(
             window.digest == p.digest
                 && !dir.join("pending.json").exists()

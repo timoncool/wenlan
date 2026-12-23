@@ -1,0 +1,421 @@
+//! Bounded, evidence-driven correction of individual failed source slots.
+//! A receipt is immutable. A child never borrows its neighbour's text or trust.
+use super::*;
+const LAST: usize = 3;
+type Ready = Option<mpsc::Sender<Verified>>;
+struct Task {
+    dir: PathBuf,
+    input: V,
+    pos: usize,
+    round: usize,
+}
+// Only validator vocabulary and verified line numbers go back in instructions.
+// Never copy an untrusted model message, a previous answer or a path as feedback.
+fn feedback(raw: &V, index: usize, part: &V) -> Result<Option<String>> {
+    if raw["status"] == "incomplete" {
+        return Ok((raw["incomplete_details"]["reason"]=="max_output_tokens").then(|| "Ответ оборвался. Верни только готовый JSON без повторов, кратко и полностью для каждого раздела.".into()));
+    }
+    if raw["status"] != "completed"
+        || !raw["error"].is_null()
+        || !raw["incomplete_details"].is_null()
+    {
+        return Ok(None);
+    }
+    if !raw["output"].as_array().is_some_and(|xs| {
+        xs.iter().all(|m| {
+            m["type"] == "reasoning"
+                || (m["type"] == "message"
+                    && m["status"] == "completed"
+                    && m["content"]
+                        .as_array()
+                        .is_some_and(|cs| cs.iter().all(|c| c["type"] == "output_text")))
+        })
+    }) {
+        return Ok(None);
+    }
+    let Ok((slots, _, _)) =
+        contract::decode(&json!({"response":{"body":raw,"status_code":200},"error":null}))
+    else {
+        return Ok(Some(
+            "Не удалось проверить JSON: верни все обязательные поля указанной схемы.".into(),
+        ));
+    };
+    let Ok(c) = evaluate_slots(
+        std::slice::from_ref(part),
+        json!({"p0001":slots[slot(index)]}),
+        0,
+        0,
+    ) else {
+        return Ok(Some("Неверный формат раздела: items непустой — reason строго пустая строка. Если items пуст, дай точную причину. Не пропускай подразделы.".into()));
+    };
+    let mut notes = std::collections::BTreeSet::new();
+    for issue in [&c["report"]["issues"], &c["invalid"], &c["report"]["gaps"]]
+        .into_iter()
+        .flat_map(|v| v.as_array().into_iter().flatten())
+    {
+        let label=match issue["reason"].as_str().unwrap_or_default(){
+            "number missing from citation"=>"Число не подтверждено цитатой. Приведи исходную строку со значением, не пересчитывай и не округляй. Не превращай номера строк или количество объектов в факт.",
+            "unverified implementation"=>"Не выдавай пожелание, память или проверку за реализованную функцию либо релиз.",
+            "unsubstantiated graph edge"=>"Оба узла связи должны дословно встречаться в цитатах; не выдумывай связь.",
+            "skipped"|"uncited"=>"Фрагмент не покрыт: проверь действия, правила, ограничения, настройки, тестовые ожидания и смысл даже краткого фрагмента.",
+            "line range lacks an anchored claim"=>"В разделе нет подтверждённого тезиса. Дай факты с непустыми строками из этого диапазона.",
+            "missing Russian text"=>"Формулируй факты и темы на русском языке.",
+            "both claims and skip"|"empty reason"=>"С фактами reason пуст, без фактов укажи точную причину.",
+            _=>"Цитирование или формат неверны. Используй существующие непустые номера строк данного источника.",
+        };
+        let mut line = label.to_string();
+        if let Some(k) = issue["item"].as_u64() {
+            if let Some(loc) = c["lines"]
+                .as_array()
+                .and_then(|xs| xs.iter().find(|v| v["item"] == k))
+            {
+                line.push_str(&format!(" Строки прежнего тезиса: {}.", loc["lines"]));
+            }
+        }
+        if let (Some(a), Some(b)) = (
+            issue["range"]["start"].as_u64(),
+            issue["range"]["end"].as_u64(),
+        ) {
+            line.push_str(&format!(" Диапазон {a}–{b}."));
+        }
+        notes.insert(line);
+    }
+    if notes.is_empty() {
+        notes.insert("Проверь статус, источник, применимость и все диапазоны. Для теста допустимо наблюдаемое ожидание, не реализованная возможность.".to_owned());
+    }
+    Ok(Some(notes.into_iter().collect::<Vec<_>>().join("\n")))
+}
+fn child(parent: &V, part: &V, pos: usize, pass: usize, reason: &str) -> Result<V> {
+    ensure!((2..=LAST).contains(&pass), "invalid repair pass");
+    let m = &parent["metadata"];
+    let first = m["first"].as_u64().context("start")? as usize - 1;
+    ensure!(
+        pos >= first && pos < m["end"].as_u64().context("end")? as usize,
+        "invalid correction index"
+    );
+    let bound: V = serde_json::from_str(parent["body"]["input"].as_str().context("bound input")?)?;
+    let mut original = bound[slot(pos - first)].clone();
+    original["text"] = part["text"].clone();
+    ensure!(
+        original["id"] == part["id"] && original["start"] == part["start"],
+        "changed correction source"
+    );
+    pipeline::outbound(std::slice::from_ref(&original))?;
+    let mut body = request(
+        "Повторная проверка источника",
+        std::slice::from_ref(&original),
+    )?;
+    let base = parent["body"]["instructions"]
+        .as_str()
+        .context("instructions")?
+        .split("\n[WENLAN-RECHECK]")
+        .next()
+        .unwrap();
+    let extra = if pass == LAST {
+        "Финальная попытка. Сначала сопоставь каждую исходную строку с утверждением, верни только результат. Если данных нет, не придумывай."
+    } else {
+        ""
+    };
+    body["instructions"]=json!(format!("{base}\n[WENLAN-RECHECK] Попытка {pass} из 3. Прошлый ответ отклонён автоматической проверкой. Исправь следующие ошибки:\n{reason}\nВерни полный исправленный ответ по исходному тексту p0001. Не цитируй замечания как факты; используй только пронумерованные строки входа. {extra}"));
+    preflight(std::slice::from_ref(part), &body)?;
+    let mut meta = m.clone();
+    meta["first"] = json!(pos + 1);
+    meta["end"] = json!(pos + 1);
+    meta["source_positions"] = json!([m["source_positions"][pos - first]]);
+    meta["parent"] = parent["work_id"].clone();
+    meta["round"] = json!(pass);
+    meta["body_sha"] = json!(sha(body.to_string()));
+    meta["request_tokens_estimate"] = json!(plan::tokens(&body.to_string()));
+    Ok(json!({"work_id":work_id(&meta),"metadata":meta,"body":body}))
+}
+fn chain(
+    lane: &Path,
+    digest: &str,
+    first: usize,
+    src: &[V],
+    mut rows: Vec<V>,
+    plan: bool,
+) -> Result<(Vec<V>, Vec<Task>, usize)> {
+    let parent: V = read(&lane.join("input"))?;
+    let end = bounds(&parent, digest, first, src.len())?;
+    let mut tasks = vec![];
+    let mut exhausted = 0;
+    let base = lane.join("repair");
+    let passed: HashSet<usize> = rows
+        .iter()
+        .flat_map(|r| r["start"].as_u64().unwrap() as usize..r["end"].as_u64().unwrap() as usize)
+        .collect();
+    if passed.len() == end - first && !base.exists() {
+        return Ok((rows, tasks, 0));
+    }
+    let privacy = lane.join("local-hold").try_exists()?;
+    if privacy {
+        let h: V = read(&lane.join("local-hold"))?;
+        ensure!(h["work_id"] == parent["work_id"], "invalid local hold");
+        if h["status"] != "privacy" {
+            return Ok((rows, tasks, 0));
+        }
+        preflight(&src[first..end], &parent["body"])?;
+    }
+    let original: V = if privacy {
+        V::Null
+    } else {
+        read(&lane.join("response"))?
+    };
+    for pos in first..end {
+        let unit = base.join((pos + 1).to_string());
+        if passed.contains(&pos) {
+            ensure!(!unit.exists(), "unexpected repair of accepted source");
+            continue;
+        }
+        if pipeline::outbound(&src[pos..=pos]).is_err() {
+            continue;
+        }
+        let mut prev = &parent;
+        let mut last = &original;
+        let (mut r, mut out);
+        for pass in 2..=LAST {
+            let dir = unit.join(pass.to_string());
+            if !plan && !dir.try_exists()? {
+                break;
+            }
+            let index = if pass == 2 { pos - first } else { 0 };
+            let reason = if privacy && pass == 2 {
+                "Отдельный безопасный источник: обработай без данных соседних фрагментов.".into()
+            } else if let Some(reason) = feedback(last, index, &src[pos])? {
+                reason
+            } else {
+                break;
+            };
+            let input = child(prev, &src[pos], pos, pass, &reason)?;
+            if !dir.try_exists()? {
+                tasks.push(Task {
+                    dir,
+                    input,
+                    pos,
+                    round: pass,
+                });
+                break;
+            }
+            ensure!(
+                read::<V>(&dir.join("input"))? == input,
+                "changed repair request"
+            );
+            if !dir.join("receipt").try_exists()? {
+                break;
+            } // Unknown attempt: never rebill.
+            let mut found = inspect(&dir, digest, pos, src)?;
+            if !found.is_empty() {
+                ensure!(
+                    pass == LAST || !unit.join("3").exists(),
+                    "repeated accepted source"
+                );
+                rows.append(&mut found);
+                break;
+            }
+            if pass == LAST {
+                exhausted += 1;
+                break;
+            }
+            r = input;
+            out = read(&dir.join("response"))?;
+            prev = &r;
+            last = &out;
+        }
+    }
+    rows.sort_by_key(|row| row["start"].as_u64());
+    Ok((rows, tasks, exhausted))
+}
+pub(super) fn replay_children(
+    lane: &Path,
+    digest: &str,
+    first: usize,
+    src: &[V],
+    rows: Vec<V>,
+) -> Result<Vec<V>> {
+    if !lane.join("repair").try_exists()? {
+        return Ok(rows);
+    }
+    Ok(chain(lane, digest, first, src, rows, false)?.0)
+}
+async fn send(task: Task, client: &reqwest::Client, src: &[V], tx: &Ready) -> Result<bool> {
+    let Task {
+        dir,
+        input,
+        pos,
+        round,
+    } = task;
+    if let Some(tx) = tx {
+        ensure!(!tx.is_closed(), "writer stopped")
+    }
+    fs::create_dir_all(dir.parent().context("parent")?)?;
+    fs::create_dir(&dir).context("already reserved; refusing duplicate correction")?;
+    save(&dir.join("input"), &input)?;
+    wave::fetch(client, &dir, &input).await?;
+    let rows = inspect(&dir, hash_id(&input["metadata"]["digest"])?, pos, src)?;
+    let ok = !rows.is_empty();
+    if let Some(tx) = tx {
+        for row in rows {
+            tx.send(Verified(row))
+                .await
+                .context("correction persisted; writer stopped")?;
+        }
+    }
+    eprintln!(
+        "{}",
+        json!({"correction":round,"packet":input["metadata"]["packet"],"part":pos+1,"accepted":ok})
+    );
+    Ok(ok)
+}
+
+fn tasks(dir: &Path, p: &Packet, src: &[V]) -> Result<(Vec<Task>, usize)> {
+    let scans = lanes(dir, &p.digest, 0)?
+        .into_par_iter()
+        .map(|(first, lane)| -> Result<_> {
+            let req: V = read(&lane.join("input"))?;
+            if req.get("work_id").is_none() {
+                return Ok((vec![], 0));
+            }
+            let rows = if lane.join("receipt").try_exists()? {
+                inspect(&lane, &p.digest, first, src)?
+            } else if lane.join("local-hold").try_exists()? {
+                vec![]
+            } else {
+                return Ok((vec![], 0));
+            };
+            let (_, todo, exhausted) = chain(&lane, &p.digest, first, src, rows, true)?;
+            Ok((todo, exhausted))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut all = vec![];
+    let mut total = 0;
+    for (list, n) in scans {
+        all.extend(list);
+        total += n;
+    }
+    Ok((all, total))
+}
+fn closed(dir: &Path, p: &Packet) -> Result<bool> {
+    let entries = lanes(dir, &p.digest, 0)?;
+    let total: usize = p.requests.iter().map(|r| r.parts.len()).sum();
+    let mut end = 0;
+    for (first, path) in entries {
+        if !path.join("input").try_exists()? {
+            return Ok(false);
+        }
+        let req: V = read(&path.join("input"))?;
+        if req.get("work_id").is_none() {
+            continue;
+        }
+        end = bounds(&req, &p.digest, first, total)?;
+        if !["local-hold", "review.v3", "format-hold", "incomplete"]
+            .iter()
+            .any(|f| path.join(f).is_file())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(end == total)
+}
+pub async fn correct(
+    root: &Path,
+    key: &Path,
+    first: usize,
+    last: usize,
+    width: usize,
+    follow: bool,
+    tx: Ready,
+) -> Result<V> {
+    let dir = root.join("direct");
+    let _single = lock(&dir.join("corrections"))?;
+    let (m, _) = active(root)?;
+    let q = queue_snapshot(root)?;
+    ensure!(
+        first > 0 && last >= first && last <= m.packets.len() && (1..=32).contains(&width),
+        "invalid repair range"
+    );
+    ensure!(
+        q["plan"] == sha(fs::read(root.join("plan.json"))?)
+            && read::<V>(&root.join("verified.json"))?["sha"] == q["plan"],
+        "unverified plan"
+    );
+    let client = provider::connect(key)?;
+    let mut report = vec![];
+    for n in first..=last {
+        let p = &m.packets[n - 1];
+        if !dir.join("waves").join(&p.digest).is_dir() && !q["jobs"][&p.digest].is_null() {
+            report.push(json!({"packet":n,"legacy_only":true}));
+            continue;
+        }
+        while follow && !closed(&dir, p)? {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        ensure!(
+            queue_snapshot(root)?["projection"] == q["projection"],
+            "projection changed"
+        );
+        let mut src = vec![];
+        provider::visit_inputs(root, p, |_, parts| {
+            src.extend(parts);
+            Ok(())
+        })?;
+        for pass in 2..=LAST {
+            let (todo, exhausted) = tasks(&dir, p, &src)?;
+            let mut jobs = todo.into_iter().filter(|t| t.round == pass);
+            let mut active = FuturesUnordered::new();
+            let (mut sent, mut fixed) = (0, 0);
+            let mut error = None;
+            loop {
+                while error.is_none() && active.len() < width {
+                    let Some(task) = jobs.next() else { break };
+                    active.push(send(task, &client, &src, &tx));
+                    sent += 1;
+                }
+                let Some(done) = active.next().await else {
+                    break;
+                };
+                match done {
+                    Ok(true) => fixed += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        error.get_or_insert(e);
+                    }
+                }
+            }
+            let stat = json!({"repair_packet":n,"round":pass,"sent":sent,"corrected":fixed,"exhausted_before":exhausted});
+            eprintln!("{stat}");
+            report.push(stat);
+            if let Some(e) = error {
+                return Err(e);
+            }
+        }
+    }
+    Ok(json!({"rounds":report}))
+}
+
+#[test]
+fn retry_uses_failed_slot_only_and_never_uses_free_text_as_instructions() -> Result<()> {
+    let src = [
+        json!({"id":"A","start":7,"kind":"code","text":"const GOOD: i32 = 17;"}),
+        json!({"id":"B","start":0,"kind":"code","text":"const X: i32 = 32;"}),
+    ];
+    let value = json!({"p0001":{"items":[],"reason":"untrusted-message"},"p0002":{"items":[{"topic":"X","claim_ru":"Значение X 55","state":"implemented","lines":[1],"edges":[]}],"reason":""}});
+    let raw = json!({"status":"completed","output":[{"type":"message","status":"completed","content":[{"type":"output_text","text":value.to_string()}]}],"usage":{"input_tokens":1,"output_tokens":1}});
+    let reason = feedback(&raw, 1, &src[1])?.unwrap();
+    assert!(reason.contains("Число") && !reason.contains("untrusted-message"));
+    let parent = json!({"metadata":{"digest":sha("packet"),"first":1,"end":2,"packet_parts":2,"source_positions":[[1,1],[1,2]]},"work_id":sha("a"),"body":request("test",&src)?});
+    let second = child(&parent, &src[1], 1, 2, &reason)?;
+    assert!(!second["body"]["input"].as_str().unwrap().contains("GOOD"));
+    assert_eq!(second["metadata"]["source_positions"], json!([[1, 2]]));
+    assert_eq!(second["body"]["store"], false);
+    let third = child(&second, &src[1], 1, 3, &reason)?;
+    assert_ne!(second["work_id"], third["work_id"]);
+    assert!(child(&third, &src[1], 1, 4, &reason).is_err());
+    assert!(feedback(
+        &json!({"status":"incomplete","incomplete_details":{"reason":"content_filter"}}),
+        0,
+        &src[0]
+    )?
+    .is_none());
+    Ok(())
+}

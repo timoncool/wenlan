@@ -35,6 +35,7 @@ pub(crate) use graph::{
 pub use input::audit_holds;
 pub(crate) const PAGE_AGENT: &str = "wenlan-batch";
 mod knowledge;
+pub use direct::stream::repair::correct;
 pub use direct::stream::Verified;
 pub use knowledge::{materialize, ProjectWriter};
 mod pinned;

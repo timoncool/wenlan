@@ -474,6 +474,11 @@ pub struct ProjectWriter {
     generation: V,
 }
 impl ProjectWriter {
+    pub fn exclusive(root: &Path) -> Result<fs::File> {
+        let dir = root.join("direct").join("publication");
+        fs::create_dir_all(&dir)?;
+        writer_lock(&dir)
+    }
     pub fn open(root: &Path, ordinal: usize) -> Result<Self> {
         rebuild(root, Some(ordinal))?
             .1

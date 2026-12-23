@@ -4,6 +4,7 @@ use super::*;
 use futures::{stream::FuturesUnordered, StreamExt};
 use std::time::Instant;
 use tokio::sync::mpsc;
+pub mod repair;
 
 pub struct StreamWindow {
     pub(in crate::project_batch) digest: String,
@@ -261,13 +262,17 @@ pub(in crate::project_batch) fn replay(
                         && !path.join("review.v3").try_exists()?,
                     "missing reviewed receipt"
                 );
+                if path.join("local-hold").is_file() && path.join("repair").is_dir() {
+                    return repair::replay_children(path, digest, *first, src, vec![]);
+                }
                 return Ok(vec![]);
             }
             let r: V = read(&path.join("input"))?;
             if r.get("work_id").is_none() {
                 return Ok(vec![]);
             } // ordered legacy receipt
-            inspect(path, digest, *first, src)
+            let rows = inspect(path, digest, *first, src)?;
+            repair::replay_children(path, digest, *first, src, rows)
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(checked.into_iter().flatten().collect())

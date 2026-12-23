@@ -62,6 +62,23 @@ enum Action {
         #[arg(long)]
         supplement: Vec<String>,
     },
+    /// Recheck paid regular replies and correct failed sources only, up to three rounds.
+    Correct {
+        #[arg(long)]
+        key_file: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        packet: usize,
+        #[arg(long)]
+        through_packet: usize,
+        #[arg(long,default_value_t=32,value_parser=clap::value_parser!(u8).range(1..=32))]
+        parallel: u8,
+        /// Watch the primary producer without competing for its OKF writer.
+        #[arg(long)]
+        follow: bool,
+        /// Save verified corrections and publish after the live writer drains.
+        #[arg(long)]
+        target_space: Option<String>,
+    },
     /// Regular Responses. Use --fresh-wave --target-space to publish as results arrive.
     RunDirect {
         /// Maximum active requests (never the number of accepted results).
@@ -200,6 +217,32 @@ pub async fn run(args: Batch) -> Result<()> {
             cite,
             supplement,
         } => project_batch::accept_direct(&root, &through, &cite, &supplement)?,
+        Action::Correct {
+            key_file,
+            packet,
+            through_packet,
+            parallel,
+            follow,
+            target_space,
+        } => {
+            let r = project_batch::correct(
+                &root,
+                &key_file,
+                packet,
+                through_packet,
+                parallel.into(),
+                follow,
+                None,
+            )
+            .await?;
+            if let Some(space) = target_space {
+                let _exclusive = project_batch::ProjectWriter::exclusive(&root)?;
+                let local = apply_once(&root, &space).await?;
+                serde_json::json!({"correction":r,"local":local})
+            } else {
+                r
+            }
+        }
         Action::RunDirect {
             parallel,
             fresh_wave,
@@ -228,6 +271,7 @@ pub async fn run(args: Batch) -> Result<()> {
                         && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1"),
                     "use the dedicated model-free server"
                 );
+                let _exclusive = project_batch::ProjectWriter::exclusive(&root)?;
                 let writer = project_batch::ProjectWriter::open(&root, packet)?;
                 // A validated result can occupy at most one slot per source.
                 // Bound memory by this packet, not by the HTTP window: slow OKF
@@ -260,12 +304,26 @@ pub async fn run(args: Batch) -> Result<()> {
                             Some(flow),
                         )
                         .await?;
-                        stats.push(serde_json::json!({"packet":n,"result":result}));
+                        let correction = project_batch::correct(
+                            &root,
+                            &key_file,
+                            n,
+                            n,
+                            width,
+                            false,
+                            Some(tx.clone()),
+                        )
+                        .await?;
+                        stats.push(
+                            serde_json::json!({"packet":n,"result":result,"correction":correction}),
+                        );
                     }
                     Ok::<_, anyhow::Error>(if through_packet.is_some() {
                         serde_json::json!({"packets":stats})
                     } else {
-                        stats[0]["result"].take()
+                        let mut r = stats[0]["result"].take();
+                        r["correction"] = stats[0]["correction"].take();
+                        r
                     })
                 };
                 let (api, local) = tokio::join!(network, async {
