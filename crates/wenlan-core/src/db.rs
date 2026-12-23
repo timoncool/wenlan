@@ -5996,6 +5996,11 @@ impl MemoryDB {
             db.execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_project_concept_link_pair
                    ON okf_concept_links(page_id, target_key, target_concept_id);
+                 CREATE INDEX IF NOT EXISTS idx_project_link_destination
+                   ON edges(dst_id,src_id,edge_type) WHERE edge_type='links' AND valid_until IS NULL;
+                 CREATE INDEX IF NOT EXISTS idx_project_link_label
+                   ON edges(CASE WHEN json_valid(payload) THEN lower(json_extract(payload,'$.label')) END,src_id,edge_type)
+                   WHERE edge_type='links' AND valid_until IS NULL;
                  CREATE INDEX IF NOT EXISTS idx_project_live_edges_by_source
                    ON edges(src_id, edge_type) WHERE valid_until IS NULL;
                  CREATE INDEX IF NOT EXISTS idx_project_relation_source

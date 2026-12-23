@@ -496,6 +496,9 @@ impl MemoryDB {
         // Check inside the writer savepoint. Never retire and then recreate
         // a whole hub just to assert an already live, unambiguous edge.
         // Mixed, obsolete, duplicated and cross-space links still fall back.
+        // Probe the destination and folded label separately. The old OR
+        // walked every outgoing edge for each new target of the same hub.
+        // dst_id is NOT NULL; a label on any other target remains ambiguous.
         let mut current = conn.query(
             "SELECT 1 FROM okf_concept_links l
              JOIN okf_concepts t ON t.source_id=?3 AND t.concept_id=l.target_concept_id
@@ -511,8 +514,11 @@ impl MemoryDB {
                            THEN json_extract(e.payload,'$.label') IS ?2 ELSE 0 END)
                     FROM edges e
                     WHERE e.src_id=?1 AND e.edge_type='links' AND e.valid_until IS NULL
-                      AND (e.dst_id=dst.id OR CASE WHEN json_valid(e.payload)
-                          THEN lower(json_extract(e.payload,'$.label'))=?2 END))",
+                      AND e.dst_id=dst.id)
+               AND NOT EXISTS (SELECT 1 FROM edges e
+                    WHERE e.src_id=?1 AND e.edge_type='links' AND e.valid_until IS NULL
+                      AND CASE WHEN json_valid(e.payload) THEN lower(json_extract(e.payload,'$.label')) END=?2
+                      AND e.dst_id<>dst.id)",
             libsql::params![page, key.as_str(), source.as_str(), space.as_str()],
         ).await.map_err(db_err("project current backlink"))?;
         if current.next().await.map_err(db_err("project current link row"))?.is_some() {
@@ -531,8 +537,10 @@ impl MemoryDB {
                    WHERE a.page_id=?1 AND a.target_key=?2 AND a.target_concept_id<>?2)
                AND NOT EXISTS (SELECT 1 FROM edges e
                    WHERE e.src_id=?1 AND e.edge_type='links' AND e.valid_until IS NULL
-                     AND (e.dst_id=dst.id OR CASE WHEN json_valid(e.payload)
-                          THEN lower(json_extract(e.payload,'$.label'))=?2 END))",
+                     AND e.dst_id=dst.id)
+               AND NOT EXISTS (SELECT 1 FROM edges e
+                   WHERE e.src_id=?1 AND e.edge_type='links' AND e.valid_until IS NULL
+                     AND CASE WHEN json_valid(e.payload) THEN lower(json_extract(e.payload,'$.label')) END=?2)",
             libsql::params![page, key.as_str(), source, space.as_str()],
         ).await.map_err(db_err("project incoming link"))?;
         let Some(row) = rows.next().await.map_err(db_err("project incoming row"))? else {
