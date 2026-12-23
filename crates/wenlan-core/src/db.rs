@@ -6008,6 +6008,10 @@ impl MemoryDB {
                    ON edges(json_extract(payload,'$.source_memory_id'),edge_id)
                    WHERE edge_type='relates' AND src_kind='entity' AND dst_kind='entity'
                      AND valid_until IS NULL;
+                 CREATE INDEX IF NOT EXISTS idx_project_recent_pages
+                   ON pages(status, last_modified DESC);
+                 CREATE INDEX IF NOT EXISTS idx_project_recent_workspace_pages
+                   ON pages(status, workspace, last_modified DESC);
                  CREATE INDEX IF NOT EXISTS idx_project_open_documents
                    ON document_enrichment_queue(source_id, file_path) WHERE status != 'done';",
             )

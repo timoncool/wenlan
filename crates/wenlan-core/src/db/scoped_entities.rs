@@ -88,7 +88,7 @@ impl MemoryDB {
             return self.list_entities(entity_type, None).await;
         }
 
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         // G6 Stage 1.5b Part 3: unconditional hard cutover onto the
         // `kind='entity'` shadow page (same program contract as 1.5a; spec
         // item 9 collapses this reader's `reader_uses_entity_pages` gate --
@@ -866,6 +866,16 @@ impl MemoryDB {
         scope: &ReadScope,
         topics_only: bool,
     ) -> Result<wenlan_types::KnowledgeGraphResponse, WenlanError> {
+        // The whole Atlas can take seconds. Reuse the import WAL snapshot
+        // for both the scope check and graph rows instead of holding the writer.
+        self.with_project_reader(self.read_graph_layers(scope, topics_only)).await
+    }
+
+    async fn read_graph_layers(
+        &self,
+        scope: &ReadScope,
+        topics_only: bool,
+    ) -> Result<wenlan_types::KnowledgeGraphResponse, WenlanError> {
         let entities = self.list_entities_scoped(None, scope).await?;
         // No early return on an empty entity set: wiki pages exist
         // independently of entities, and a scope with pages but no entities
@@ -874,7 +884,7 @@ impl MemoryDB {
 
         // One held guard for both queries, no `.await` on anything else while
         // it is held (crate invariant).
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
 
         // Same live-relation predicate as `get_entity_detail_scoped`:
         // `edge_type='relates' AND valid_until IS NULL AND semantic_type IS
