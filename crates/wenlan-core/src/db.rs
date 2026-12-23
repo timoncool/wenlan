@@ -5994,6 +5994,27 @@ impl MemoryDB {
         }
         instance.retire_empty_overview().await?;
 
+        if let Ok(reviewed) = std::env::var("WENLAN_REVIEWED_REFRESH_EDGES") {
+            // Earlier imports paused in the same second their own projection
+            // was retired. Only mark retry eligibility, never create an edge.
+            // The hash-checked source, live memory and triple are rechecked on write.
+            let conn=instance.conn.lock().await;
+            for id in reviewed.split(',').filter(|id|id.len()==64 && id.bytes().all(|x|x.is_ascii_hexdigit())) {
+            conn.execute(
+                "UPDATE edges SET payload=json_set(payload,'$.project_refresh',valid_until) \
+                 WHERE edge_id=?1 AND edge_type='relates' AND valid_until IS NOT NULL AND superseded_by IS NULL \
+                   AND json_extract(payload,'$.source_agent')='wenlan-catalog-exact' \
+                   AND json_extract(payload,'$.project_refresh') IS NULL \
+                   AND EXISTS (SELECT 1 FROM document_enrichment_queue d JOIN memories m \
+                     ON m.source_id=d.source_id||'::'||d.file_path AND m.content_hash=d.content_hash \
+                     WHERE d.status='paused' AND d.error_detail='project graph verification failed' \
+                       AND d.updated_at=edges.valid_until AND m.source_agent='wenlan-batch' \
+                       AND m.source_id=json_extract(edges.payload,'$.source_memory_id') \
+                       AND m.space=edges.space AND m.last_modified<=edges.valid_until)",libsql::params![id]
+            ).await.map_err(|e|WenlanError::VectorDb(format!("mark verified project retries: {e}")))?;
+            }
+        }
+
         // Ensure a default profile always exists
         instance.bootstrap_profile().await?;
 
@@ -36564,6 +36585,16 @@ impl MemoryDB {
         for edge_id in edge_ids {
             if let Some(change) = Self::dual_write_invalidate_edge(conn, &edge_id, None).await? {
                 graph_changes.push(change);
+                // A source refresh is distinct from a user retirement. Only
+                // that exact generated source may re-assert its current facts.
+                if source_id.starts_with("okf-") {
+                    conn.execute(
+                        "UPDATE edges SET payload=json_set(payload,'$.project_refresh',valid_until) \
+                         WHERE edge_id=?1 AND valid_until IS NOT NULL AND superseded_by IS NULL \
+                         AND json_extract(payload,'$.source_agent')='wenlan-catalog-exact' \
+                         AND json_extract(payload,'$.source_memory_id')=?2",
+                        libsql::params![edge_id.as_str(),source_id]).await?;
+                }
             }
         }
         let generation_updates =
@@ -40991,8 +41022,14 @@ impl MemoryDB {
             );
             let mut retired_rows = match conn
                 .query(
-                    "SELECT 1 FROM edges WHERE edge_id = ?1 AND valid_until IS NOT NULL LIMIT 1",
-                    libsql::params![target_edge_id],
+                    "SELECT 1 FROM edges WHERE edge_id=?1 AND valid_until IS NOT NULL \
+                     AND NOT COALESCE((?2=1 AND superseded_by IS NULL \
+                       AND json_extract(payload,'$.source_agent')='wenlan-catalog-exact' \
+                       AND json_extract(payload,'$.source_memory_id')=?3 \
+                       AND json_extract(payload,'$.project_refresh')=valid_until),0) LIMIT 1",
+                    libsql::params![target_edge_id,
+                        i64::from(source_agent==Some("wenlan-catalog-exact") && crate::project_batch::is_rechecked_project_source(source_memory_id)),
+                        source_memory_id.unwrap_or("")],
                 )
                 .await
             {

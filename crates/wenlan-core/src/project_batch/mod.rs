@@ -29,7 +29,7 @@ mod github;
 mod graph;
 pub use github::sync_github;
 mod input;
-pub(crate) use graph::{check_receipt, import_project_page};
+pub(crate) use graph::{check_receipt, import_project_page, is_rechecked_project_source};
 pub use input::audit_holds;
 pub(crate) const PAGE_AGENT: &str = "wenlan-batch";
 mod knowledge;

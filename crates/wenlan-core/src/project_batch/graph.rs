@@ -14,6 +14,12 @@ use wenlan_types::{
     WriteSpaceTarget,
 };
 const EXACT: &str = "wenlan-catalog-exact";
+tokio::task_local! { static RECHECKED_SOURCE: String; }
+pub(crate) fn is_rechecked_project_source(source: Option<&str>) -> bool {
+    RECHECKED_SOURCE
+        .try_with(|valid| Some(valid.as_str()) == source)
+        .unwrap_or(false)
+}
 // Controlled software vocabulary. Never promote arbitrary provider strings.
 // This exact list also bounds future direct structured outputs.
 pub(super) const SOFTWARE: &[&str] = &[
@@ -369,7 +375,13 @@ pub(crate) async fn import_project_page(
         let line = lines
             .get(&edge.line_hash)
             .context("citation not in stored page")?;
-        if let Err(e) = insert(db, space, source, edge, line, &mut ids).await {
+        if let Err(e) = RECHECKED_SOURCE
+            .scope(
+                source.to_owned(),
+                insert(db, space, source, edge, line, &mut ids),
+            )
+            .await
+        {
             if e.downcast_ref::<crate::error::WenlanError>()
                 .is_some_and(|e| !matches!(e, crate::error::WenlanError::Validation(_)))
             {

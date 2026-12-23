@@ -148,7 +148,7 @@ impl Pages {
             };
             let mut graph = json!({"version":1,"edges":edges.cloned().unwrap_or_default()});
             if edges.is_some_and(|e| !e.is_empty()) {
-                graph["vocabulary"] = json!("software-v1");
+                graph["vocabulary"] = json!("software-v2");
             }
             let mut text = format!(
                 "---\ntitle: {}\ntype: {kind}\ntags: [{}]\nwenlan_batch: {graph}\n---\n\n# {}\n",
