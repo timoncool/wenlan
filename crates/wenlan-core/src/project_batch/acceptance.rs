@@ -3,6 +3,22 @@
 use super::*;
 use std::time::Instant;
 
+// Evidence locators identify the source, not the answer. In particular a
+// digit in a generated page ID must not satisfy a numerical assertion.
+fn without_locators(text: &str) -> std::borrow::Cow<'_, str> {
+    static LINK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?m) \(wenlan://[^\s()]+\)\r?$").unwrap()
+    });
+    LINK.replace_all(text, "")
+}
+
+#[test]
+fn locator_digits_are_not_facts() {
+    let body = "- first (wenlan://page/src_333)\n- second (wenlan://memory/313)";
+    assert_eq!(without_locators(body), "- first\n- second");
+    assert_eq!(without_locators("3 seconds (wenlan://page/abc)"), "3 seconds");
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Case {
@@ -78,7 +94,7 @@ where
                 let error = resp.is_err();
                 let text = resp.unwrap_or_default();
                 let has_context = !text.trim().is_empty();
-                let hit = checks.matches(&text);
+                let hit = checks.matches(&without_locators(&text));
                 let missing = (0..checks.len())
                     .filter(|&i| !hit.matched(i))
                     .collect::<Vec<_>>();
