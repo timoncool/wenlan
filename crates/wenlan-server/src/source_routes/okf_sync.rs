@@ -170,6 +170,11 @@ pub(super) async fn sync_okf_mode(
         }
     }
 
+    if batch_only && root.file_name().is_some_and(|s| s == "knowledge")
+        && root.parent().is_some_and(|p| p.join("knowledge-map.json").is_file()) {
+        let n = db.retry_project_renderings(&id, &root).await?;
+        if n > 0 { tracing::info!("[project] requeued {n} verified OKF renderings"); }
+    }
     let unfinished = if batch_only {
         db.unfinished_project_paths(&id).await?
     } else {

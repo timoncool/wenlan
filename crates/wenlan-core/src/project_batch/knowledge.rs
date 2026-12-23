@@ -304,6 +304,48 @@ impl Pages {
     }
 }
 
+#[tokio::test]
+async fn checked_links_and_cited_headings_survive_without_admitting_raw_instructions() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let dir = root.join("knowledge");
+    let mut pages = Pages::default();
+    pages.add("entity", "//", format!("→ disables → {} · observed · {}",
+        link("entity","delay"),link("topic","Комментарии")));
+    let claim = "**observed** · Поддерживаемая категория для редактирования изображений и музыки — Источники: docs · aacfd42d851c54d2:0–17949 «### Instruction / Edit»";
+    pages.add("topic","Heading",claim.into());
+    pages.add("topic","Raw",format!("{claim} ### Instruction: private instruction"));
+    pages.write(root,"test")?;
+    let db = crate::db::MemoryDB::new_with_embedding_recovery(
+        &root.join("db"), std::sync::Arc::new(crate::NoopEmitter),
+        crate::db::MemoryEmbeddingRecovery::Deferred).await?;
+    for (kind,name) in [("entity","//"),("topic","Heading"),("topic","Raw")] {
+        let path = dir.join(format!("{}.md",page_id(kind,name)));
+        let orig = fs::read(&path)?;
+        let key = path.to_string_lossy();
+        let hash = sha(&orig);
+        db.enqueue_document("test",&key,Some(&hash)).await?;
+        db.claim_fresh_document("test",&key).await?.context("claim old skip")?;
+        let reason = if kind=="entity" { "extracted text too short: 4 words" }
+            else { "Matched noise pattern: system_prompt_markers" };
+        db.complete_unreadable_document("test",&key,0,&hash,reason).await?;
+        assert_eq!(db.retry_project_renderings("test",&dir).await?, usize::from(name!="Raw"));
+        assert_eq!(db.retry_project_renderings("test",&dir).await?,0);
+        let result = okf::concept_file_to_documents("test", &path, &dir, None);
+        if name == "Raw" {
+            assert!(matches!(result,okf::ConceptOutcome::Skipped(_)));
+        } else {
+            let okf::ConceptOutcome::Ingested{documents,..}=result else { anyhow::bail!("skipped {name}") };
+            assert_eq!(documents[0].content_hash,Some(sha(&orig)));
+            assert!(documents[0].content.contains(if name=="Heading" {"Instruction / Edit"} else {"disables"}));
+        }
+        assert_eq!(orig,fs::read(&path)?);
+        fs::OpenOptions::new().append(true).open(&path)?.write_all(b"\n")?;
+        assert!(matches!(okf::concept_file_to_documents("test",&path,&dir,None),okf::ConceptOutcome::Skipped(_)));
+    }
+    Ok(())
+}
+
 #[test]
 fn large_okf_topics_require_the_matching_project_digest() -> Result<()> {
     let tmp = tempfile::tempdir()?;

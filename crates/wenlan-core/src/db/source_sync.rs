@@ -4,6 +4,58 @@ use super::{FileSyncState, MemoryDB};
 use crate::error::WenlanError;
 
 impl MemoryDB {
+    /// Recover only old, terminal extraction skips which now pass the
+    /// normal importer against the very same approved projection.
+    pub async fn retry_project_renderings(&self, source: &str, root: &std::path::Path)
+        -> Result<usize, WenlanError> {
+        use crate::sources::okf;
+        use rayon::prelude::*;
+        let err = |e| WenlanError::VectorDb(format!("project rendering: {e}"));
+        let mut held = Vec::new();
+        {
+            let conn = self.conn.lock().await;
+            let mut rows = conn.query(
+                "SELECT file_path,content_hash,error_detail FROM document_enrichment_queue
+                 WHERE source_id=?1 AND status='done' AND last_completed_chunk=-1
+                   AND content_hash IS NOT NULL AND (error_detail LIKE 'extracted text too short:%'
+                   OR error_detail='Matched noise pattern: system_prompt_markers')",
+                [source]).await.map_err(err)?;
+            while let Some(row) = rows.next().await.map_err(err)? {
+                held.push((row.get::<String>(0).map_err(err)?, row.get::<String>(1).map_err(err)?,
+                    row.get::<String>(2).map_err(err)?));
+            }
+        }
+        if held.is_empty() { return Ok(0); }
+        let dir = root.to_owned();
+        let id = source.to_owned();
+        let approved = tokio::task::spawn_blocking(move || {
+            held.into_par_iter().filter(|(file, hash, _)| {
+                let path = std::path::Path::new(file);
+                if path.parent() != Some(dir.as_path()) || !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    return false;
+                }
+                let okf::ConceptOutcome::Ingested { concept, documents } =
+                    okf::concept_file_to_documents(&id, path, &dir, None) else { return false };
+                concept.frontmatter["wenlan_batch"]["version"] == 1
+                    && crate::project_batch::check_receipt(&dir, &concept.concept_id, hash).is_ok()
+                    && !documents.is_empty()
+                    && documents.iter().all(|d| d.content_hash.as_ref()==Some(hash))
+            }).collect::<Vec<_>>()
+        }).await.map_err(|e| WenlanError::VectorDb(e.to_string()))?;
+        let conn = self.conn.lock().await;
+        let mut count = 0;
+        for (file, hash, reason) in approved {
+            count += conn.execute(
+                "UPDATE document_enrichment_queue SET status='pending',attempt_count=0,
+                 next_retry_at=NULL,error_detail=NULL,updated_at=?5
+                 WHERE source_id=?1 AND file_path=?2 AND content_hash=?3 AND error_detail=?4
+                   AND status='done' AND last_completed_chunk=-1",
+                libsql::params![source,file,hash,reason,chrono::Utc::now().timestamp()]
+            ).await.map_err(err)? as usize;
+        }
+        Ok(count)
+    }
+
     /// A paused document is not a paused source. Never report another
     /// project's pause. Keep receipt waits visible until their manifest
     /// arrives, but do not tell the transport to back off while work is ready.

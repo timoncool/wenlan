@@ -623,7 +623,26 @@ pub fn concept_file_to_documents(
     let path_str = crate::sources::directory::provenance_path(abs_path, knowledge_path);
     let docs = build_documents(source_id, &concept, &body, &path_str, mtime);
 
-    match crate::sources::directory::finalize_file_documents(docs, &content_hash, "md") {
+    let mut outcome = crate::sources::directory::finalize_file_documents(docs, &content_hash, "md");
+    // A generated link card is not an empty PDF; a cited Markdown section
+    // heading is not the instruction preamble of the enclosing document.
+    // Only try a typed rendering for authenticated project pages. The
+    // unchanged file and citation hashes remain the graph's source of truth.
+    if let crate::sources::directory::FileOutcome::Skipped(reason) = &outcome {
+        if concept.frontmatter["wenlan_batch"]["version"] == 1
+            && matches_projection(bundle_root, abs_path, &content_hash, None)
+        {
+            if let Some(index) = project_index_text(&concept, &body, reason) {
+                let docs = build_documents(source_id, &concept, &index, &path_str, mtime);
+                let count = docs.len();
+                let retry = crate::sources::directory::finalize_file_documents(docs, &content_hash, "md");
+                if matches!(&retry, crate::sources::directory::FileOutcome::Ingested(v) if v.len()==count) {
+                    outcome = retry;
+                }
+            }
+        }
+    }
+    match outcome {
         crate::sources::directory::FileOutcome::Ingested(documents) => {
             ConceptOutcome::Ingested { concept, documents }
         }
@@ -683,6 +702,38 @@ type Projection = std::collections::BTreeMap<String, String>;
 // alone may supply its authenticated map; readers use only the committed map.
 pub(crate) fn scan_projection(root: &Path, pending: &Projection) -> ConceptScan {
     scan_checked_bundle(root, |p| std::fs::read(p), Some(pending))
+}
+
+fn project_index_text(concept: &OkfConcept, body: &str, reason: &str) -> Option<String> {
+    if reason.starts_with("extracted text too short:")
+        && concept.concept_id.starts_with("entity-")
+        && concept.okf_type.as_deref() == Some("entity")
+        && concept.links.iter().any(|id| id.starts_with("topic-"))
+        && concept.links.iter().any(|id| id.starts_with("entity-"))
+        && body.contains(" → ")
+    {
+        return Some(format!("Сущность проекта: {}. Связанные сущности и темы проекта:\n{body}", concept.title));
+    }
+    if reason != "Matched noise pattern: system_prompt_markers"
+        || !concept.concept_id.starts_with("topic-")
+        || concept.okf_type.as_deref() != Some("topic") {
+        return None;
+    }
+    // Recognize only complete, numbered citations to a Markdown heading.
+    // Do not rewrite inline instructions, ordinary quotes or the claim.
+    static HEADING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+        regex::Regex::new(r"( · [a-f0-9]{16}:\d+–\d+ «)#{1,6} ([\p{L}\p{N} /_-]+)»").unwrap());
+    let mut out = String::new();
+    for line in body.split_inclusive('\n') {
+        if let Some((claim, sources)) = line.split_once(" — Источники: ") {
+            out.push_str(claim);
+            out.push_str(" — Источники: ");
+            out.push_str(&HEADING.replace_all(sources, "${1}Заголовок раздела: ${2}»"));
+        } else {
+            out.push_str(line);
+        }
+    }
+    (out != body).then_some(out)
 }
 
 fn projection_id<'a>(root: &Path, path: &'a Path) -> Option<&'a str> {
