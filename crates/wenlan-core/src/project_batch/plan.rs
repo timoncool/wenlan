@@ -210,6 +210,16 @@ fn requests(
                     if !labels.is_empty() {
                         v["components"] = json!(labels);
                     }
+                    if o.kind == "pinned-source" {
+                        if let Some((_, suffix)) = path.rsplit_once('@') {
+                            if let Some((rev, _)) = suffix.split_once('!') {
+                                if crate::code_basis_recheck::is_git_blob_id(rev) {
+                                    v["revision"] = json!("historical");
+                                    v["commit"] = json!(rev);
+                                }
+                            }
+                        }
+                    }
                     if matches!(
                         o.kind.as_str(),
                         "codex"

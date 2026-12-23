@@ -260,7 +260,7 @@ pub(super) async fn collect(p: &Project, root: &Path) -> Result<Vec<Document>> {
     } else {
         vec![]
     };
-    if !p.sources.is_empty() {
+    if !p.sources.is_empty() || !p.git_trees.is_empty() {
         let mut ids: HashMap<_, _> = docs
             .iter()
             .enumerate()
@@ -332,7 +332,12 @@ pub(super) async fn collect(p: &Project, root: &Path) -> Result<Vec<Document>> {
                     .collect::<Vec<_>>())
             })
             .collect::<Result<_>>()?;
-        for (digest, text, origin) in parsed.into_iter().flatten() {
+        let pinned = p
+            .git_trees
+            .par_iter()
+            .map(pinned::tree)
+            .collect::<Result<Vec<_>>>()?;
+        for (digest, text, origin) in parsed.into_iter().chain(pinned).flatten() {
             let i = *ids.entry(digest.clone()).or_insert_with(|| {
                 docs.push(Document {
                     digest,
@@ -489,6 +494,12 @@ impl Policy {
         Ok(me)
     }
     pub fn assess(&self, d: &mut Document) -> String {
+        if d.origins
+            .iter()
+            .all(|o| o.kind == "gitlink" || (o.reason == "verified-tree" && o.kind == "binary"))
+        {
+            return "local:git-object".into();
+        }
         let path = |o: &Origin| o.path.replace('\\', "/");
         if d.origins.iter().any(|o| {
             SENSITIVE.is_match(&o.path)

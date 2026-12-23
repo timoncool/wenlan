@@ -17,6 +17,7 @@ Example project.json for a local project (use absolute paths):
   "roots": "(?i)/project/docs/",
   "anchors": "(?i)my project",
   "other_topics": "(?i)other project",
+  "structured_turns": true,
   "labels": {"Audio engine": "(?i)/project/docs/audio/"},
   "packet_tokens": 1000000,
   "request_tokens": 12000
@@ -29,7 +30,21 @@ read-only. This reuses the legacy inventory without running an external
 importer. For direct folders, use `files` for text and `claude`, `codex`
 or `posts` for JSONL or Zstandard-compressed JSONL (.jsonl.zst). A dedicated source is a positive attribution; mark
 shared roots mixed. Do not point files at an entire home directory.
-The direct adapter does not reconstruct Git history or unpack archives.
+Use a separate `git_trees` list to add pinned local source trees, for
+example `[{"path":"D:/project/engine","revision":"<full-commit-id>"}]`.
+The reader checks commit identity, timestamp, each path and Git object ID
+with Git's batch protocol. It never switches the working tree or fetches
+from the network. A missing object blocks the plan, including in a partial
+clone. Gitlinks record the exact submodule revision; add its local tree as
+another pin to check the content. Binary objects and symlinks are inventoried,
+not executed. Pinned source is historical evidence. Working folders do not
+automatically include arbitrary older revisions or unpack archives.
+
+`structured_turns` supplements a mixed Codex record with independently
+attributed user requests or annotated selections. A quoted agent passage
+remains separate from its correction. The parent digest and position are
+retained locally. A derived item is not a boundary in the original dialogue.
+Codex approval mirrors are not conversation sources.
 
 1. **audit** (offline): verify snapshot structure, backreferences, lengths
    and SHA-256; review audit.json and audit.jsonl. Each counter triple is
@@ -44,7 +59,13 @@ The direct adapter does not reconstruct Git history or unpack archives.
    under chat-audit/ identify source coordinates and hashes, not message
    bodies. It distinguishes exact duplicates, changed text at the same
    position, missing source records and mirrors. It cannot establish that
-   every session on disk was originally discovered. Inspect paths separately.
+   every session on disk was originally discovered. Check other folders with
+   repeatable `--codex-dir` and `--claude-dir`. This only extends the audit,
+   not the paid queue. Add project sources in the profile for actual import.
+   An invalid line is reported by offset (line), size and hash without
+   discarding later turns in an audit. Direct import remains strict. Where a
+   snapshot exists, the report compares unresolved differences to the
+   original event at the same position without printing its contents.
 2. **prepare** (offline): write ledger.jsonl, plan.json and named packet
    files. Only the digests in the current plan are live. Files from older
    dry runs are not queued. Only unique forward ranges are sent. The ledger
@@ -158,3 +179,27 @@ output. Check claim text and the page link, not just that the hook launched.
 The model-free path checks words on the cited claim, not just its surrounding
 document. This is lexical retrieval, not proof that unrelated paraphrases
 or cross-language queries are handled correctly.
+After adoption, routing uses the adopted profile, not changes still being
+prepared. A project-scoped `wenlan --space <Space> capture` accepts an
+additional memory via stdin; verify the space and the server response
+before relying on it. A queued local write is not a confirmed memory.
+
+### Check the real retrieval path
+
+Use `probe --target-space <Space> --port <port> --cases <private.json>`
+before and after import. Keep this file **outside** all source trees:
+
+```json
+[
+  {"id":"lookup","prompt":"What does my project use to decode audio?",
+   "expect":["(?i)decoder"],"forbidden":["(?i)unconfirmed-only"]},
+  {"id":"unrelated","prompt":"Change my desktop wallpaper","unrelated":true}
+]
+```
+
+Each case can set a checkout in `cwd`. Only a matching prompt goes to
+the same loopback endpoint as the hook. Expected and forbidden patterns
+are local regular expressions. The report gives routing, missing and forbidden
+pattern indices (zero-based), unavailable responses, wall and percentile times.
+Scores measure retrieval signals, not factual correctness or entailment.
+Inspect the returned statements and sources separately.

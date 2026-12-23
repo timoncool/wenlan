@@ -25,6 +25,7 @@ pub(crate) use graph::{check_receipt, import_project_page};
 pub(crate) const PAGE_AGENT: &str = "wenlan-batch";
 mod knowledge;
 pub use knowledge::materialize;
+mod pinned;
 mod plan;
 mod provider;
 mod review;
@@ -79,6 +80,8 @@ struct Project {
     snapshot: Option<PathBuf>,
     #[serde(default)]
     sources: Vec<Source>,
+    #[serde(default)]
+    git_trees: Vec<Pin>,
     /// Positive attribution for local-only discovery. Never an implicit upload grant.
     roots: String,
     anchors: String,
@@ -92,6 +95,12 @@ struct Project {
     labels: BTreeMap<String, String>,
     packet_tokens: usize,
     request_tokens: usize,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pin {
+    path: PathBuf,
+    revision: String,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
