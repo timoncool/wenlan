@@ -368,9 +368,15 @@ pub(super) async fn sync_okf_source_in_batches(
             }
         }
 
+        // A paused project document itself holds the batch gate. Its
+        // replacement must be able to take that same slot, or the old hash
+        // waits forever for an import which needs the updated hash to run.
+        let replacing_paused = batch_only && queue_entry.as_ref().is_some_and(|entry| {
+            entry.status == "paused" && entry.content_hash.as_deref() != Some(hash.as_str())
+        });
         let already_queued =
             queue_entry.is_some_and(|entry| entry.content_hash.as_deref() == Some(hash.as_str()));
-        if !already_queued && room == 0 {
+        if !already_queued && room == 0 && !replacing_paused {
             waiting += 1;
             continue;
         }
@@ -389,7 +395,7 @@ pub(super) async fn sync_okf_source_in_batches(
                 if !already_queued {
                     ingested += 1;
                     newly_queued += 1;
-                    room -= 1;
+                    room = room.saturating_sub(1);
                 }
             }
             Err(e) => {

@@ -1285,6 +1285,10 @@ pub async fn handle_sync_source(
             prepare_queued_documents(&state, &db, &source.id, &outcome.queued_paths).await;
             outcome.stats.queued_files =
                 Some(db.count_unprepared_documents_for_source(&source.id).await?);
+            // finalize_sync saw the queue before the synchronous import.
+            // Return the real current pause state, not a stale failure or
+            // a false success when a graph write just stopped.
+            outcome.stats.paused = db.document_enrichment_queue_status().await?.paused_reason;
             return Ok(Json(outcome.stats));
         }
         // Prepare what this sync queued now, so a changed file's text and its
