@@ -11,7 +11,7 @@ pub(super) fn plain(s: &str) -> String {
         .join(" ")
         .replace(['[', ']', '<', '>', '\x60', '\\', '!', '*'], " ")
 }
-fn page_id(kind: &str, name: &str) -> String {
+pub(super) fn page_id(kind: &str, name: &str) -> String {
     format!("{kind}-{}", &sha(name)[..32])
 }
 pub(super) fn link(kind: &str, name: &str) -> String {

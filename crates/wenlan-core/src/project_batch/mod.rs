@@ -17,6 +17,8 @@ mod acceptance;
 mod contract;
 pub use acceptance::probe;
 mod coverage;
+mod trace;
+pub use trace::trace;
 mod source_audit;
 pub use source_audit::audit_chats;
 mod graph;

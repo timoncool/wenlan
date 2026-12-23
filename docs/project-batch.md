@@ -203,3 +203,21 @@ are local regular expressions. The report gives routing, missing and forbidden
 pattern indices (zero-based), unavailable responses, wall and percentile times.
 Scores measure retrieval signals, not factual correctness or entailment.
 Inspect the returned statements and sources separately.
+
+### Verify the path from a source to an article
+
+`trace [--projection <id>] [--document <digest-prefix>]` is read-only.
+It validates the ledger and the materialized request bodies, including
+reserved packets carried into a staged projection. Use at least 16 hex
+digits from a document hash in the local ledger. The response gives byte
+ranges in the **clean** text, the owning input, packet, request, one-based
+part number and state, also for exact copies split across inputs. It
+does not print the text or private paths. Without a document, it reports
+inventory counts and byte coverage by state across the project.
+
+Unique bytes plus exact reuse must equal reconstructed bytes. This equality
+only covers ready documents. Held and local records have separate counts.
+An API completion is not a checked response. Even a checked response
+does not imply that every passage became a fact: topic links require an
+unambiguous full quote inside a mapped span. These are article identifiers,
+not a claim that an article is already applied, correct, or retrievable.

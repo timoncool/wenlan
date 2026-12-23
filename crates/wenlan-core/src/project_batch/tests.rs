@@ -20,6 +20,18 @@ async fn roundtrip_and_tamper() -> Result<()> {
         &json!({"name":"Wenlan","sources":[{"path":files,"kind":"files"}],"roots":"src","anchors":"Wenlan","other_topics":"^never$","packet_tokens":512,"request_tokens":256}),
     )?;
     let first = prepare(&root, false).await?;
+    let chain = trace(&root, None, Some(&sha(original)))?;
+    assert_eq!(chain["document"]["origins"], 2);
+    assert_eq!(chain["documents_all_parts_checked"], 0);
+    assert_eq!(
+        chain["unique_bytes_by_state"]["unsubmitted"],
+        first["unique_ready_bytes"]
+    );
+    assert_eq!(
+        chain["reconstructed_bytes_by_state"]["unsubmitted"],
+        first["source_bytes"]
+    );
+    assert!(chain["exact_reuse_bytes"].as_u64().unwrap() > 0);
     ensure!(
         first["documents"] == 2 && first["records"] == 3,
         "lost origin"
@@ -60,6 +72,10 @@ async fn roundtrip_and_tamper() -> Result<()> {
         &json!({"plan":sha(&original_plan),"jobs":{(digest):mock}}),
     )?;
     let staged = stage(&root).await?;
+    let chain = trace(&root, staged["projection"].as_str(), None)?;
+    assert!(chain["unique_bytes_by_state"]["review"].as_u64().unwrap() > 0);
+    assert_eq!(chain["jobs"], 1);
+    assert_eq!(chain["documents_containing_located_quote"], 0);
     assert_eq!(staged["reproduced"], false);
     let hash = staged["projection"].as_str().unwrap();
     assert!(adopt(&root, hash).is_err());
@@ -105,6 +121,7 @@ async fn roundtrip_and_tamper() -> Result<()> {
         .append(true)
         .open(path)?
         .write_all(b"\n")?;
+    assert!(trace(&root, None, None).is_err());
     ensure!(
         provider::read_inputs(&root, &m.packets[0]).is_err(),
         "modified payload admitted"

@@ -101,6 +101,13 @@ async fn reconcile(client: &Client, digest: &str, file: &str) -> Result<String> 
     }
 }
 pub(super) fn read_inputs(root: &Path, p: &Packet) -> Result<Vec<u8>> {
+    visit_inputs(root, p, |_, _| Ok(()))
+}
+pub(super) fn visit_inputs(
+    root: &Path,
+    p: &Packet,
+    mut visit: impl FnMut(&Request, Vec<V>) -> Result<()>,
+) -> Result<Vec<u8>> {
     let bytes = fs::read(packet_path(root, &p.digest))?;
     ensure!(
         sha(&bytes) == p.digest && bytes.len() == p.bytes && bytes.len() < 200_000_000,
@@ -118,11 +125,14 @@ pub(super) fn read_inputs(root: &Path, p: &Packet) -> Result<Vec<u8>> {
         let parts: Vec<V> = serde_json::from_str(body["input"].as_str().context("input")?)?;
         ensure!(
             req.parts.len() == parts.len()
-                && parts
-                    .iter()
-                    .all(|v| v["text"].as_str().is_some_and(|s| !input::unsafe_text(s))),
+                && parts.iter().enumerate().all(|(i, v)| (!v
+                    .as_object()
+                    .is_some_and(|o| o.contains_key("part"))
+                    || v["part"] == i + 1)
+                    && v["text"].as_str().is_some_and(|s| !input::unsafe_text(s))),
             "unsafe packet"
         );
+        visit(req, parts)?;
         n += 1;
     }
     ensure!(

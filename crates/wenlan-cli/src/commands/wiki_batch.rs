@@ -42,6 +42,14 @@ enum Action {
     Review,
     /// Last persisted counts and reservations (local, never polls or submits).
     Status,
+    /// Check exact dedup provenance and receipt coverage without submitting.
+    Trace {
+        #[arg(long)]
+        projection: Option<String>,
+        /// Full source SHA-256 or its unambiguous prefix (minimum 16 digits).
+        #[arg(long)]
+        document: Option<String>,
+    },
     /// Evaluate the actual prompt route and Space with private, held-out checks.
     Probe {
         #[arg(long)]
@@ -109,6 +117,10 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::Verify => project_batch::verify(&root).await?,
         Action::Review => project_batch::review(&root)?,
         Action::Status => project_batch::status(&root)?,
+        Action::Trace {
+            projection,
+            document,
+        } => project_batch::trace(&root, projection.as_deref(), document.as_deref())?,
         Action::Probe {
             target_space,
             port,

@@ -4,29 +4,41 @@ use super::*;
 pub(super) fn check(root: &Path, m: &Manifest, entries: &[Entry]) -> Result<()> {
     let mut chunks: Vec<Vec<(usize, String)>> = (0..entries.len()).map(|_| vec![]).collect();
     let mut seen = HashSet::new();
-    for packet in &m.packets {
-        let bytes = provider::read_inputs(root, packet)?;
-        for (r, line) in packet.requests.iter().zip(bytes.split(|b| *b == b'\n')) {
-            ensure!(seen.insert(&r.key), "custom_id repeated across packets");
-            let row: V = serde_json::from_slice(line)?;
-            let parts: Vec<V> =
-                serde_json::from_str(row["body"]["input"].as_str().context("no payload")?)?;
-            for (part, wire) in r.parts.iter().zip(parts) {
-                let e = entries.get(part.doc).context("orphan part")?;
-                ensure!(
-                    e.decision == "ready"
-                        && wire["id"] == e.hash[..16]
-                        && wire["start"] == part.start,
-                    "wrong source"
-                );
-                let s = wire["text"].as_str().context("missing text")?;
-                ensure!(
-                    part.end > part.start && s.len() == part.end - part.start,
-                    "wrong part length"
-                );
-                chunks[part.doc].push((part.start, s.to_owned()));
-            }
-        }
+    for r in m.packets.iter().flat_map(|p| &p.requests) {
+        ensure!(seen.insert(&r.key), "custom_id repeated across packets");
+    }
+    // The packet integrity check already decodes the body. Consume that
+    // very payload instead of deserializing hundreds of MB a second time.
+    let decoded = m
+        .packets
+        .par_iter()
+        .map(|packet| -> Result<_> {
+            let mut segments = vec![];
+            provider::visit_inputs(root, packet, |r, parts| {
+                for (part, mut wire) in r.parts.iter().zip(parts) {
+                    let e = entries.get(part.doc).context("orphan part")?;
+                    ensure!(
+                        e.decision == "ready"
+                            && e.hash.get(..16).is_some_and(|id| wire["id"] == id)
+                            && wire["start"] == part.start,
+                        "wrong source"
+                    );
+                    let V::String(s) = wire["text"].take() else {
+                        anyhow::bail!("missing text")
+                    };
+                    ensure!(
+                        part.end > part.start && s.len() == part.end - part.start,
+                        "wrong part length"
+                    );
+                    segments.push((part.doc, part.start, s));
+                }
+                Ok(())
+            })?;
+            Ok(segments)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (doc, start, s) in decoded.into_iter().flatten() {
+        chunks[doc].push((start, s));
     }
     let mut rebuilt = Vec::<Vec<u8>>::with_capacity(entries.len());
     for (id, (e, mut parts)) in entries.iter().zip(chunks).enumerate() {
