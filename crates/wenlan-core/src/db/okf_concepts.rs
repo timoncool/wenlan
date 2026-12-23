@@ -136,7 +136,7 @@ impl MemoryDB {
         links: &[String],
     ) -> Result<(), WenlanError> {
         let now = chrono::Utc::now().timestamp();
-        conn.execute(
+        super::project_writes::execute(conn,
             "DELETE FROM okf_concept_links WHERE page_id IN
                  (SELECT page_id FROM okf_concepts
                   WHERE source_id = ?1 AND concept_id = ?2 AND page_id != ?3)",
@@ -144,14 +144,14 @@ impl MemoryDB {
         )
         .await
         .map_err(db_err("okf upsert stale links"))?;
-        conn.execute(
+        super::project_writes::execute(conn,
             "DELETE FROM okf_concepts
              WHERE source_id = ?1 AND concept_id = ?2 AND page_id != ?3",
             libsql::params![source_id, concept_id, page_id],
         )
         .await
         .map_err(db_err("okf upsert stale row"))?;
-        conn.execute(
+        super::project_writes::execute(conn,
             "INSERT INTO okf_concepts
                  (page_id, source_id, concept_id, concept_key, frontmatter_json, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -172,14 +172,14 @@ impl MemoryDB {
         )
         .await
         .map_err(db_err("okf upsert concept"))?;
-        conn.execute(
+        super::project_writes::execute(conn,
             "DELETE FROM okf_concept_links WHERE page_id = ?1",
             libsql::params![page_id],
         )
         .await
         .map_err(db_err("okf upsert clear links"))?;
         for target in links {
-            conn.execute(
+            super::project_writes::execute(conn,
                 "INSERT OR IGNORE INTO okf_concept_links
                      (page_id, target_concept_id, target_key)
                  VALUES (?1, ?2, ?3)",
@@ -520,7 +520,7 @@ impl MemoryDB {
             conn, "links", "page", page, "page", &target, &key, "synthesis", &space,
             false, None, None, None, Some(&patch),
         ).await.map_err(db_err("project resolve edge"))?;
-        let removed = conn.execute(
+        let removed = super::project_writes::execute(conn,
             "DELETE FROM page_links WHERE source_page_id=?1 AND label_key=?2 AND target_page_id IS NULL",
             libsql::params![page, key],
         ).await.map_err(db_err("project remove orphan"))?;

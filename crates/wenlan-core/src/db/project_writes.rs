@@ -103,6 +103,39 @@ pub(super) struct Dispatch {
 }
 tokio::task_local! { static WRITES: Dispatch; }
 
+// A statement belongs to exactly one connection and its single writer;
+// never share a cursor across DBs, tasks or requests. Only static SQL with
+// a complete parameter set is eligible. Reset after errors as well as DONE.
+#[derive(Default)]
+struct WriteStatements {
+    owner: std::cell::OnceCell<usize>,
+    entries: std::cell::RefCell<std::collections::HashMap<&'static str, Arc<libsql::Statement>>>,
+}
+tokio::task_local! { static PREPARED: WriteStatements; }
+
+pub(super) async fn execute(
+    conn: &Conn,
+    sql: &'static str,
+    params: impl libsql::params::IntoParams,
+) -> Result<u64, libsql::Error> {
+    let addr = std::ptr::from_ref(conn) as usize;
+    if !PREPARED.try_with(|c| *c.owner.get_or_init(|| addr) == addr).unwrap_or(false) {
+        return conn.execute(sql, params).await;
+    }
+    let stmt = match PREPARED.try_with(|cache| cache.entries.borrow().get(sql).cloned()) {
+        Err(_) => return conn.execute(sql, params).await,
+        Ok(Some(stmt)) => stmt,
+        Ok(None) => {
+            let stmt = Arc::new(conn.prepare(sql).await?);
+            PREPARED.with(|cache| cache.entries.borrow_mut().insert(sql, stmt.clone()));
+            stmt
+        }
+    };
+    let outcome = stmt.execute(params).await;
+    stmt.reset();
+    outcome.map(|n| n as u64)
+}
+
 pub(super) struct PageInsert {
     pub(super) id: String,
     pub(super) title: String,
@@ -262,7 +295,7 @@ impl MemoryDB {
         let (sql, mut writes) = mpsc::channel(width);
         let (docs, mut memories) = mpsc::channel(width);
         let db = self.clone();
-        tokio::spawn(async move {
+        tokio::spawn(PREPARED.scope(WriteStatements::default(), async move {
             let mut ready = Vec::with_capacity(width);
             while writes.recv_many(&mut ready, width).await != 0 {
                 let conn = db.conn.lock().await;
@@ -273,7 +306,7 @@ impl MemoryDB {
                 }
                 commit_group(&conn, &mut ready).await;
             }
-        });
+        }));
         let db = self.clone();
         tokio::spawn(async move {
             let mut ready: Vec<(RawDocument, Ack)> = Vec::with_capacity(width);
@@ -354,6 +387,7 @@ async fn commit_group(conn: &Conn, ready: &mut Vec<(Mutation, Ack)>) {
     let mut completed = Vec::with_capacity(ready.len());
     let count = ready.len();
     let start = std::time::Instant::now();
+    let mut sql_us = 0;
     ready.reverse(); // pop in submission order
     let result: Done = async {
         conn.execute("BEGIN IMMEDIATE", ()).await.map_err(failed)?;
@@ -377,6 +411,7 @@ async fn commit_group(conn: &Conn, ready: &mut Vec<(Mutation, Ack)>) {
                 .await
                 .map_err(failed)?;
         }
+        sql_us = start.elapsed().as_micros();
         commit_or_rollback(conn).await.map_err(failed)?;
         Ok(())
     }
@@ -395,7 +430,7 @@ async fn commit_group(conn: &Conn, ready: &mut Vec<(Mutation, Ack)>) {
     }
     if std::env::var_os("WENLAN_INGEST_PROFILE").is_some() {
         log::warn!(
-            "[group-us] ops={count} elapsed={}",
+            "[group-us] ops={count} elapsed={} sql={sql_us}",
             start.elapsed().as_micros()
         );
     }
@@ -430,6 +465,36 @@ async fn local_db() -> (MemoryDB, tempfile::TempDir) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn writer_statement_rebinds_after_rollback_and_cannot_cross_connections() {
+        let (db, _dir) = local_db().await;
+        let (other, _other_dir) = local_db().await;
+        let a = db.conn.lock().await;
+        let b = other.conn.lock().await;
+        for conn in [&*a, &*b] {
+            conn.execute("CREATE TEMP TABLE test_bind (k INTEGER PRIMARY KEY, v TEXT)", ())
+                .await.unwrap();
+        }
+        const SQL: &str = "INSERT INTO test_bind(k,v) VALUES (?1,?2)";
+        PREPARED.scope(WriteStatements::default(), async {
+            a.execute("SAVEPOINT first", ()).await.unwrap();
+            execute(&a, SQL, libsql::params![1, "rolled back"]).await.unwrap();
+            assert!(execute(&a, SQL, libsql::params![1, "duplicate"]).await.is_err());
+            a.execute("ROLLBACK TO first", ()).await.unwrap();
+            a.execute("RELEASE first", ()).await.unwrap();
+            execute(&a, SQL, libsql::params![1, "first"]).await.unwrap();
+            execute(&a, SQL, libsql::params![2, None::<String>]).await.unwrap();
+            execute(&b, SQL, libsql::params![1, "other"]).await.unwrap();
+            assert_eq!(PREPARED.with(|c| c.entries.borrow().len()), 1);
+        }).await;
+        for (conn, answer) in [(&*a, "first"), (&*b, "other")] {
+            let mut rows = conn.query("SELECT v FROM test_bind WHERE k=1", ()).await.unwrap();
+            assert_eq!(rows.next().await.unwrap().unwrap().get::<String>(0).unwrap(), answer);
+        }
+        let mut rows = a.query("SELECT v IS NULL FROM test_bind WHERE k=2", ()).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 1);
+    }
 
     #[tokio::test]
     async fn source_index_tracks_backfill_update_rollback_and_removal() {

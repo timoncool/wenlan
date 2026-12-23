@@ -209,7 +209,7 @@ async fn append_on(
         head.revision,
         bundle.digest
     ));
-    conn.execute(
+    super::project_writes::execute(conn,
         "INSERT INTO app_metadata(key,value) VALUES(?1,?2)",
         libsql::params![
             format!("{}{}", prefix(page), bundle.id),

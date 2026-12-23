@@ -1215,13 +1215,24 @@ async fn prepare_queued_documents(
     // graph writes still hold the native Space lock.
     use futures::StreamExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let width = if std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1") {
+    let project = std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1");
+    let workers = if project {
         std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
     } else {
         1
     };
+    // A page crosses ~7 asynchronous write stages. Keep a full group
+    // ready per stage, not one CPU-sized group split across all stages.
+    // Only use deep pipelining for the dedicated, verified projection.
+    let width = if project && workers > 1 && paths.first().is_some_and(|p| {
+        std::path::Path::new(p).parent().is_some_and(|d|
+            d.file_name().is_some_and(|name| name=="knowledge") &&
+            d.parent().is_some_and(|dir| dir.join("knowledge-map.json").is_file()))
+    }) {
+        workers.saturating_mul(7).min(paths.len()).max(workers)
+    } else { workers };
     let started = Arc::new(AtomicUsize::new(0));
     let count = started.clone();
     let knowledge = Arc::new(knowledge_path);
@@ -1230,7 +1241,7 @@ async fn prepare_queued_documents(
     let claim_db = db.clone();
     let claim_source = source_id.to_owned();
     let import: futures::future::BoxFuture<'static, ()> = Box::pin(futures::stream::iter(paths.to_vec())
-        .chunks(width)
+        .chunks(workers)
         .take_while(move |_| std::future::ready(tokio::time::Instant::now() < deadline))
         .then(move |batch| {
             let db = claim_db.clone();

@@ -20331,8 +20331,7 @@ impl MemoryDB {
         // reconciles to a cross-space typed row is rejected here just as the
         // AFTER INSERT fence rejects it on first write (an earlier version only
         // fenced INSERTs, letting a stale-space reactivation slip through).
-        let affected = conn
-            .execute(
+        let affected = project_writes::execute(conn,
             "INSERT INTO edges (edge_id, src_id, src_kind, dst_id, dst_kind, edge_type, lineage, grounded, root_id, space, weight, payload, provenance, operation_id, created_at, superseded_by, valid_until, semantic_type)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, ?8, NULL,
                      CASE WHEN ?12 IS NULL AND ?14 IS NULL THEN NULL
@@ -53924,7 +53923,7 @@ impl MemoryDB {
         } else {
             Some(memory_ids.join(","))
         };
-        conn.execute(
+        project_writes::execute(conn,
             "INSERT INTO agent_activity (timestamp, agent_name, action, memory_ids, query, detail)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             libsql::params![
@@ -56032,7 +56031,7 @@ impl MemoryDB {
                 ).await
             }
             None => {
-                conn.execute(
+                project_writes::execute(conn,
                     "INSERT INTO pages (id, title, summary, content, entity_id, space, source_memory_ids, version, status, created_at, last_compiled, last_modified, creation_kind, review_status, workspace, citations, kind, incarnation)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 'active', ?8, ?8, ?8, ?9, ?10, ?11, ?12, ?13, lower(hex(randomblob(16))))",
                     libsql::params![id, title, summary, content, entity_id, space, source_ids_json, now, creation_kind, review_status, workspace, citations_json, kind],
@@ -56077,8 +56076,7 @@ impl MemoryDB {
         let birth_label = create_label(creation_kind, basis_actor).into_owned();
         let birth_actor: Option<String> =
             (birth_label == "agent_create").then(|| basis_actor.to_string());
-        if let Err(e) = conn
-            .execute(
+        if let Err(e) = project_writes::execute(conn,
                 "INSERT OR IGNORE INTO page_history \
                    (page_id, version, title, content, source_memory_ids, edited_by, created_at) \
                  SELECT id, version, title, content, source_memory_ids, ?3, ?2 \
@@ -60622,14 +60620,14 @@ impl MemoryDB {
         // invalidated and a link that survives round-trips back to
         // active within this same transaction.
         let now = chrono::Utc::now().timestamp();
-        conn.execute(
+        project_writes::execute(conn,
             "UPDATE edges SET valid_until = ?2, superseded_by = NULL \
              WHERE edge_type = 'links' AND src_id = ?1 AND valid_until IS NULL",
             libsql::params![source_page_id, now],
         )
         .await?;
 
-        conn.execute(
+        project_writes::execute(conn,
             "DELETE FROM page_links WHERE source_page_id = ?1",
             libsql::params![source_page_id],
         )
@@ -60645,7 +60643,7 @@ impl MemoryDB {
                 // page_links keeps writing unresolved wikilinks only. A
                 // resolved link's row stops here; the edge minted below
                 // is its sole canonical representation going forward.
-                conn.execute(
+                project_writes::execute(conn,
                     "INSERT INTO page_links (source_page_id, target_page_id, label_key, label) \
                      VALUES (?1, NULL, ?2, ?3)",
                     libsql::params![source_page_id, label_key.clone(), link.label.clone()],
@@ -64884,8 +64882,7 @@ impl MemoryDB {
         error_detail: Option<&str>,
     ) -> Result<(), WenlanError> {
         let now = chrono::Utc::now().timestamp();
-        let affected = conn
-            .execute(
+        let affected = project_writes::execute(conn,
                 "UPDATE document_enrichment_queue
                  SET status = ?5, next_retry_at = NULL,
                      error_detail = ?6, updated_at = ?3
@@ -64911,7 +64908,7 @@ impl MemoryDB {
         // Keep this transaction-scoped receipt aligned with
         // `db/source_sync.rs::upsert_sync_state`; calling that public method
         // here would re-lock `MemoryDB::conn` and break queue/receipt atomicity.
-        conn.execute(
+        project_writes::execute(conn,
             "INSERT INTO source_sync_state
                 (source_id, file_path, mtime_ns, content_hash, last_synced_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
