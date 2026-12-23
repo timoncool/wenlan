@@ -170,6 +170,13 @@ fn chain(
 ) -> Result<(Vec<V>, Vec<Task>, usize)> {
     let parent: V = read(&lane.join("input"))?;
     let end = bounds(&parent, digest, first, src.len())?;
+    if lane.join("transport-hold").try_exists()? {
+        ensure!(
+            rows.is_empty() && !lane.join("repair").try_exists()?,
+            "unexpected transport overlap"
+        );
+        return Ok((vec![], vec![], 0));
+    }
     let mut tasks = vec![];
     let mut exhausted = 0;
     let base = lane.join("repair");
@@ -248,6 +255,9 @@ fn chain(
                     break;
                 }
                 let v = inspect(&dir, digest, pos, src)?;
+                if dir.join("transport-hold").try_exists()? {
+                    break;
+                }
                 out = read(&dir.join("response"))?;
                 index = 0;
                 v

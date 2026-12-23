@@ -194,6 +194,13 @@ fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Vec<V>>
     );
     let source = &src[first..end];
     preflight(source, &r["body"])?;
+    if wave::quarantine(lane, &r, &receipt)? {
+        return Ok(vec![]);
+    }
+    ensure!(
+        !lane.join("transport-hold").try_exists()?,
+        "conflicting transport evidence"
+    );
     let parsed: V = serde_json::from_slice(&raw)?;
     let path = lane.join("provider-hold");
     if wave::refused(
@@ -523,6 +530,32 @@ pub(super) async fn pump(
         }
     }
     drain.await
+}
+#[test]
+fn gateway_failure_with_non_json_body_never_grants_a_retry() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let lane = tmp.path();
+    let src = [json!({"id":"a","start":0,"kind":"code","text":"const A = 12;"})];
+    let digest = sha("packet");
+    let body = request("Example", &src)?;
+    let m = json!({"digest":digest,"first":1,"end":1,"packet_parts":1,"body_sha":sha(body.to_string())});
+    let r = json!({"work_id":work_id(&m),"metadata":m,"body":body});
+    save(&lane.join("input"), &r)?;
+    save(&lane.join("attempt"), &json!({"id":sha("attempt")}))?;
+    let raw = b"gateway error";
+    fs::write(lane.join("response"), raw)?;
+    save(
+        &lane.join("receipt"),
+        &json!({"http":520,"request":sha(r.to_string()),"reply":sha(raw),"attempt":sha("attempt")}),
+    )?;
+    for _ in 0..2 {
+        assert!(inspect(lane, &digest, 0, &src)?.is_empty());
+        assert!(lane.join("transport-hold").is_file());
+    }
+    assert!(!wave::uncertain_http(401));
+    fs::write(lane.join("response"), b"modified")?;
+    assert!(inspect(lane, &digest, 0, &src).is_err());
+    Ok(())
 }
 #[test]
 fn blocked_output_is_terminal_but_invalid_response_is_not_a_wildcard() {

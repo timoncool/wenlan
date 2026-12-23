@@ -164,6 +164,13 @@ pub(super) fn read_member(
             && proof["attempt"] == hash_id(&attempt["id"])?,
         "invalid shared receipt"
     );
+    if wave::quarantine(&path, &g, &proof)? {
+        ensure!(
+            !dir.join("group-review").try_exists()?,
+            "changed group transport"
+        );
+        return Ok(None);
+    }
     let raw: V = serde_json::from_slice(&bytes)?;
     let refused = wave::refused(proof["http"].as_u64().context("missing HTTP status")?, &raw);
     ensure!(
@@ -241,6 +248,9 @@ pub(super) async fn dispatch(
         )?;
     }
     wave::fetch(client, &path, &r).await?;
+    if path.join("transport-hold").try_exists()? {
+        return Ok(0);
+    }
     let mut n = 0;
     for t in &group {
         let (rows, _, _) = read_member(&t.dir, &t.input, src, t.pos)?.context("missing receipt")?;

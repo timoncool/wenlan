@@ -125,6 +125,42 @@ pub(super) fn refused(http: u64, raw: &V) -> bool {
             && raw["error"]["message"] == "Request blocked.")
 }
 
+// A gateway may have lost a successful provider reply. Never classify
+// these as validation failures: they cannot authorize another payment.
+pub(super) fn uncertain_http(status: u64) -> bool {
+    (500..600).contains(&status) || status == 408
+}
+
+pub(super) fn quarantine(lane: &Path, req: &V, proof: &V) -> Result<bool> {
+    if !uncertain_http(proof["http"].as_u64().context("HTTP status")?) {
+        return Ok(false);
+    }
+    for name in [
+        "review",
+        "review.v2",
+        "review.v3",
+        "by-source.v1",
+        "incomplete",
+        "provider-hold",
+        "format-hold",
+        "local-hold",
+        "repair",
+    ] {
+        ensure!(
+            !lane.join(name).try_exists()?,
+            "ambiguous transport contradicts reviewed output"
+        );
+    }
+    let hold = json!({"status":"payment_unknown","http":proof["http"],"attempt":proof["attempt"],"reply":proof["reply"],"work_id":req["work_id"]});
+    let file = lane.join("transport-hold");
+    if file.try_exists()? {
+        ensure!(read::<V>(&file)? == hold, "changed transport evidence");
+    } else {
+        save(&file, &hold)?;
+        eprintln!("{hold}");
+    }
+    Ok(true)
+}
 pub(super) async fn fetch(client: &reqwest::Client, lane: &Path, r: &V) -> Result<()> {
     let m = &r["metadata"];
     let attempt = sha(format!("{}:{:?}", m, std::time::SystemTime::now()));
@@ -169,6 +205,10 @@ pub(super) async fn fetch(client: &reqwest::Client, lane: &Path, r: &V) -> Resul
         &lane.join("receipt"),
         &json!({"request":sha(r.to_string()),"reply":sha(&raw),"attempt":attempt,"http":status,"server_id":server,"ms":ms,"limits":limits}),
     )?;
+    if r.get("work_id").is_some() && uncertain_http(status.into()) {
+        quarantine(lane, r, &read(&lane.join("receipt"))?)?;
+        return Ok(());
+    }
     if status == 400 && r.get("work_id").is_some() {
         let parsed = serde_json::from_slice(&raw)?;
         if refused(status.into(), &parsed) {
