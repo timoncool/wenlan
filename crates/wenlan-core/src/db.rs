@@ -86,6 +86,7 @@ pub(crate) mod rebuild_writes;
 pub use page_restore::{restore_refusal_message, RestorePageError};
 pub use page_space_move::{set_page_space_refusal_message, SetPageSpaceError};
 mod page_summary_backfill;
+mod page_embedding_backfill;
 mod presence_review;
 mod quick_capture_repair;
 pub(crate) mod relation_write;
@@ -61537,84 +61538,6 @@ impl MemoryDB {
             c.relevance_score = *score_map.get(&c.id).unwrap_or(&0.0);
         }
         Ok(final_results)
-    }
-
-    /// Backfill embeddings for pages with NULL embedding column.
-    ///
-    /// Called by migration 42, and by the daemon once an embedding model that
-    /// was missing at open has loaded. Embeds the same text as `insert_page`
-    /// and never replaces a vector a concurrent write already stored.
-    pub async fn backfill_page_embeddings(&self) -> Result<usize, WenlanError> {
-        let needs_embed: Vec<(String, String)> = {
-            let conn = self.conn.lock().await;
-            let mut rows = conn
-                .query(
-                    "SELECT id, title, summary, content FROM pages \
-                     WHERE embedding IS NULL AND status != 'draft'",
-                    (),
-                )
-                .await
-                .map_err(|e| WenlanError::VectorDb(format!("backfill pages fetch: {e}")))?;
-
-            let mut out = Vec::new();
-            while let Some(row) = rows
-                .next()
-                .await
-                .map_err(|e| WenlanError::VectorDb(format!("backfill_pages row scan: {e}")))?
-            {
-                let id: String = row.get(0).unwrap_or_default();
-                let title: String = row.get(1).unwrap_or_default();
-                let summary: Option<String> = row.get::<String>(2).ok();
-                let content: String = row.get(3).unwrap_or_default();
-                let embed_text = crate::pages::page_embedding_text(
-                    &title,
-                    summary.as_deref().filter(|summary| !summary.is_empty()),
-                    &content,
-                );
-                out.push((id, embed_text));
-            }
-            out
-        }; // conn lock dropped
-
-        if needs_embed.is_empty() {
-            return Ok(0);
-        }
-
-        let texts: Vec<String> = needs_embed.iter().map(|(_, t)| t.clone()).collect();
-        let embeddings = self.generate_embeddings(&texts)?;
-
-        let conn = self.conn.lock().await;
-        conn.execute("BEGIN", ())
-            .await
-            .map_err(|e| WenlanError::VectorDb(format!("backfill begin: {e}")))?;
-
-        let mut count = 0usize;
-        for ((id, _), emb) in needs_embed.iter().zip(embeddings.iter()) {
-            let emb_sql = Self::vec_to_sql(emb);
-            if conn
-                .execute(
-                    "UPDATE pages SET embedding = vector32(?1) \
-                     WHERE id = ?2 AND status != 'draft' AND embedding IS NULL",
-                    libsql::params![emb_sql, id.clone()],
-                )
-                .await
-                .is_ok()
-            {
-                count += 1;
-            }
-        }
-
-        // The per-row UPDATE above swallows its own error, so COMMIT is the only
-        // fallible step inside this transaction — but a failing COMMIT still
-        // leaves the shared connection mid-transaction, so it needs the ROLLBACK
-        // path too (mirrors `fold_relation_type`).
-        match conn.execute("COMMIT", ()).await {
-            Ok(_) => Ok(count),
-            Err(e) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                Err(WenlanError::VectorDb(format!("backfill commit: {e}")))
-            }
-        }
     }
 
     /// Parse a row into a Page. Column order must match the SELECT used in page queries.
