@@ -457,7 +457,9 @@ pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
                 validate_packet(root, packet, job, &answers, &errors)?;
                 job.ended = batch["completed_at"]
                     .as_i64()
-                    .or_else(|| batch["failed_at"].as_i64());
+                    .or_else(|| batch["failed_at"].as_i64())
+                    .or_else(|| batch["cancelled_at"].as_i64())
+                    .or_else(|| batch["expired_at"].as_i64());
                 job.phase = if status == "completed"
                     && job.failed == 0
                     && job.skipped == 0

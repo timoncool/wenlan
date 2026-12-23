@@ -6,6 +6,69 @@ fn add(c: &mut Counts, key: &str, n: usize) {
     *c.entry(key.into()).or_default() += n;
 }
 
+// Public text-only GPT-6 Luna Batch tariffs checked on 2026-12-23:
+// https://developers.openai.com/api/docs/pricing . Integer nano-USD, not
+// invoices. Never bill reasoning twice or equate missing usage with zero.
+fn meter(c: &mut Counts, body: &V) -> Result<V> {
+    let usage = &body["usage"];
+    let (Some(input), Some(output)) = (
+        usage["input_tokens"].as_u64(),
+        usage["output_tokens"].as_u64(),
+    ) else {
+        add(c, "requests_without_usage", 1);
+        return Ok(V::Null);
+    };
+    let cache = usage["input_tokens_details"]["cached_tokens"].as_u64();
+    let reasoning = usage["output_tokens_details"]["reasoning_tokens"].as_u64();
+    ensure!(
+        cache.unwrap_or(0) <= input && reasoning.unwrap_or(0) <= output,
+        "inconsistent token breakdown"
+    );
+    let n = usize::try_from(input)?;
+    let out = usize::try_from(output)?;
+    add(c, "metered_requests", 1);
+    add(c, "input_tokens", n);
+    add(c, "output_tokens", out);
+    add(
+        c,
+        "known_cached_input_tokens",
+        usize::try_from(cache.unwrap_or(0))?,
+    );
+    add(
+        c,
+        "known_reasoning_tokens",
+        usize::try_from(reasoning.unwrap_or(0))?,
+    );
+    let mut entry = json!({"input":input,"output":output,"cached":cache,"reasoning":reasoning});
+    if contract::MODEL != "gpt-6-luna"
+        || body["model"]
+            .as_str()
+            .is_none_or(|name| name != contract::MODEL && !name.starts_with("gpt-6-luna-"))
+    {
+        add(c, "unpriced_requests", 1);
+        return Ok(entry);
+    }
+    if cache.is_none() {
+        add(c, "unknown_cache_requests", 1);
+    }
+    let (normal, hit, generated) = if input > 272_000 {
+        (100, 10, 375)
+    } else {
+        (50, 5, 250)
+    };
+    let price = |cached: u64| -> Result<usize> {
+        Ok(usize::try_from(
+            (input - cached) as u128 * normal + cached as u128 * hit + output as u128 * generated,
+        )?)
+    };
+    let min = price(cache.unwrap_or(input))?;
+    let max = price(cache.unwrap_or(0))?;
+    add(c, "estimated_nano_usd_min", min);
+    add(c, "estimated_nano_usd_max", max);
+    entry["estimated_nano_usd"] = json!([min, max]);
+    Ok(entry)
+}
+
 fn align(src: &[V], item: &mut V) -> Result<Vec<V>> {
     let mut fixed = vec![];
     for ev in item["evidence"].as_array_mut().context("evidence")? {
@@ -174,6 +237,10 @@ fn packet(root: &Path, p: &Packet, job: &V) -> Result<Counts> {
         let v: V = serde_json::from_slice(line)?;
         let src: Vec<V> = serde_json::from_str(v["body"]["input"].as_str().context("source")?)?;
         let data = seen.remove(&r.key);
+        let metered = meter(
+            &mut totals,
+            &data.as_ref().unwrap_or(&V::Null)["response"]["body"],
+        )?;
         let mut report = match data
             .as_ref()
             .context("missing result")
@@ -188,6 +255,8 @@ fn packet(root: &Path, p: &Packet, job: &V) -> Result<Counts> {
             }
         };
         report["id"] = json!(r.key);
+        report["usage"] = metered;
+        report["estimated_input_tokens"] = json!(r.tokens);
         reports.push(report);
     }
     ensure!(
@@ -195,9 +264,21 @@ fn packet(root: &Path, p: &Packet, job: &V) -> Result<Counts> {
         "extraneous or missing row"
     );
     add(&mut totals, "requests", reports.len());
+    let seconds = job["ended"]
+        .as_i64()
+        .zip(job["created"].as_i64())
+        .and_then(|(b, a)| b.checked_sub(a))
+        .filter(|n| *n >= 0);
+    ensure!(
+        job["input"] == totals.get("input_tokens").copied().unwrap_or(0)
+            && job["output"] == totals.get("output_tokens").copied().unwrap_or(0),
+        "downloaded usage does not reconcile with the queue"
+    );
     save(
         &root.join(format!("{}.review.json", p.digest)),
-        &json!({"packet":p.digest,"files":hashes,"totals":totals,"reports":reports}),
+        &json!({"packet":p.digest,"files":hashes,"totals":totals,"reports":reports,
+            "elapsed_seconds":seconds,"provider_status":job["provider_status"],
+            "tariff":"gpt-6-luna batch text 2026-12-23"}),
     )?;
     Ok(totals)
 }
@@ -227,6 +308,31 @@ pub fn review(root: &Path) -> Result<V> {
         }
     }
     Ok(json!({"completed_packets":finished.len(),"diagnostic":all}))
+}
+#[test]
+fn usage_is_separate_from_quality_and_missing_is_unknown() -> Result<()> {
+    let mut c = Counts::new();
+    let mut b = json!({"model":"gpt-6-luna","usage":{"input_tokens":1000,"output_tokens":200,
+        "input_tokens_details":{"cached_tokens":400},"output_tokens_details":{"reasoning_tokens":30}}});
+    assert_eq!(
+        meter(&mut c, &b)?["estimated_nano_usd"],
+        json!([82000, 82000])
+    );
+    b["usage"]["input_tokens_details"] = V::Null;
+    assert_eq!(
+        meter(&mut c, &b)?["estimated_nano_usd"],
+        json!([55000, 100000])
+    );
+    b["usage"]["input_tokens"] = json!(272001);
+    assert_eq!(
+        meter(&mut c, &b)?["estimated_nano_usd"],
+        json!([2795010, 27275100])
+    );
+    assert_eq!(meter(&mut c, &V::Null)?, V::Null);
+    assert_eq!(c["requests_without_usage"], 1);
+    b["usage"]["output_tokens"] = json!(25);
+    assert!(meter(&mut c, &b).is_err());
+    Ok(())
 }
 #[test]
 fn exact_reattribution_only_and_independent_edges() -> Result<()> {

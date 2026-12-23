@@ -95,6 +95,15 @@ Codex approval mirrors are not conversation sources.
    retains the raw output and checked results; it is not an automatic retry.
    The claim checker verifies structural evidence, not entailment. Check
    meaning independently. Use actual input and output usage for cost.
+   Each review now reconciles usage with the saved queue, including
+   chargeable answers rejected on quality grounds. It records provider
+   elapsed seconds, cached input and reasoning (already in output).
+   The text-only estimate uses the [Batch tariff](https://developers.openai.com/api/docs/pricing)
+   at the date in the receipt. Divide `estimated_nano_usd_min` and
+   `estimated_nano_usd_max` by 1,000,000,000 to obtain dollar estimates.
+   Missing cache details widen the range. Rows without usage or a known
+   model are reported separately and have no estimated price. This is
+   not a billing statement.
    **review** runs offline against the saved results. It produces one
    private .review.json per returned packet, retaining item/edge indices,
    unresolved part numbers and hashes. An exact quotation attributed to
