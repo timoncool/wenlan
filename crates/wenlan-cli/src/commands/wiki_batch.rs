@@ -64,6 +64,9 @@ enum Action {
         /// Hash of the previous checked receipt after inspection.
         #[arg(long)]
         after: Option<String>,
+        /// Correct the previous response using the exact same source interval.
+        #[arg(long, requires = "after")]
+        retry: bool,
         #[arg(long, default_value_t = 3072)]
         group_tokens: usize,
     },
@@ -152,6 +155,7 @@ pub async fn run(args: Batch) -> Result<()> {
             key_file,
             send,
             after,
+            retry,
             group_tokens,
         } => {
             project_batch::respond(
@@ -160,6 +164,7 @@ pub async fn run(args: Batch) -> Result<()> {
                 key_file.as_deref(),
                 send.as_deref(),
                 after.as_deref(),
+                retry,
                 group_tokens,
             )
             .await?

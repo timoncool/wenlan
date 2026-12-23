@@ -8,6 +8,10 @@ const PROMPT: &str = r#"Извлеки знания по-русски. Вход 
 fn slot(i: usize) -> String {
     format!("p{:04}", i + 1)
 }
+fn russian(s: &str) -> bool {
+    s.chars().any(|c| matches!(c,'а'..='я'|'А'..='Я'|'Ё'|'ё'))
+}
+const LANGUAGE:&str="ВАЖНО: независимо от языка исходника все topic, claim_ru и reason напиши по-русски. Переводи смысл японских, китайских и корейских текстов на русский, оставляй оригинальные только имена, идентификаторы и примеры. Для форм и шаблонов issue всегда state=observed, не report и не implemented. Приводи обязательность только при явном required, не додумывай. Не пропускай условия даже если соседние фрагменты похожи. Не придумывай чисел, перечисляй только числа из выбранных строк.";
 fn request(project: &str, src: &[V]) -> Result<V> {
     ensure!(
         !src.is_empty() && src.len() <= 1000,
@@ -32,11 +36,13 @@ fn request(project: &str, src: &[V]) -> Result<V> {
     }
     let mut fields = contract::schema()["properties"]["items"]["items"]["properties"].clone();
     fields.as_object_mut().unwrap().remove("evidence");
+    fields.as_object_mut().unwrap().remove("claim");
+    fields["claim_ru"] = json!({"type":"string","pattern":"[А-Яа-яЁё]"});
     fields["lines"] = list(json!({"type":"integer"}));
     let mut schema = object(keys);
     schema["$defs"] = json!({"result": object(json!({"items":list(object(fields)), "reason":{"type":"string"}}))});
     Ok(
-        json!({"model":contract::MODEL,"store":false,"instructions":format!("{PROMPT}\nПроект: {project}"),
+        json!({"model":contract::MODEL,"store":false,"instructions":format!("{PROMPT}\nПроект: {project}\n{LANGUAGE}"),
         "reasoning":{"effort":"none"},"input":inputs.to_string(),
         "text":{"format":{"type":"json_schema","name":"source_knowledge","strict":true,"schema":schema}}}),
     )
@@ -107,6 +113,13 @@ fn evaluate(src: &[V], raw: &V) -> Result<V> {
         }
         for (j, x) in rows.iter().enumerate() {
             let mut fact = x.clone();
+            if let Some(c) = fact.as_object_mut().context("claim")?.remove("claim_ru") {
+                fact["claim"] = c;
+            }
+            if !fact["claim"].as_str().is_some_and(russian) {
+                failures.push(json!({"part":i+1,"item":j,"reason":"missing Russian text"}));
+                continue;
+            }
             let mut proof = vec![];
             let mut ids = BTreeMap::new();
             for y in x["lines"].as_array().context("line evidence")? {
@@ -154,6 +167,7 @@ pub async fn respond(
     key: Option<&Path>,
     send: Option<&str>,
     after: Option<&str>,
+    retry: bool,
     budget: usize,
 ) -> Result<V> {
     ensure!(
@@ -203,7 +217,8 @@ pub async fn respond(
         }
         Ok(())
     })?;
-    let first = cursor["packets"][&p.digest].as_u64().unwrap_or(0) as usize;
+    let mut first = cursor["packets"][&p.digest].as_u64().unwrap_or(0) as usize;
+    let mut replace_end = None;
     let last = cursor["last"].as_str();
     if let Some(h) = last {
         ensure!(
@@ -220,8 +235,31 @@ pub async fn respond(
                 json!({"awaiting_inspection":h,"summary":read::<V>(&path)?["summary"],"sent":0}),
             );
         }
+        let prior: V = read(&path)?;
+        if retry {
+            let prev = &prior["metadata"];
+            ensure!(
+                prev["digest"] == p.digest && prev["end"] == first,
+                "cannot replay a different packet"
+            );
+            replace_end = Some(first);
+            first = prev["first"]
+                .as_u64()
+                .and_then(|n| n.checked_sub(1))
+                .context("bad previous start")? as usize;
+        } else {
+            ensure!(
+                prior["summary"]["clean"] == true
+                    && prior["knowledge"]["items"]
+                        .as_array()
+                        .is_some_and(|items| items
+                            .iter()
+                            .all(|item| item["claim"].as_str().is_some_and(russian))),
+                "unresolved findings; repair before continuing"
+            );
+        }
     } else {
-        ensure!(after.is_none(), "no previous receipt")
+        ensure!(after.is_none() && !retry, "no previous receipt")
     }
     if first == parts.len() {
         return Ok(json!({"finished_transport":true,"packet":ordinal,"parts":first,"sent":0}));
@@ -239,12 +277,20 @@ pub async fn respond(
         used += count;
         end += 1;
     }
+    if let Some(stop) = replace_end {
+        ensure!(stop > first && stop <= parts.len(), "bad retry range");
+        end = stop;
+    }
     let source = &parts[first..end];
     let body = request(&m.project, source)?;
     preflight(source, &body)?;
     let token_count = plan::tokens(&body.to_string());
     let meta = json!({"packet":ordinal,"digest":p.digest,"source_positions":ids[first..end],"first":first+1,"end":end,
         "packet_parts":parts.len(),"request_tokens_estimate":token_count,"after":last,"body_sha":sha(body.to_string())});
+    let mut meta = meta;
+    if retry {
+        meta["replaces"] = json!(last);
+    }
     let id = sha(meta.to_string());
     let prepared = dir.join(format!("{id}.request"));
     let pending = dir.join("pending.json");
@@ -323,7 +369,7 @@ fn direct_source_slot_integrity() -> Result<()> {
     preflight(src, &body)?;
     body["text"]["format"]["schema"]["required"] = json!(["p0001"]);
     assert!(preflight(src, &body).is_err());
-    let x = json!({"claim":"X = 32","state":"implemented","topic":"X","edges":[],"lines":[1]});
+    let x = json!({"claim_ru":"Значение X = 32","state":"implemented","topic":"X","edges":[],"lines":[1]});
     let v = json!({"p0001":{"items":[x],"reason":""},"p0002":{"items":[x],"reason":""}});
     let result = |x: V| json!({"status":"completed","output":[{"type":"message","status":"completed","content":[{"type":"output_text","text":x.to_string()}]}],"usage":{"input_tokens":1,"output_tokens":1}});
     let check = evaluate(src, &result(v.clone()))?;
