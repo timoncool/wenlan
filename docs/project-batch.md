@@ -57,7 +57,12 @@ and ungrounded line ranges), not from model instructions or self-grades.
 The model receives the complete original text of those sources only.
 Short corrections can share a request. Each member is bound to its own
 source, position, parent, pass and request hash. Recheck all returned
-members separately, including on a cold replay. There is no fourth pass.
+members separately, including on a cold replay. There is no automatic fourth pass.
+For an authorized additional attempt, `correct --manual-retry` selects only
+eligible sources that exhausted all three passes. It waits for the owner
+of that packet without taking an HTTP slot. Inspect `awaiting_automatic`
+for sources whose earlier passes are still pending. Replaying this command
+does not give a fifth attempt to a source with a fourth-pass receipt.
 An unsafe source, refusal, filter stop, transport uncertainty, modified
 receipt or missing delivery proof does not grant a paid retry.
 
@@ -75,6 +80,30 @@ The primary reviews remain immutable. The child receipts are under
 `repair/<source-position>/<pass>` in the primary lane. Shared replies
 are stored once under `direct/corrections/groups/<id>`. Do not count a
 shared charge per member or add parent and child source counts twice.
+
+### Replaying a local projection after an interrupted publication
+
+Build the CLI on its own (`cargo build --release -p wenlan --bin wenlan`).
+Build `-p wenlan-server --bin wenlan-server` in a separate invocation.
+The server enables serde_json's preserve_order feature. Unifying those
+features in one build changes the bytes used by legacy CLI receipt hashes.
+If a replay reports a changed verification, check the build first; do not
+edit the stored hashes, waive the mismatch or resubmit the paid requests.
+
+`wenlan repo responses --workspace <private-folder> preview` materializes
+the local OKF files from checked responses without requesting new ones.
+The published generation is the manifest, not the number of Markdown files.
+The writer compares the complete sorted set of concept IDs before publishing.
+The normal text size limit is unchanged for general inputs. Larger native
+OKF pages must match their project identity and byte digest, including on read.
+
+If a previous writer was interrupted between replacing files and publishing
+the manifest, use `WENLAN_RECOVER_PROJECTION=1` for that full local replay
+only. Recovery must reproduce the earlier page byte for byte using a subset
+of the verified claims and their edges. It keeps the exact previous bytes in
+`interrupted-projections/` outside the indexed tree. Independent edits still
+stop publication. A manifest wait is not a completed page: the importer may
+advance unrelated work while waiting, then reconciles against the new map.
 
 The legacy Batch transport below is separate. Never schedule a Batch for
 material that already belongs to a regular stream.
