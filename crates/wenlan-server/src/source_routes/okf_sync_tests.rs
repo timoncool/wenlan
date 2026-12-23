@@ -264,6 +264,63 @@ async fn unpublished_generation_cannot_starve_the_next_verified_page() {
 }
 
 #[tokio::test]
+async fn project_refill_rechecks_hashes_and_never_declares_completion_from_cache() {
+    let _lock = data_dir_lock().await;
+    let _env = DataDirGuard::new();
+    let pages = tempfile::tempdir().unwrap();
+    let bundle = tempfile::tempdir().unwrap();
+    let root = bundle.path().join("knowledge");
+    let mut hashes = std::collections::HashMap::new();
+    for name in ["entity-a", "entity-b", "entity-c", "entity-d"] {
+        let text = concept(name, "wenlan_batch: {version: 1}\n", "");
+        write(&root, &format!("{name}.md"), &text);
+        hashes.insert(name, super::content_hash_bytes(text.as_bytes()));
+    }
+    let manifest = bundle.path().join("knowledge-map.json");
+    let original = serde_json::to_vec(&hashes).unwrap();
+    std::fs::write(&manifest, &original).unwrap();
+    let source = register_okf_source(&root, None, pages.path());
+    let config = wenlan_core::config::load_config();
+    let (db, _db_dir) = new_test_db().await;
+    let scan = || super::sync_okf_mode(db.clone(), &source, &config, 1, true);
+    let drain = |file: String| {
+        let db = db.clone();
+        async move { db.dequeue_document(SOURCE_ID, &file).await.unwrap(); }
+    };
+    for mode in ["manifest", "bytes", "complete"] {
+        let first = scan().await.unwrap();
+        assert_eq!(first.stats.waiting_files, Some(3));
+        let current = loaded_source();
+        let next = |s: Source| {
+            let db = db.clone();
+            async move { super::project_refill::resume(&db, &s, 1).await.unwrap() }
+        };
+        drain(first.queued_paths[0].clone()).await;
+        if mode == "manifest" {
+            std::fs::write(&manifest, b"{}").unwrap();
+            assert!(next(current).await.is_none());
+            std::fs::write(&manifest, &original).unwrap();
+        } else if mode == "bytes" {
+            let f = root.join("entity-b.md");
+            let prior = std::fs::read(&f).unwrap();
+            std::fs::write(&f, b"changed").unwrap();
+            assert!(next(current).await.is_none());
+            std::fs::write(f, prior).unwrap();
+        } else {
+            for (id, n) in [("entity-b.md", 2), ("entity-c.md", 1)] {
+                let step = next(loaded_source()).await.expect("resume verified inventory");
+                assert_eq!(step.stats.waiting_files, Some(n));
+                assert_eq!(step.newly_queued, 1);
+                assert!(step.queued_paths[0].ends_with(id));
+                drain(step.queued_paths[0].clone()).await;
+            }
+            assert!(next(loaded_source()).await.is_none(), "final window requires full scan");
+        }
+        assert_eq!(db.count_unprepared_documents_for_source(SOURCE_ID).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
 async fn waiting_for_a_manifest_does_not_suspend_ready_documents() {
     let _lock = data_dir_lock().await;
     let _env = DataDirGuard::new();

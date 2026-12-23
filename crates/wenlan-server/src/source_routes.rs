@@ -1353,6 +1353,7 @@ pub async fn handle_sync_source(
         // admitted work instead of walking every OKF file on every time slice.
         // A drained or stalled queue MUST go through a fresh inventory before
         // completion. Only the verified local projection can use this path.
+        let mut continuation = None;
         if source.source_type == SourceType::Okf
             && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
             && source.waiting_files > 0
@@ -1398,8 +1399,16 @@ pub async fn handle_sync_source(
                     }
                 }
             }
+            if live_space {
+                continuation = okf_sync::project_refill::resume(
+                    &db, &source, okf_sync::OKF_BATCH_LIMIT,
+                ).await?;
+            }
         }
-        let mut outcome = sync_directory_source(db.clone(), &source, &config).await?;
+        let mut outcome = match continuation {
+            Some(next) => next,
+            None => sync_directory_source(db.clone(), &source, &config).await?,
+        };
         if source.source_type == SourceType::Okf
             && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
         {

@@ -39,6 +39,9 @@ use crate::error::ServerError;
 /// The most concept files one sync hands to the document queue.
 pub(crate) const OKF_BATCH_LIMIT: usize = 1_000;
 
+#[path = "project_refill.rs"]
+pub(super) mod project_refill;
+
 enum BundleScan {
     Unavailable,
     WenlanExport,
@@ -86,6 +89,9 @@ pub(super) async fn sync_okf_mode(
     // deletes nothing. A root that became a Wenlan export, or a stored Space
     // that no longer exists, blocks the sync the same way until fixed.
     let scan_root = root.clone();
+    let stamp = if batch_only {
+        std::fs::metadata(&root).and_then(|m| m.modified()).ok()
+    } else { None };
     let scan = tokio::task::spawn_blocking(move || {
         if !directory_root_is_live(&scan_root) || !scan_root.is_dir() {
             BundleScan::Unavailable
@@ -184,15 +190,18 @@ pub(super) async fn sync_okf_mode(
     } else {
         None
     };
-    let receipts = if let Some(path) = manifest {
-        Some(tokio::task::spawn_blocking(move || -> Result<HashMap<String, String>, String> {
+    let (receipts, digest) = if let Some(path) = manifest {
+        let (map, digest) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-            serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+            let map = serde_json::from_slice::<HashMap<String, String>>(&bytes).map_err(|e| e.to_string())?;
+            Ok((map, content_hash_bytes(&bytes)))
         }).await.map_err(|e| ServerError::Internal(e.to_string()))?
-            .map_err(ServerError::Internal)?)
+            .map_err(ServerError::Internal)?;
+        (Some(map), Some(digest))
     } else {
-        None
+        (None, None)
     };
+    let mut inventory = project_refill::Inventory::start(&db, source, stamp, digest, concepts.len());
     let blocked = if receipts.is_some() {
         db.awaiting_project_manifest(&id).await?
     } else { 0 };
@@ -262,6 +271,9 @@ pub(super) async fn sync_okf_mode(
             && !tracked.contains(&file_key)
             && vanished_by_hash.is_empty()
         {
+            if let (Some(cache), Some(hash)) = (inventory.as_mut(), project_receipts.and_then(|map| map.get(concept_id))) {
+                cache.remember(file_key, hash);
+            }
             waiting += 1;
             continue;
         }
@@ -550,6 +562,11 @@ pub(super) async fn sync_okf_mode(
         }),
     )
     .await?;
+    if stats.errors == 0 && stats.paused.is_none() && waiting > batch_limit {
+        if let Some(cache) = inventory {
+            cache.save(waiting);
+        }
+    }
     Ok(DirectorySyncOutcome {
         stats,
         newly_queued,
