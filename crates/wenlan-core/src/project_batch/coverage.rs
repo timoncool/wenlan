@@ -5,6 +5,28 @@ pub(super) fn check(root: &Path, m: &Manifest, entries: &[Entry]) -> Result<()> 
     rebuild(root, m, entries).map(drop)
 }
 pub(super) fn rebuild(root: &Path, m: &Manifest, entries: &[Entry]) -> Result<Vec<Vec<u8>>> {
+    reconstruct(root, m, entries, None)
+}
+
+// Keep the exact same receipt and reconstruction checks for every dependency.
+// This is for derived views only. It is never a substitute for the full audit.
+pub(super) fn selected(root: &Path, m: &Manifest, entries: &[Entry],
+    mut needed: HashSet<usize>) -> Result<Vec<Vec<u8>>> {
+    ensure!(needed.iter().all(|&i| i < entries.len()), "unknown requested source");
+    for i in (0..entries.len()).rev() {
+        if needed.contains(&i) {
+            for &[d, _, _] in &entries[i].recipe {
+                ensure!(d <= i, "forward reference");
+                needed.insert(d);
+            }
+        }
+    }
+    reconstruct(root, m, entries, Some(&needed))
+}
+
+fn reconstruct(root: &Path, m: &Manifest, entries: &[Entry], selected: Option<&HashSet<usize>>)
+    -> Result<Vec<Vec<u8>>> {
+    let wanted = |id: usize| selected.is_none_or(|ids| ids.contains(&id));
     let mut chunks: Vec<Vec<(usize, String)>> = (0..entries.len()).map(|_| vec![]).collect();
     let mut seen = HashSet::new();
     for r in m.packets.iter().flat_map(|p| &p.requests) {
@@ -15,6 +37,7 @@ pub(super) fn rebuild(root: &Path, m: &Manifest, entries: &[Entry]) -> Result<Ve
     let decoded = m
         .packets
         .par_iter()
+        .filter(|p| selected.is_none() || p.requests.iter().flat_map(|r| &r.parts).any(|part| wanted(part.doc)))
         .map(|packet| -> Result<_> {
             let mut segments = vec![];
             provider::visit_inputs(root, packet, |r, parts| {
@@ -33,7 +56,7 @@ pub(super) fn rebuild(root: &Path, m: &Manifest, entries: &[Entry]) -> Result<Ve
                         part.end > part.start && s.len() == part.end - part.start,
                         "wrong part length"
                     );
-                    segments.push((part.doc, part.start, s));
+                    if wanted(part.doc) { segments.push((part.doc, part.start, s)); }
                 }
                 Ok(())
             })?;
@@ -45,6 +68,10 @@ pub(super) fn rebuild(root: &Path, m: &Manifest, entries: &[Entry]) -> Result<Ve
     }
     let mut rebuilt = Vec::<Vec<u8>>::with_capacity(entries.len());
     for (id, (e, mut parts)) in entries.iter().zip(chunks).enumerate() {
+        if !wanted(id) {
+            rebuilt.push(vec![]);
+            continue;
+        }
         if e.decision != "ready" {
             ensure!(
                 parts.is_empty() && e.recipe.is_empty(),

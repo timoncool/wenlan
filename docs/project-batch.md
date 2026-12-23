@@ -535,6 +535,19 @@ does not imply that every passage became a fact: topic links require an
 unambiguous full quote inside a mapped span. These are article identifiers,
 not a claim that an article is already applied, correct, or retrievable.
 
+### Reconstructing form definitions
+
+Live and offline map builds also reconstruct ready GitHub issue forms
+from current and linked code origins. The reader follows the complete
+transitive closure of each exact-reuse recipe and verifies the clean
+document digest. It does not load the potentially changed checkout.
+For supported field schemas, the topic contains the component and form
+name; one cited observation lists the exact labels with and without
+an explicit required flag. This describes the form, not a real report.
+Unsupported fields leave the normal content and paid verdict untouched.
+See form_schema in the build output. Counts are independent of API claims.
+The hook marks observations from draft origins rather than presenting
+them as unqualified evidence.
 ### Checking call evidence without another provider request
 
 ```text

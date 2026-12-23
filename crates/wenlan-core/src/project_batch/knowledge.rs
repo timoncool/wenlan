@@ -1045,6 +1045,66 @@ pub(super) fn direct_packet(
     Ok(None)
 }
 
+#[tokio::test]
+#[ignore = "private held-out question; temporary OKF and DB, no provider"]
+async fn check_live_form_context() -> Result<()> {
+    use crate::db::{MemoryDB, MemoryEmbeddingRecovery};
+    use crate::document_enrichment::{run_document_enrichment_with_profile, OkfSourceProfile};
+    use crate::{chat_check, read_scope::ReadScope};
+    let source = PathBuf::from(std::env::var("WENLAN_TRACE_ROOT")?);
+    let prefix = std::env::var("WENLAN_QA_FORM_PREFIX")?;
+    let suite: Vec<V> = read(Path::new(&std::env::var("WENLAN_QA_FORM_SUITE")?))?;
+    let case = suite.iter().find(|v| v["id"]=="question-ru").context("held-out case")?;
+    let (m, ledger) = active(&source)?;
+    let profile = frozen_profile(&source,&m)?;
+    let labels = plan::label_rules(&profile)?;
+    let entries = BufReader::new(fs::File::open(ledger)?).lines()
+        .map(|s| Ok(serde_json::from_str::<Entry>(&s?)?)).collect::<Result<Vec<_>>>()?;
+    let docs = entries.iter().enumerate().filter_map(|(i,e)| issue_forms::path(e).map(|_|i)).collect();
+    let bytes = coverage::selected(&source,&m,&entries,docs)?;
+    let mut pages = Pages::default();
+    let mut expected = None;
+    let stats = issue_forms::project(&entries,&bytes,&labels,|unit,answer,part| {
+        if unit["id"] == prefix {
+            ensure!(expected.is_none(), "ambiguous source");
+            expected = Some(answer["items"][0]["topic"].as_str().context("topic")?.to_owned());
+        }
+        pages.accept(&[unit],&answer,&[part],&entries)?;
+        Ok(())
+    })?;
+    let expected = expected.context("expected form not present")?;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    pages.write(root,&m.project)?;
+    let db = MemoryDB::new_with_embedding_recovery(&root.join("db"),
+        std::sync::Arc::new(crate::NoopEmitter), MemoryEmbeddingRecovery::Deferred).await?;
+    db.create_space("Forms",None,false).await?;
+    let bundle = root.join("knowledge");
+    let profile = OkfSourceProfile {bundle_root:bundle.clone(),space:Some("Forms".into())};
+    let mut n = 0;
+    for file in fs::read_dir(bundle)? {
+        let path = file?.path();
+        if path.extension().and_then(|s|s.to_str()) != Some("md") {continue;}
+        let file = path.to_string_lossy();
+        db.enqueue_document("forms",&file,Some(&sha(fs::read(&path)?))).await?;
+        let entry = db.claim_fresh_document("forms",&file).await?.context("claim")?;
+        let outcome = run_document_enrichment_with_profile(&db,&entry,Some(&root.join("pages")),
+            None,&crate::prompts::PromptRegistry::default(),Some(&profile)).await;
+        ensure!(outcome.completed && !outcome.paused, "form ingestion failed");
+        n += 1;
+    }
+    let scope = ReadScope::Space("Forms".into());
+    let facts = db.with_project_reader(chat_check::fact_context(&db,case["prompt"].as_str().context("prompt")?,
+        &scope,&HashSet::new(),chat_check::FACT_FLOOR,4)).await?;
+    eprintln!("forms={stats} pages={n} retrieved={:?}", facts.iter().filter_map(|f|
+        f.source.page.as_ref().map(|p| &p.title)).collect::<Vec<_>>());
+    let hit = facts.iter().find(|f| f.source.page.as_ref().is_some_and(|p|p.title==expected))
+        .context("no citation of expected form")?;
+    for word in case["expect"].as_array().context("expect")? {
+        ensure!(Regex::new(word.as_str().context("pattern")?)?.is_match(&hit.fact),"field missing");
+    }
+    Ok(())
+}
 fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>)> {
     let _guard = writer_lock(root)?;
     let (m, ledger) = active(root)?;
@@ -1159,8 +1219,18 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
     }
     ensure!(direct.is_empty(), "direct receipts outside manifest");
     ensure!(n > 0, "no validated knowledge");
+    // Live and offline publication must produce the same form pages.
+    let wanted: HashSet<_> = entries.iter().enumerate()
+        .filter_map(|(i, e)| issue_forms::path(e).map(|_| i)).collect();
+    let forms = if !wanted.is_empty() {
+        let rebuilt = coverage::selected(root, &m, &entries, wanted)?;
+        issue_forms::project(&entries, &rebuilt, &labels, |unit, answer, part| {
+            pages.accept(&[unit], &answer, &[part], &entries)?;
+            Ok(())
+        })?
+    } else { V::Null };
     let count = pages.write(root, &m.project)?;
-    let stats = json!({"claims":n,"partial_claims":partial_claims,"partial_positions":partial_positions,
+    let stats = json!({"form_schema":forms,"claims":n,"partial_claims":partial_claims,"partial_positions":partial_positions,
         "okf_pages":count,"verified_packets":packets,"total_packets":m.packets.len(),"direct_parts":direct_parts,"direct_intervals":direct_intervals});
     pages.2.clear();
     let manifest = sha(fs::read(root.join("knowledge-map.json"))?);

@@ -888,11 +888,27 @@ fn score_statement(
             } else {
                 shared
             };
+            // The hook drops quotations and locators, but must retain draft status.
+            let header = proof.split_once('«')?.0;
+            if header.split(" · ").any(|field| matches!(
+                field.split_whitespace().next(), Some("draft" | "legacy-draft")))
+            {
+                return Some((weight, format!("[{kind}; черновик] {title}: {claim}")));
+            }
             Some((weight, format!("[{kind}] {title}: {claim}")))
         })
         .max_by_key(|x| x.0)
 }
 
+#[test]
+fn draft_qualifier_survives_the_hook_but_a_quoted_tag_cannot_forge_it() {
+    let query = tokens("alpha release gate");
+    let row = "- **observed** · alpha release gate — Источники: sample · legacy-draft 2026 · ref «code»";
+    let render = |s: &str| project_statement(s, "release", &query, FACT_FLOOR).unwrap();
+    assert!(render(row).starts_with("[observed; черновик]"));
+    assert_eq!(render(&row.replace("legacy-draft 2026", "code 2026")
+        .replace("«code»", "«legacy-draft 2026»")), "[observed] release: alpha release gate");
+}
 #[test]
 fn evidence_boost_never_qualifies_a_quote_or_changes_conditions() {
     let query = tokens("alpha release gate");
