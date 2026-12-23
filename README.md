@@ -1,41 +1,61 @@
-# Wenlan · Память проекта для ИИ-агентов
+<div align="center">
 
-Форк [wenlan-app/wenlan](https://github.com/wenlan-app/wenlan) на базе **v0.23.4**. Мы дорабатываем Wenlan, чтобы агент мог продолжить проект после смены сессии, опираясь на проверяемые решения команды, а не на последнюю переписку.
+<img src="app/icons/128x128.png" alt="" width="96" height="96" />
 
-[Что изменили и зачем](docs/fork-history.md) · [Журнал разработки: 201 коммит](docs/fork-commits.md) · [Инструкция по обработке](docs/project-batch.md) · [CUDA на Windows](CUDA-WINDOWS.md) · [Исходный README Wenlan](README.upstream.md)
+# Wenlan
 
-> **Статус: экспериментальный форк.** Импорт, проверка ответов и поиск реализованы. Пилот пока не доказал, что база может заменить первоисточники. В граф попадают детали реализации, а страницы могут открываться медленно на крупных коллекциях. Не удаляйте оригиналы после импорта.
+**Find out why a project decision was made, what changed later and which source your AI agent can cite.**
 
-## Зачем мы это сделали
+[![Quick start](https://img.shields.io/badge/Quick_start-CLI-7c3aed?style=for-the-badge)](#quick-start)
+[![Changes](https://img.shields.io/badge/Fork-Changes-0078D6?style=for-the-badge)](CHANGELOG.md)
+[![Donate](https://img.shields.io/badge/Support-Donate-ff69b4?style=for-the-badge)](DONATE.md)
 
-Пользователь сообщает, что импорт MIDI снова не работает. В журнале выпуска есть исправление, в переписке — новое обращение, в инструкции — условия воспроизведения. По отдельности эти записи легко принять за противоречие. Агенту нужны дата, версия, условия и источник каждого утверждения. Повторное обращение после релиза ещё не доказывает регрессию.
+[![Core](https://img.shields.io/badge/core-Apache_2.0-blue?style=flat-square)](LICENSE)
+[![App](https://img.shields.io/badge/app-AGPL_3.0-blue?style=flat-square)](app/LICENSE)
+[![Stars](https://img.shields.io/github/stars/timoncool/wenlan?style=flat-square)](https://github.com/timoncool/wenlan/stargazers)
+[![Last commit](https://img.shields.io/github/last-commit/timoncool/wenlan?style=flat-square)](https://github.com/timoncool/wenlan/commits/main)
 
-Для пилота мы выбрали историю музыкальных студий: YuE2, ACE-Step и MiniMax до и после объединения в Ultimate Music Studio. Цель — подключать следующие проекты через профиль источников, без отдельного сборщика для каждого.
+**English** · [Русский](README.ru.md)
 
-## Что добавили к Wenlan
+![Reading a page in the Wenlan example library](docs/assets/screenshots/v019-wiki-reading.png)
 
-| Задача | Реализация в форке |
+</div>
+
+## What is Wenlan?
+
+[Wenlan](https://github.com/wenlan-app/wenlan) is a local knowledge base. This fork connects project history to the pages you read and the context your agent receives. It can follow a decision across chat transcripts, notes, issue discussions and releases.
+
+Suppose a release note says an import bug was fixed, but someone reopened the issue a week later. You want both events, in order, with links to the evidence. A second report matters, but by itself it doesn't prove a regression.
+
+## What changed in this fork
+
+| What you need | What the fork adds |
 | --- | --- |
-| Собрать историю из разных мест | [Импорт на Rust](crates/wenlan-core/src/project_batch/input.rs): документы, заметки, Claude Code, Codex, Git, обращения, обсуждения и выпуски GitHub. Для смешанных источников задаются границы проекта. |
-| Не платить дважды за одинаковый материал | [Точная дедупликация](crates/wenlan-core/src/project_batch/exact.rs) и карта исходных диапазонов. У повторяющегося фрагмента остаются ссылки на его вхождения. |
-| Обработать большой объём | [Очередь Responses](crates/wenlan-core/src/project_batch/direct) и отдельный режим Batch. Работа разбита на запросы с идентификаторами, сохранением ответов и отдельной проверкой ошибок. |
-| Отличить ответ модели от знания | [Проверка доказательств](crates/wenlan-core/src/project_batch/contract.rs), учёт пропусков и частичных ответов, ссылки на источники в [страницах OKF](crates/wenlan-core/src/project_batch/knowledge.rs). |
-| Сохранить отзывчивость во время записи | [Групповая запись и независимое чтение SQLite WAL](crates/wenlan-core/src/db/project_writes.rs), индексы ссылок и имён, обновление изменившихся страниц. |
-| Дать агенту контекст до начала работы | [Адаптер Codex](crates/wenlan-cli/src/commands/codex_hooks.rs), поиск по утверждениям и штатный [MCP-сервер Wenlan](crates/wenlan-mcp). Автоматическая подстановка и явный запрос — разные режимы. |
-| Использовать локальную видеокарту | Windows CUDA для эмбеддингов и llama.cpp, локальный [Giga](crates/wenlan-core/src/db/giga.rs), [точный векторный поиск](crates/wenlan-core/src/wenlan_flat.cu). Поиск соседей не доказывает смысловую связь. |
+| Bring in a project | A reusable source profile, Claude Code and Codex readers, pinned Git snapshots and GitHub timelines. |
+| Check coverage | Reports distinguish unreadable material, exact duplicates, items held for review and missing results. |
+| Keep the context | Terminal cleanup and reversible deduplication preserve the origin of repeated passages. |
+| Choose how to process it | A managed local worker, OpenAI Batch and parallel Responses requests with separate progress records. |
+| Resume after an interruption | Saved answers, validation errors and publication state are tracked separately so a failed write need not trigger another paid request. |
+| Read and verify | Wiki pages and graph relationships link back to supporting passages. Product mode avoids adding call edges automatically. |
+| Work with a large library | Incremental vector search on supported Windows GPUs, indexed lookups, grouped writes and paged browsing. |
+| Give agents context | A Codex hook and retrieval checks complement Wenlan's MCP tools. |
 
-## Начать без платных запросов
+[Why each change was made](CHANGELOG.md) · [201 development commits](docs/fork-commits.md) · [Upstream releases](CHANGELOG.upstream.md)
 
-Репозиторий содержит исходный код, а не готовую базу пилота. Для Windows сначала проверьте [требования к сборке](CUDA-WINDOWS.md). Сборки оригинального Wenlan не включают правки этого форка.
+## Quick start
 
-Соберите CLI и сервер **отдельными командами**: объединение зависимостей меняет порядок сериализации JSON и может нарушить проверку старых ответов.
+**1. Build from source.** Install Git and Rust with Cargo. See the [Windows build notes](CUDA-WINDOWS.md) for GPU requirements. Build the CLI and server separately to keep verification hashes consistent.
 
 ```sh
+git clone https://github.com/timoncool/wenlan.git
+cd wenlan
 cargo build --locked --release -p wenlan --bin wenlan
 cargo build --locked --release -p wenlan-server --bin wenlan-server
 ```
 
-Создайте рабочую папку вне репозитория. Сохраните в ней [профиль project.json](docs/project-batch.md) с путями к своим источникам. Пример для PowerShell:
+**2. Define your sources.** Create a workspace outside the checkout and save a [project.json profile](docs/project-batch.md) there. Include old project names and archive locations if you need earlier decisions.
+
+**3. Check the plan locally.** In PowerShell, set the workspace path and run:
 
 ```powershell
 $workspace = 'D:\Knowledge\MyProject'
@@ -46,19 +66,59 @@ $cli = '.\target\release\wenlan.exe'
 & $cli repo batch --workspace $workspace status
 ```
 
-Эти команды проверяют источники и план локально. Они **не отправляют данные модели** и не создают готовую вики. Проверьте отчёты о пропусках, дубликатах и материалах, оставленных на разбор.
+These commands do not send content to a model or publish pages. Check missing sources and held items before processing. [Responses and Batch](docs/project-batch.md#regular-responses-live-import) send selected text to an external provider and incur charges, including retries. Choose one route per input. Keep credentials, archives and responses outside Git.
 
-- **Обработка:** [обычный Responses API и Batch](docs/project-batch.md#regular-responses-live-import) передают данные внешнему провайдеру и расходуют средства. Повторные запросы тоже оплачиваются. Не запускайте оба режима на одном материале.
-- **Восстановление:** [локальное применение сохранённых ответов](docs/project-batch.md#replaying-a-local-projection-after-an-interrupted-publication) не требует повторной генерации.
-- **Агенты:** [подключение контекста](docs/project-batch.md#automatic-prompt-context) и [проверка реальной выдачи](docs/project-batch.md#check-the-real-retrieval-path). Установка MCP сама по себе не включает автоматическую подстановку.
-- **Приватность:** храните ключи, исходные переписки, запросы, ответы и файлы базы вне Git. Проверка секретов не заменяет просмотр состава отправки.
+## For AI agents
 
-## Как оценивать результат
+MCP lets an agent request information. The optional [Codex hook](docs/project-batch.md#automatic-prompt-context) supplies context when a prompt arrives. Installing MCP alone does not enable it. [Test the retrieval path](docs/project-batch.md#check-the-real-retrieval-path) with a question whose answer you can verify against the original source.
 
-Сверяйте цепочку **источник → фрагмент → подтверждённое утверждение → страница → ответ агента**. Проверяйте, что видны условия и исключения, что решение не перепутано с предложением, а историческое состояние — с текущим. Непустая выдача, количество страниц и число рёбер сами по себе ничего этого не гарантируют.
+## Project status
 
-[История разработки и ограничения пилота](docs/fork-history.md) · [Технические основы исходного проекта](docs/technical-foundations.md)
+This is a source distribution. Upstream binaries do not include these changes. A validated quote is not proof that the underlying claim is correct. Technical identifiers can still appear in existing pages and graphs. Changing the import policy does not rewrite old records.
 
-## Авторы и лицензии
+## Screenshots
 
-Основа проекта — [Wenlan](https://github.com/wenlan-app/wenlan) и работа его авторов. Этот форк развивается независимо. Для локального ядра, CLI, MCP, общих типов и плагинов действует [Apache-2.0](LICENSE); для приложения и его интерфейса — [AGPL-3.0-only](app/LICENSE).
+Wenlan's example library: a space and its sources.
+
+![Space](docs/assets/screenshots/v019-space.png)
+![Sources](docs/assets/screenshots/v019-sources.png)
+
+## How it works
+
+Wenlan records where each passage came from, groups exact repeats and prepares requests. It checks returned claims against the source before writing pages and relationships. If publication stops, [replay saved results locally](docs/project-batch.md#replaying-a-local-projection-after-an-interrupted-publication) before requesting new answers.
+
+## Authors
+
+- **Nerual Dreming** — [Telegram](https://t.me/nerual_dreming) | [neuro-cartel.com](https://neuro-cartel.com) | [ArtGeneration.me](https://artgeneration.me)
+- **[wenlan-app](https://github.com/wenlan-app/wenlan)** — original Wenlan and its contributors
+
+## Acknowledgements
+
+This fork builds on Wenlan 0.23.4. Its local library, Steep, Atlas and MCP server come from [upstream](README.upstream.md).
+
+## Support the Author
+
+I build open-source software and do AI research. Most of what I create is free and available to everyone. Your donations help me keep creating without worrying about where the next meal comes from =)
+
+<!-- donate:start -->
+<p>
+<a href="https://app.lava.top/products/b2b5622d-76aa-4f3f-a551-863974877dc5/46fa7e6f-7a34-4c7c-b171-fab47d03eae0?currency=USD"><img src=".github/donate/en-lava-button-7bb523e7.svg" alt="From any country, including China. One-time donation · Monthly support. Visa · Mastercard · Apple Pay · PayPal · JCB · Diners Club · Discover · PIX · SEPA · iDEAL / Wero · Bancontact · MB WAY · Mir · SBP" width="450"></a>&nbsp;&nbsp;<a href="https://boosty.to/neuro_art"><img src=".github/donate/en-boosty-button-024a53dd.svg" alt="From Russia, Belarus or CIS. Monthly subscription. Visa / Mastercard from any country (USD, EUR) · Russian cards (Mir) · SBP · SberPay" width="370"></a>
+</p>
+<p>
+<a href="DONATE.md"><b>All the ways to support, with instructions</b></a>
+</p>
+<!-- donate:end -->
+
+## Star History
+
+<a href="https://github.com/timoncool/wenlan/stargazers">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="docs/stars-dark.svg" />
+   <source media="(prefers-color-scheme: light)" srcset="docs/stars-light.svg" />
+   <img alt="Star History" src="docs/stars-light.svg" />
+ </picture>
+</a>
+
+## License
+
+Core, CLI and MCP — [Apache-2.0](LICENSE). Application and frontend — [AGPL-3.0-only](app/LICENSE).

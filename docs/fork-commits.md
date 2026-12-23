@@ -2,7 +2,7 @@
 
 [Краткая история и причины решений](fork-history.md) · [README](../README.md)
 
-Все 201 коммит разработки от общей базы до объединения с прежним main. Оригинальные заголовки сохранены, включая отменённые эксперименты. Коммиты оригинального проекта и изменения этой документации в число правок форка не входят.
+Все 201 коммит разработки от общей базы до объединения с прежним main. Темы приведены в сокращённом виде, включая отменённые эксперименты. По ссылкам открываются оригинальные коммиты. Коммиты оригинального проекта и изменения этой документации в число правок форка не входят.
 
 
 ## 2026-12-16
@@ -12,7 +12,7 @@
 
 ## 2026-12-17
 
-3. [6dfff199](https://github.com/timoncool/wenlan/commit/6dfff199b8540db125ded05b510ad2f9c26fc24a) Recover studio ingestion, evidence mapping, timeline and streaming checks from local edits
+3. [6dfff199](https://github.com/timoncool/wenlan/commit/6dfff199b8540db125ded05b510ad2f9c26fc24a) Recover project ingestion, evidence mapping, timeline and streaming checks from local edits
 4. [b1002e33](https://github.com/timoncool/wenlan/commit/b1002e33a59db57f50f90e7e03a01b853471bcc1) Recover managed local synthesis, full-input accounting, wiki, Steep graph, CUDA and ingestion changes
 5. [b1f9b4b2](https://github.com/timoncool/wenlan/commit/b1f9b4b24054e26c5d5b8e97a4f415b2dba90636) Recover 152 historical pilot utilities for ingestion, launch, audit and benchmarks
 6. [0030864c](https://github.com/timoncool/wenlan/commit/0030864c124d4d75a370e6376806d066702efad3) Restore derived Windows launchers, test runners and Rust transcript smoke harness
@@ -21,9 +21,9 @@
 
 ## 2026-12-23
 
-9. [b3cf4a15](https://github.com/timoncool/wenlan/commit/b3cf4a15b11d08d0c672815023e8d68ac7664ea9) Reuse studio-ingest and tokf for offline UMS source reconciliation and reversible compaction
-10. [15a4a514](https://github.com/timoncool/wenlan/commit/15a4a514283e436d4f62620d818a0ed92e2e9034) Reconcile music studio lineage, retain full QA structures and check archive coverage
-11. [58b3b4c0](https://github.com/timoncool/wenlan/commit/58b3b4c026af3cb3504cabd44b73ce6a705414db) Verify music component pins, submodules, library sources and local history
+9. [b3cf4a15](https://github.com/timoncool/wenlan/commit/b3cf4a15b11d08d0c672815023e8d68ac7664ea9) Reuse the importer and tokf for offline source reconciliation and reversible compaction
+10. [15a4a514](https://github.com/timoncool/wenlan/commit/15a4a514283e436d4f62620d818a0ed92e2e9034) Reconcile project lineage, retain full QA structures and check archive coverage
+11. [58b3b4c0](https://github.com/timoncool/wenlan/commit/58b3b4c026af3cb3504cabd44b73ce6a705414db) Verify component pins, submodules, library sources and local history
 12. [8e135083](https://github.com/timoncool/wenlan/commit/8e135083ed94e1b1bab3631b41077b1d4255090a) Share the existing transcript, tokf and exact FastCDC implementations with Wenlan core
 13. [91b2a92a](https://github.com/timoncool/wenlan/commit/91b2a92af4d96e6882c4d3d0e1abbe0d226e634a) Integrate project intake, reversible input verification and three-slot Responses Batch queue in Wenlan
 14. [b842ec0a](https://github.com/timoncool/wenlan/commit/b842ec0a0ca8419c2a8a3aaccaae32533c7abac4) Handle the final SQLite block once and project validated evidence into linked native OKF concepts
@@ -186,7 +186,7 @@
 171. [74e6ea2e](https://github.com/timoncool/wenlan/commit/74e6ea2e7b44bb8ac7fdaf2feeb6498ece6e9b7f) Recover individually attested original Responses slots for unresolved repair chains
 172. [c1c245fe](https://github.com/timoncool/wenlan/commit/c1c245fe94328d93d68a7a24575cbe5d8b286e23) Report actual OKF backlog drain and sync-only ETA separately from admissions
 173. [36401243](https://github.com/timoncool/wenlan/commit/36401243b73469f2cf1ad81bd7f3f4ebd7a41285) Let scoped project recall finish under concurrent writes within Codex hook budget
-174. [af6cbd5d](https://github.com/timoncool/wenlan/commit/af6cbd5da080886db5be2288e1fcdf4197abb839) Record opt-in Russian stem retrieval experiment: no net gain on UMS
+174. [af6cbd5d](https://github.com/timoncool/wenlan/commit/af6cbd5da080886db5be2288e1fcdf4197abb839) Record opt-in Russian stem retrieval experiment: no net gain
 175. [c85bf18e](https://github.com/timoncool/wenlan/commit/c85bf18e4ef411ef4978abff0425d8ab08b389ff) Keep production retrieval unchanged after tied recall and slower prefixes
 176. [51e0226b](https://github.com/timoncool/wenlan/commit/51e0226b39b15f6d9aba22d314540b8dfb6ff756) Trace verified provider skips separately from rejected evidence and section gaps
 177. [ed9a2536](https://github.com/timoncool/wenlan/commit/ed9a25365cbfa7cde456a1a80ac0c95c4c1f8835) Replay packet traces in parallel and resolve evidence-isolated local neighbours from checked source spans
