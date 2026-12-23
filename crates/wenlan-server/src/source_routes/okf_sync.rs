@@ -175,8 +175,29 @@ pub(super) async fn sync_okf_mode(
         HashSet::new()
     };
     let busy = db.count_unprepared_documents_for_source(&id).await?;
+    // The writer replaces pages before its atomic manifest swap. New pages
+    // in this interval must not monopolize admission ahead of verified work.
+    // Keep them in waiting, not skipped; workers still check the current
+    // receipt and file bytes independently on every write.
+    let manifest = if batch_only && root.file_name().is_some_and(|s| s == "knowledge") {
+        root.parent().map(|p| p.join("knowledge-map.json")).filter(|p| p.is_file())
+    } else {
+        None
+    };
+    let receipts = if let Some(path) = manifest {
+        Some(tokio::task::spawn_blocking(move || -> Result<HashMap<String, String>, String> {
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+        }).await.map_err(|e| ServerError::Internal(e.to_string()))?
+            .map_err(ServerError::Internal)?)
+    } else {
+        None
+    };
+    let blocked = if receipts.is_some() {
+        db.awaiting_project_manifest(&id).await?
+    } else { 0 };
     let mut room = if batch_only {
-        batch_limit.saturating_sub(busy as usize)
+        batch_limit.saturating_sub(busy.saturating_sub(blocked) as usize)
     } else if busy == 0 {
         batch_limit
     } else {
@@ -191,6 +212,7 @@ pub(super) async fn sync_okf_mode(
     let mut gdrive_errors: usize = 0;
     let mut waiting: usize = 0;
     let mut batch_paths = Vec::new();
+    let mut admissions = Vec::new();
     let mut renamed_files: HashSet<String> = HashSet::new();
 
     // Only a file that imported before has state to protect, so only it is a
@@ -225,6 +247,13 @@ pub(super) async fn sync_okf_mode(
         let queued = unfinished.contains(&file_key);
         if !queued && unchanged.contains(&file_key) {
             skipped += 1;
+            continue;
+        }
+        let project_receipts = receipts.as_ref().filter(|_| {
+            concept_id.starts_with("entity-") || concept_id.starts_with("topic-")
+        });
+        if project_receipts.is_some_and(|map| !map.contains_key(concept_id)) {
+            if !queued { waiting += 1; }
             continue;
         }
         if batch_only
@@ -318,6 +347,10 @@ pub(super) async fn sync_okf_mode(
                 continue;
             }
         };
+        if project_receipts.is_some_and(|map| map.get(concept_id) != Some(&hash)) {
+            if !queued { waiting += 1; }
+            continue;
+        }
         if let Some(ref ss) = existing {
             if !queued && ss.content_hash == hash {
                 let _ = db.upsert_sync_state(&id, &file_key, mtime_ns, &hash).await;
@@ -431,13 +464,18 @@ pub(super) async fn sync_okf_mode(
             waiting += 1;
             continue;
         }
+        if batch_only {
+            batch_paths.push(file_key.clone());
+            if !already_queued {
+                admissions.push((file_key, hash));
+                if !replacing {
+                    room = room.saturating_sub(1);
+                }
+            }
+            continue;
+        }
         match db.enqueue_document(&id, &file_key, Some(&hash)).await {
             Ok(_) => {
-                if batch_only {
-                    // Resume work left by the previous sync. The atomic
-                    // claim in prepare_queued_documents protects each path.
-                    batch_paths.push(file_key.to_string());
-                }
                 // `ingested` feeds `memory_count`, so counting a row that was
                 // already queued at this same hash would inflate the source's
                 // total on every re-poll. With a 1,000-file batch a bundle is
@@ -458,6 +496,11 @@ pub(super) async fn sync_okf_mode(
         }
     }
 
+    if !admissions.is_empty() {
+        let changed = db.enqueue_project_documents(&id, &admissions).await?;
+        ingested += changed;
+        newly_queued += changed;
+    }
     for (path, doc_source_id) in files_to_delete {
         if renamed_files.contains(&path) {
             continue;

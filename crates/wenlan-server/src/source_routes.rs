@@ -1224,11 +1224,38 @@ async fn prepare_queued_documents(
     };
     let started = AtomicUsize::new(0);
     let (count, knowledge, registry) = (&started, &knowledge_path, &prompts);
+    let claim_db = db.clone();
+    let claim_source = source_id.to_owned();
     futures::stream::iter(paths.to_vec())
+        .chunks(width)
         .take_while(|_| std::future::ready(tokio::time::Instant::now() < deadline))
-        .for_each_concurrent(width, |path| async move {
+        .then(move |batch| {
+            let db = claim_db.clone();
+            let source_id = claim_source.clone();
+            async move {
+            let mut claims = if width > 1 {
+                db.claim_project_documents(&source_id, &batch).await.unwrap_or_else(|error| {
+                    tracing::warn!("[sync] grouped claim failed; checking individual rows: {error}");
+                    Default::default()
+                })
+            } else {
+                Default::default()
+            };
+            let claimed = batch.into_iter().map(|path| {
+                let entry = claims.remove(&path);
+                (path, entry)
+            }).collect::<Vec<_>>();
+            futures::stream::iter(claimed)
+            }
+        })
+        .flatten()
+        .for_each_concurrent(width, |(path, claimed)| async move {
             count.fetch_add(1, Ordering::Relaxed);
-            let entry = match db.claim_fresh_document(source_id, &path).await {
+            let result = match claimed {
+                Some(entry) => Ok(Some(entry)),
+                None => db.claim_fresh_document(source_id, &path).await,
+            };
+            let entry = match result {
                 Ok(Some(entry)) => entry,
                 Ok(None) => return,
                 Err(error) => {

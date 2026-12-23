@@ -4,6 +4,91 @@ use super::{FileSyncState, MemoryDB};
 use crate::error::WenlanError;
 
 impl MemoryDB {
+    /// A receipt waiting for publication is not a runnable worker slot. It
+    /// still counts toward outstanding work and must be retried after swap.
+    pub async fn awaiting_project_manifest(&self, source: &str) -> Result<u64, WenlanError> {
+        let err = |e| WenlanError::VectorDb(format!("manifest wait count: {e}"));
+        let conn = self.conn.lock().await;
+        let mut rows = conn.query(
+            "SELECT count(*) FROM document_enrichment_queue
+             WHERE source_id=?1 AND last_completed_chunk<0 AND status='paused'
+               AND error_detail='missing or stale project receipt' AND attempt_count<?2",
+            libsql::params![source, Self::DOC_ENRICHMENT_MAX_ATTEMPTS],
+        ).await.map_err(err)?;
+        let row = rows.next().await.map_err(err)?.ok_or_else(||
+            WenlanError::VectorDb("missing manifest count".into()))?;
+        Ok(row.get::<i64>(0).map_err(err)?.max(0) as u64)
+    }
+
+    /// One SQLite statement and one durability boundary per admission group,
+    /// not one transaction per file. Never reset an unchanged generation,
+    /// or steal a claim that was taken between the scan and this statement.
+    pub async fn enqueue_project_documents(
+        &self,
+        source: &str,
+        documents: &[(String, String)],
+    ) -> Result<usize, WenlanError> {
+        if documents.is_empty() {
+            return Ok(0);
+        }
+        let input = serde_json::to_string(documents)
+            .map_err(|e| WenlanError::VectorDb(format!("project admission: {e}")))?;
+        let conn = self.conn.lock().await;
+        let n = conn.execute(
+            "INSERT INTO document_enrichment_queue
+               (source_id,file_path,status,content_hash,last_completed_chunk,
+                attempt_count,next_retry_at,error_detail,enqueued_at,updated_at)
+             SELECT ?1, json_extract(value,'$[0]'), 'pending', json_extract(value,'$[1]'),
+                    -1, 0, NULL, NULL, ?3, ?3 FROM json_each(?2) WHERE true
+             ON CONFLICT(source_id,file_path) DO UPDATE SET
+               status='pending',content_hash=excluded.content_hash,
+               last_completed_chunk=-1,attempt_count=0,next_retry_at=NULL,
+               error_detail=NULL,updated_at=excluded.updated_at
+             WHERE document_enrichment_queue.status!='in_progress'
+               AND document_enrichment_queue.content_hash IS NOT excluded.content_hash",
+            libsql::params![source, input, chrono::Utc::now().timestamp()],
+        ).await.map_err(|e| WenlanError::VectorDb(format!("project admission: {e}")))?;
+        Ok(n as usize)
+    }
+
+    /// Claim at most the caller's current work window. Paused paths go through
+    /// claim_fresh_document's independent receipt/retry checks, not this SQL.
+    pub async fn claim_project_documents(
+        &self,
+        source: &str,
+        paths: &[String],
+    ) -> Result<std::collections::HashMap<String, super::DocEnrichmentQueueEntry>, WenlanError> {
+        let err = |e| WenlanError::VectorDb(format!("project claims: {e}"));
+        let input = serde_json::to_string(paths)
+            .map_err(|e| WenlanError::VectorDb(format!("project claim paths: {e}")))?;
+        let conn = self.conn.lock().await;
+        let now = chrono::Utc::now().timestamp();
+        let mut result = std::collections::HashMap::new();
+        let mut rows = conn.query(
+            "UPDATE document_enrichment_queue SET status='in_progress', updated_at=?3
+             WHERE source_id=?1 AND file_path IN (SELECT value FROM json_each(?2))
+               AND status='pending' AND last_completed_chunk=-1
+             RETURNING file_path,content_hash,attempt_count,next_retry_at,error_detail,enqueued_at",
+            libsql::params![source, input, now],
+        ).await.map_err(err)?;
+        while let Some(row) = rows.next().await.map_err(err)? {
+            let path = row.get::<String>(0).map_err(err)?;
+            result.insert(path.clone(), super::DocEnrichmentQueueEntry {
+                source_id: source.to_owned(),
+                file_path: path,
+                status: "in_progress".into(),
+                content_hash: row.get(1).map_err(err)?,
+                last_completed_chunk: -1,
+                attempt_count: row.get(2).map_err(err)?,
+                next_retry_at: row.get(3).map_err(err)?,
+                error_detail: row.get(4).map_err(err)?,
+                enqueued_at: row.get(5).map_err(err)?,
+                updated_at: now,
+            });
+        }
+        Ok(result)
+    }
+
     /// One read per sync instead of one lookup per waiting file. Keep
     /// pending paths visible even when an older mtime receipt matches.
     pub async fn unfinished_project_paths(

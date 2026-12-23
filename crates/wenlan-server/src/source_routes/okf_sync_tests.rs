@@ -238,6 +238,55 @@ async fn okf_sync_refuses_a_wenlan_export_root_and_a_deleted_space_until_fixed()
 }
 
 #[tokio::test]
+async fn unpublished_generation_cannot_starve_the_next_verified_page() {
+    let _lock = data_dir_lock().await;
+    let _env = DataDirGuard::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path().join("knowledge");
+    std::fs::create_dir(&bundle).unwrap();
+    let pages = tempfile::tempdir().unwrap();
+    let a = write(&bundle, "entity-a.md", &concept("Publishing", "", ""));
+    let b = write(&bundle, "entity-b.md", &concept("Verified", "", ""));
+    let c = write(&bundle, "entity-c.md", &concept("Unpublished", "", ""));
+    let source = register_okf_source(&bundle, None, pages.path());
+    let config = wenlan_core::config::load_config();
+    let (db, _db_dir) = new_test_db().await;
+    let hash = super::content_hash_bytes(&std::fs::read(&b).unwrap());
+    std::fs::write(tmp.path().join("knowledge-map.json"),
+        serde_json::json!({"entity-b":hash,"entity-c":"stale"}).to_string()).unwrap();
+    db.enqueue_document(&source.id, &a.to_string_lossy(), Some("old")).await.unwrap();
+    db.mark_paused(&source.id, &a.to_string_lossy(), "missing or stale project receipt", None).await.unwrap();
+    let out = super::sync_okf_mode(db.clone(), &source, &config, 1, true).await.unwrap();
+    assert_eq!(out.queued_paths, vec![b.to_string_lossy().to_string()]);
+    assert_eq!(out.stats.waiting_files, Some(1));
+    assert_eq!(db.awaiting_project_manifest(&source.id).await.unwrap(), 1);
+    assert!(db.get_queue_entry(&source.id, &c.to_string_lossy()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn grouped_project_admission_and_claim_preserve_other_owners_and_retries() {
+    let _lock = data_dir_lock().await;
+    let _env = DataDirGuard::new();
+    let (db, _db_dir) = new_test_db().await;
+    let files = vec![("one.md".to_owned(), "h".to_owned()), ("two.md".into(), "b".into())];
+    let paths = vec!["one.md".to_owned(), "two.md".into()];
+    assert_eq!(db.enqueue_project_documents("x", &files).await.unwrap(), 2);
+    assert_eq!(db.enqueue_project_documents("x", &files).await.unwrap(), 0);
+    db.mark_paused("x", "two.md", "unrelated", None).await.unwrap();
+    let (a,b) = tokio::join!(db.claim_project_documents("x", &paths),
+                             db.claim_project_documents("x", &paths));
+    let claimed = a.unwrap().into_iter().chain(b.unwrap()).collect::<Vec<_>>();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].1.content_hash.as_deref(), Some("h"));
+    assert_eq!(db.enqueue_project_documents("x", &[("one.md".into(),"changed".into())]).await.unwrap(), 0);
+    let held = db.get_queue_entry("x", "two.md").await.unwrap().unwrap();
+    assert_eq!(held.status, "paused");
+    assert_eq!(held.attempt_count, 1);
+    assert_eq!(db.enqueue_project_documents("x", &[("two.md".into(),"new".into())]).await.unwrap(), 1);
+    assert_eq!(db.claim_project_documents("x", &paths).await.unwrap()["two.md"].content_hash.as_deref(), Some("new"));
+}
+
+#[tokio::test]
 async fn project_replaces_a_changed_pending_hash_at_capacity_and_keeps_the_next_path_waiting() {
     let _lock = data_dir_lock().await;
     let _env = DataDirGuard::new();
