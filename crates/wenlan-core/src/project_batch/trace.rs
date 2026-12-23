@@ -170,6 +170,7 @@ fn reconcile_live_direct_failures() -> Result<()> {
         total += n.as_u64().context("invalid count")?;
     }
     eprintln!("direct failure diagnostics: {reasons}");
+    eprintln!("copies by original: {}; gap routes: {}",summary["duplicates_by_original_state"],summary["unresolved_routes"]);
     eprintln!("context routes: {}; states: {}; elapsed ms: {}", summary["context_routes"], summary["parts_by_state"], summary["elapsed_ms"]);
     assert_eq!(total, summary["parts_by_state"]["unresolved"].as_u64().unwrap_or(0));
     assert!(reasons.get("accepted_missing_in_replay").is_none());
@@ -219,6 +220,9 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
     let mut hashes = HashMap::new();
     let mut duplicates = HashMap::new();
     let mut parts_by_state = Counts::new();
+    let mut packet_offsets = HashMap::new();
+    let mut gap_reasons = HashMap::new();
+    let mut unresolved_routes = Counts::new();
     let mut unresolved_by_reason = Counts::new();
     // Split ownership before the parallel pass: a receipt belongs to one
     // packet only. Keep the ordered fold for global offsets and backrefs.
@@ -234,7 +238,7 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
         ensure!(read_only(), "trace worker cannot write");
         let mut hashes = HashMap::new();
         let mut duplicates = HashMap::new();
-        let mut unresolved_by_reason = Counts::new();
+        let mut unresolved_by_reason = Vec::new();
         let job = &queue["jobs"][&p.digest];
         let state = if job.is_null() {
             "unsubmitted"
@@ -315,7 +319,9 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
                     };
                     direct::stream::repair::unresolved_reason(&lane, pos, &data.src[pos])
                 }).collect::<Result<Vec<_>>>()?;
-            for reason in reasons { count(&mut unresolved_by_reason, reason, 1); }
+            unresolved_by_reason.extend(rows.iter().enumerate()
+                .filter(|(_, row)| row.state == "unresolved")
+                .map(|(pos, _)| pos).zip(reasons));
             rows
         } else if state == "verified" {
             grounded(root, p, job)?
@@ -332,7 +338,11 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
         accounted += usize::from(!queue["jobs"][&p.digest].is_null());
         hashes.extend(local);
         duplicates.extend(copies.into_iter().map(|(pos, value)| (receipts.len() + pos, value)));
-        for (reason, n) in reasons { count(&mut unresolved_by_reason, &reason, n); }
+        ensure!(packet_offsets.insert(p.digest.as_str(), (receipts.len(),rows.len())).is_none(), "duplicate packet");
+        for (pos, reason) in reasons {
+            count(&mut unresolved_by_reason, reason, 1);
+            gap_reasons.insert(receipts.len()+pos, reason);
+        }
         let mut part_receipts = rows.into_iter();
         for r in &p.requests {
             for (k, part) in r.parts.iter().enumerate() {
@@ -373,16 +383,25 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
         }
         ensure!(part_receipts.next().is_none(), "unexpected verified part");
     }
-    for target in duplicates.values() {
+    let mut duplicate_sources = HashMap::new();
+    let mut copies_by_state = Counts::new();
+    for (&copy,target) in &duplicates {
         let id = target["digest"]
             .as_str()
             .context("original digest")?
             .to_owned();
         let pos = target["part"].as_u64().context("original position")? as usize;
+        let &(base,size) = packet_offsets.get(id.as_str()).context("original packet")?;
+        ensure!((1..=size).contains(&pos), "original outside packet");
+        duplicate_sources.insert(copy,base + pos - 1);
         ensure!(
             target["text_sha"] == *hashes.get(&(id, pos)).context("unknown original")?,
             "changed original"
         );
+    }
+    for &copy in duplicates.keys() {
+        let original = resolve_copy(&duplicate_sources,copy)?;
+        count(&mut copies_by_state,receipts[original].state,1);
     }
     ensure!(
         accounted == jobs.map_or(0, |j| j.len()),
@@ -437,6 +456,9 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
                 // paid gap. Count the original once, expose each on lookup.
                 if src.doc == i && src.start == s.at {
                     count(&mut context_routes, &format!("{}:{route}",rc.state), 1);
+                    if let Some(reason) = gap_reasons.get(&s.part) {
+                        count(&mut unresolved_routes,&format!("{reason}:{route}"),1);
+                    }
                 }
                 if want { context = json!({"route":route,"references":links}); }
             }
@@ -455,7 +477,9 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
             }
             if want {
                 let (p, r, n, src) = pointers[s.part];
+                let original = resolve_copy(&duplicate_sources,s.part)?;
                 links.push(json!({"range":[s.at,s.at+s.len],"state":rc.state,"packet":p,"request":r,"part":n,
+                    "original_state":receipts[original].state,"original_gap_reason":gap_reasons.get(&original),
                     "within_part":[s.offset,s.offset+s.len],"original_document":entries[src.doc].hash,
                     "duplicate_of":duplicates.get(&s.part),"checked_quote_topics":topics,
                     "context_only":context}));
@@ -476,8 +500,10 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
     ensure!(context_routes.values().sum::<usize>() ==
         ["unresolved","partial"].iter().map(|k| parts_by_state.get(*k).copied().unwrap_or(0)).sum::<usize>(),
         "missing gap context route");
+    ensure!(unresolved_routes.values().sum::<usize>() == gap_reasons.len(),"lost direct gap reason");
     Ok(
         json!({"ledger":plan.ledger,"jobs":accounted,"documents":inventory,"origins":occurrence,
+        "duplicates_by_original_state":copies_by_state,"unresolved_routes":unresolved_routes,
         "context_routes":context_routes,
         "parts_by_state":parts_by_state,"direct_unresolved_by_reason":unresolved_by_reason,
         "unique_bytes_by_state":paid,"reconstructed_bytes_by_state":states,"exact_reuse_bytes":reused,
@@ -485,6 +511,24 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
         "documents_containing_located_quote":attested,"document":selected,
         "workers":rayon::current_num_threads(),"elapsed_ms":now.elapsed().as_millis()}),
     )
+}
+// A copy of a failed request isn't a successful extraction. Follow provenance
+// without promoting the copy or charging for it as a separate gap.
+fn resolve_copy(links: &HashMap<usize,usize>, mut pos: usize) -> Result<usize> {
+    let mut seen = std::collections::HashSet::new();
+    while let Some(&parent) = links.get(&pos) {
+        ensure!(seen.insert(pos), "cyclic duplicate reference");
+        pos = parent;
+    }
+    Ok(pos)
+}
+#[test]
+fn copy_provenance_reaches_original_or_fails_closed() {
+    let mut links = HashMap::from([(4,2),(2,1)]);
+    assert_eq!(resolve_copy(&links,4).unwrap(),1);
+    assert_eq!(resolve_copy(&links,5).unwrap(),5);
+    links.insert(1,4);
+    assert!(resolve_copy(&links,4).is_err());
 }
 
 #[test]
