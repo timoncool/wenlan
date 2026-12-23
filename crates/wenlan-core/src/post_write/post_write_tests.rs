@@ -1977,7 +1977,11 @@ async fn seed_memory(db: &MemoryDB, source_id: &str, content: &str) {
         confidence: Some(0.9),
         ..Default::default()
     };
-    db.upsert_documents(vec![doc]).await.unwrap();
+    if !db.embedder_ready() && std::env::var("WENLAN_TEST_DEFER_EMBEDDING").as_deref() == Ok("1") {
+        db.upsert_documents_without_embeddings(vec![doc]).await.unwrap();
+    } else {
+        db.upsert_documents(vec![doc]).await.unwrap();
+    }
 }
 
 /// Helper: create a page via create_page for an existing memory, return page id.
@@ -3274,6 +3278,17 @@ async fn page_write_records_one_history_row_per_version() {
 
 /// Seed the `creation_kind='source'` page that a re-enriched document
 /// replaces, and return `(page_id, memory_id, body)`.
+// Run the same page-history assertions on the native model-free writer.
+async fn source_page_db() -> (MemoryDB, tempfile::TempDir) {
+    if std::env::var("WENLAN_TEST_DEFER_EMBEDDING").as_deref() != Ok("1") {
+        return test_db().await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = MemoryDB::new_with_embedding_recovery(
+        dir.path(), Arc::new(NoopEmitter), crate::db::MemoryEmbeddingRecovery::Deferred,
+    ).await.unwrap();
+    (db, dir)
+}
 async fn seed_source_page(db: &MemoryDB, page_id: &'static str) -> (&'static str, String) {
     let mem_id = "mem-source-page";
     let body = "A source page is the machine-owned projection of one ingested document";
@@ -3319,7 +3334,7 @@ async fn seed_source_page(db: &MemoryDB, page_id: &'static str) -> (&'static str
 /// version sequence collapses to `[1]`.
 #[tokio::test]
 async fn replace_source_page_records_history_row_for_new_version() {
-    let (db, _dir) = test_db().await;
+    let (db, _dir) = source_page_db().await;
     let page_id = "page_source_history";
     let (mem_id, v1) = seed_source_page(&db, page_id).await;
 
@@ -3385,7 +3400,7 @@ async fn replace_source_page_records_history_row_for_new_version() {
 /// Mutation check: drop the unchanged-guard and the version reaches 3.
 #[tokio::test]
 async fn replace_source_page_with_identical_content_writes_no_new_version() {
-    let (db, _dir) = test_db().await;
+    let (db, _dir) = source_page_db().await;
     let page_id = "page_source_unchanged";
     let (mem_id, _v1) = seed_source_page(&db, page_id).await;
     let sources = [mem_id.to_string()];
@@ -3443,7 +3458,7 @@ async fn replace_source_page_with_identical_content_writes_no_new_version() {
 async fn replace_source_page_rejects_reserved_delimiters_without_mutation() {
     use crate::export::provenance::{SOURCES_BLOCK_END, SOURCES_BLOCK_START};
 
-    let (db, _dir) = test_db().await;
+    let (db, _dir) = source_page_db().await;
     let page_id = "page_source_reserved";
     let (mem_id, _v1) = seed_source_page(&db, page_id).await;
     let sources = [mem_id.to_string()];

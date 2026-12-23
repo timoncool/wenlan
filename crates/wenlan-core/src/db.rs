@@ -56272,18 +56272,28 @@ impl MemoryDB {
         let content = crate::export::provenance::validate_canonical_page_content(content)?;
         let source_ids_json = serde_json::to_string(source_memory_ids)
             .map_err(|e| WenlanError::VectorDb(format!("serialize source_memory_ids: {e}")))?;
-        let embed_text = crate::pages::page_embedding_text(title, summary, content);
-        let embedding_sql = match self.generate_embeddings(&[embed_text]) {
-            Ok(mut vectors) if !vectors.is_empty() => {
-                vectors.pop().map(|embedding| Self::vec_to_sql(&embedding))
-            }
-            Ok(_) => {
-                log::warn!("replace_source_page: empty embedding result for {id}");
-                None
-            }
-            Err(error) => {
-                log::warn!("replace_source_page: embedding failed for {id}: {error}");
-                None
+        // The model-free project writer deliberately defers vectors. Avoid
+        // building embedding input and logging one expected error per page.
+        // Keep NULL for the normal backfill; never bypass a loaded embedder.
+        let embedding_sql = if document_guard.is_some()
+            && !self.embedder_ready()
+            && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
+        {
+            None
+        } else {
+            let embed_text = crate::pages::page_embedding_text(title, summary, content);
+            match self.generate_embeddings(&[embed_text]) {
+                Ok(mut vectors) if !vectors.is_empty() => {
+                    vectors.pop().map(|embedding| Self::vec_to_sql(&embedding))
+                }
+                Ok(_) => {
+                    log::warn!("replace_source_page: empty embedding result for {id}");
+                    None
+                }
+                Err(error) => {
+                    log::warn!("replace_source_page: embedding failed for {id}: {error}");
+                    None
+                }
             }
         };
         let now = chrono::Utc::now().to_rfc3339();
