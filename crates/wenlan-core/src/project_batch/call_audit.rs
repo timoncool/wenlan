@@ -111,7 +111,7 @@ fn same_method_in_different_impls_is_not_a_proven_owner() {
 #[ignore = "requires a real local project and its read-only index"]
 async fn live_calls() -> Result<()> {
     let root = PathBuf::from(std::env::var("WENLAN_AUDIT_PROJECT")?);
-    let (manifest, _) = active(&root)?;
+    let (manifest, ledger) = active(&root)?;
     let db = libsql::Builder::new_local(std::env::var("WENLAN_AUDIT_DB")?)
         .flags(libsql::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .build()
@@ -135,12 +135,19 @@ async fn live_calls() -> Result<()> {
     drop(rows);
     ensure!(!live.is_empty(), "no live call pairs in requested space");
     let mut sources = HashMap::<String, Vec<_>>::new();
+    let mut changing = 0usize;
+    let directory = root.join("knowledge").canonicalize()?;
+    let prefix = format!("{}{}", directory.display(), std::path::MAIN_SEPARATOR);
     let mut rows = con
         .query(
-            "SELECT p.content,o.frontmatter_json FROM okf_concepts o
-        JOIN pages p ON p.id=o.page_id WHERE o.source_id=?1 AND p.status='active'
+            "SELECT p.content,o.frontmatter_json,o.concept_id,q.status,q.content_hash,s.content_hash FROM okf_concepts o
+        JOIN pages p ON p.id=o.page_id
+        LEFT JOIN document_enrichment_queue q ON q.source_id=o.source_id
+             AND q.file_path=(?3 || o.concept_id || '.md')
+        LEFT JOIN source_sync_state s ON s.source_id=q.source_id AND s.file_path=q.file_path
+        WHERE o.source_id=?1 AND p.status='active'
         AND p.space=?2 AND json_array_length(o.frontmatter_json,'$.wenlan_batch.edges')>0",
-            [std::env::var("WENLAN_AUDIT_SOURCE")?, std::env::var("WENLAN_AUDIT_SPACE")?],
+            [std::env::var("WENLAN_AUDIT_SOURCE")?, std::env::var("WENLAN_AUDIT_SPACE")?,prefix],
         )
         .await?;
     let cite = Regex::new(r" · ([0-9a-f]{16}):[0-9]+–[0-9]+ «")?;
@@ -158,7 +165,24 @@ async fn live_calls() -> Result<()> {
             if e.predicate != "calls" {
                 continue;
             }
-            let line = lines.get(&e.line_hash).context("missing citation")?;
+            let Some(line) = lines.get(&e.line_hash) else {
+                // Upsert of OKF metadata precedes page replacement. Account
+                // for an in-flight generation explicitly. Never accept a
+                // missing proof from a completed or untracked page.
+                let state = r.get::<Option<String>>(3)?;
+                let queued = r.get::<Option<String>>(4)?;
+                let synced = r.get::<Option<String>>(5)?;
+                ensure!(
+                    matches!(state.as_deref(), Some("pending" | "in_progress"))
+                        && queued.is_some()
+                        && queued != synced,
+                    "missing citation on {} (status {:?})",
+                    r.get::<String>(2)?,
+                    state
+                );
+                changing += 1;
+                continue;
+            };
             let mut ids = cite
                 .captures_iter(line)
                 .map(|m| m[1].to_owned())
@@ -181,50 +205,39 @@ async fn live_calls() -> Result<()> {
     }
     drop(rows);
     con.execute_batch("ROLLBACK;").await?;
-    let docs = manifest
-        .packets
-        .par_iter()
-        .map(|p| -> Result<Vec<_>> {
-            let bytes = fs::read(packet_path(&root, &p.digest))?;
-            ensure!(sha(&bytes) == p.digest, "packet changed");
-            let mut parts = Vec::new();
-            for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-                let req: V = serde_json::from_slice(line)?;
-                for item in
-                    serde_json::from_str::<Vec<V>>(req["body"]["input"].as_str().context("body")?)?
-                {
-                    let id = item["id"].as_str().context("id")?;
-                    if sources.contains_key(id)
-                        && item["file"].as_str().is_some_and(|f| f.ends_with(".rs"))
-                    {
-                        parts.push((
-                            id.to_owned(),
-                            item["start"].as_u64().context("start")?,
-                            item["text"].as_str().context("text")?.to_owned(),
-                        ));
-                    }
-                }
-            }
-            Ok(parts)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut code = HashMap::<String, BTreeMap<u64, String>>::new();
-    for (id, start, s) in docs.into_iter().flatten() {
-        ensure!(
-            code.entry(id).or_default().insert(start, s).is_none(),
-            "ambiguous offset"
-        );
+    // A document may consist of both sent and deduplicated spans. The
+    // latter are missing from packet concatenation. Use the same checked
+    // reverse mapping as trace and verify every document digest first.
+    let bytes = fs::read(ledger)?;
+    ensure!(sha(&bytes) == manifest.ledger, "ledger changed");
+    let entries: Vec<Entry> = bytes
+        .par_split(|&v| v == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(serde_json::from_slice)
+        .collect::<Result<_, _>>()?;
+    drop(bytes);
+    let docs = coverage::rebuild(&root, &manifest, &entries)?;
+    let mut code = HashMap::new();
+    let mut seen = HashSet::new();
+    for (e, body) in entries.iter().zip(docs) {
+        let id = e.hash.get(..16).context("short document hash")?;
+        if !sources.contains_key(id) {
+            continue;
+        }
+        ensure!(seen.insert(id), "ambiguous document prefix");
+        let origin = e.origins.first().context("missing origin")?;
+        let path = if origin.target.is_empty() {
+            &origin.path
+        } else {
+            &origin.target
+        };
+        if path.ends_with(".rs") && e.decision == "ready" {
+            code.insert(id.to_string(), String::from_utf8(body)?);
+        }
     }
     let parsed: HashMap<_, _> = code
         .into_par_iter()
-        .map(|(id, parts)| {
-            let mut text = String::new();
-            for (start, s) in parts {
-                if start != text.len() as u64 {
-                    return (id, None);
-                }
-                text.push_str(&s);
-            }
+        .map(|(id, text)| {
             let bodies = syn::parse_file(&text).ok().map(|f| {
                 let mut b = Bodies::default();
                 b.visit_file(&f);
@@ -247,6 +260,9 @@ async fn live_calls() -> Result<()> {
         !live.is_empty() && !counts.is_empty(),
         "no comparable graph"
     );
-    eprintln!("live pairs={} citation counts={counts:?}", live.len());
+    eprintln!(
+        "live pairs={} changing={changing} citation counts={counts:?}",
+        live.len()
+    );
     Ok(())
 }
