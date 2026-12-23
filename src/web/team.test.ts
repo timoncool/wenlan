@@ -51,6 +51,18 @@ describe("team-member mode", () => {
     expect(isTeamMemberMode()).toBe(false);
   });
 
+  it("requests only the selected local Docs window, including a deep offset", async () => {
+    at("/");
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ pages: [{ id: "last" }] })));
+    vi.stubGlobal("fetch", fetch);
+    const result = await liveInvoke("list_pages_explicit_browse", { status: "active", limit: 500, offset: 790000 });
+    expect(result).toEqual([{ id: "last" }]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const params = new URL(asked(fetch)[0].url, "http://localhost").searchParams;
+    expect(params.get("offset")).toBe("790000");
+    expect(params.get("limit")).toBe("500");
+  });
+
   it("reads every member page when the gate caps batches at 200", async () => {
     at("/app");
     const pages = Array.from({ length: 201 }, (_, index) => ({ id: `page_${index}`, space: index === 200 ? "Design" : "Roadmap" }));

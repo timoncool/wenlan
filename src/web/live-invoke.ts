@@ -528,6 +528,18 @@ function downloadComplete(): boolean {
 async function listPagesVia(a: any, headers?: Record<string, string>): Promise<unknown> {
   const status = typeof a?.status === "string" ? a.status : "active";
   const domain = normalizedSpace(a?.domain);
+  // Docs already pages through the library. Don't reload the entire library
+  // for each window. Preview drafts and the team gate have separate paging.
+  if (isWebBuild() && !isTeamMemberMode() && PREVIEW_AUTHORED_PAGES.size === 0
+      && Number.isSafeInteger(a?.limit) && a.limit > 0 && a.limit <= PAGE_BATCH_SIZE
+      && Number.isSafeInteger(a.offset ?? 0) && (a.offset ?? 0) >= 0) {
+    const wire = await get(
+      `/api/pages${qs({ status, domain, limit: a.limit, offset: a.offset ?? 0 })}`,
+      headers,
+    );
+    const batch = wire?.pages ?? wire;
+    return Array.isArray(batch) ? batch : [];
+  }
   const remote = await listAllRemotePages(status, domain, headers);
   const local = [...PREVIEW_AUTHORED_PAGES.values()].filter((page) => {
     const statusMatches = page.status === status;
