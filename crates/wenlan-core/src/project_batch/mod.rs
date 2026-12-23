@@ -24,7 +24,7 @@ pub use source_audit::audit_chats;
 mod context_scope;
 mod diagnostics;
 mod direct;
-pub use direct::{accept_direct, respond, run_direct, StreamWindow};
+pub use direct::{accept_direct, respond, run_direct, PrimaryRunner, StreamWindow};
 mod github;
 mod graph;
 pub use github::sync_github;

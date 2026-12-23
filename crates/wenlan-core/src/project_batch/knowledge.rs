@@ -329,6 +329,40 @@ fn verified_pages_have_native_links_provenance_and_stable_identity() -> Result<(
     Ok(())
 }
 #[tokio::test]
+async fn receipt_race_reclaims_only_after_verified_manifest_swap() -> Result<()> {
+    use crate::db::{MemoryDB, MemoryEmbeddingRecovery};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let db = MemoryDB::new_with_embedding_recovery(
+        &root.join("db"),
+        std::sync::Arc::new(crate::NoopEmitter),
+        MemoryEmbeddingRecovery::Deferred,
+    )
+    .await?;
+    let path = root.join("knowledge").join("topic-a.md");
+    let file = path.to_string_lossy();
+    let hash = sha("published page");
+    db.enqueue_document("test", &file, Some(&hash)).await?;
+    db.mark_paused("test", &file, "missing or stale project receipt", None)
+        .await?;
+    let manifest = root.join("knowledge-map.json");
+    save(&manifest, &json!({"topic-a":"another hash"}))?;
+    temp_env::async_with_vars([("WENLAN_BATCH_ONLY", Some("1"))], async {
+        assert!(db.claim_fresh_document("test", &file).await?.is_none());
+        save(&manifest, &json!({"topic-a":hash}))?;
+        let (a, b) = tokio::join!(
+            db.claim_fresh_document("test", &file),
+            db.claim_fresh_document("test", &file)
+        );
+        let (a, b) = (a?, b?);
+        assert_ne!(a.is_some(), b.is_some());
+        assert_eq!(a.or(b).unwrap().attempt_count, 1);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn real_rust_calls_reach_the_native_directed_graph_without_a_model() -> Result<()> {
     use crate::db::{MemoryDB, MemoryEmbeddingRecovery};
     use crate::document_enrichment::{run_document_enrichment_with_profile, OkfSourceProfile};
@@ -532,9 +566,6 @@ pub struct ProjectWriter {
     generation: V,
 }
 impl ProjectWriter {
-    pub fn producer(root: &Path) -> Result<fs::File> {
-        lock(&root.join("direct").join("producer"))
-    }
     pub fn exclusive(root: &Path) -> Result<fs::File> {
         let dir = root.join("direct").join("publication");
         fs::create_dir_all(&dir)?;

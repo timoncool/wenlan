@@ -65023,7 +65023,40 @@ impl MemoryDB {
             .map_err(|e| WenlanError::VectorDb(format!("claim_fresh_document: {e}")))?
         };
         if claimed == 0 {
-            return Ok(None);
+            // OKF pages are atomically replaced before the manifest swap.
+            // A reader that raced the publisher must not burn a retry each
+            // lap. Reclaim only once the actual receipt covers this hash.
+            if std::env::var("WENLAN_BATCH_ONLY").as_deref() != Ok("1") {
+                return Ok(None);
+            }
+            let Some(row) = self.get_queue_entry(source_id, file_path).await? else {
+                return Ok(None);
+            };
+            let path = std::path::Path::new(file_path);
+            let (Some(root), Some(id), Some(hash)) =
+                (path.parent(), path.file_stem().and_then(|s| s.to_str()), row.content_hash.as_deref())
+            else {
+                return Ok(None);
+            };
+            if row.status != "paused"
+                || row.error_detail.as_deref() != Some("missing or stale project receipt")
+                || crate::project_batch::check_receipt(root, id, hash).is_err()
+            {
+                return Ok(None);
+            }
+            let conn = self.conn.lock().await;
+            let reclaimed = conn.execute(
+                "UPDATE document_enrichment_queue SET status='in_progress', updated_at=?3
+                 WHERE source_id=?1 AND file_path=?2 AND content_hash=?4
+                   AND status='paused' AND last_completed_chunk=-1
+                   AND error_detail='missing or stale project receipt'
+                   AND attempt_count < ?5 AND (next_retry_at IS NULL OR next_retry_at<=?3)",
+                libsql::params![source_id, file_path, chrono::Utc::now().timestamp(), hash,
+                    Self::DOC_ENRICHMENT_MAX_ATTEMPTS],
+            ).await.map_err(|e| WenlanError::VectorDb(format!("claim verified project page: {e}")))?;
+            if reclaimed == 0 {
+                return Ok(None);
+            }
         }
         self.get_queue_entry(source_id, file_path).await
     }

@@ -287,7 +287,7 @@ pub async fn run(args: Batch) -> Result<()> {
                 let (tx, rx) = tokio::sync::mpsc::channel(capacity);
                 let (complete_tx, mut complete_rx) =
                     tokio::sync::mpsc::unbounded_channel::<usize>();
-                let _producer = project_batch::ProjectWriter::producer(&root)?;
+                let primary = project_batch::PrimaryRunner::acquire(&root)?;
                 let original_route = route.clone();
                 let local_queue = async {
                     let project = root.clone();
@@ -305,6 +305,7 @@ pub async fn run(args: Batch) -> Result<()> {
                 };
                 let fix_tx = tx.clone();
                 let network = async {
+                    let mut primary = primary;
                     let tx = tx;
                     let complete_tx = complete_tx;
                     let sliding = project_batch::Sliding::new(width, complete_tx.clone());
@@ -326,16 +327,9 @@ pub async fn run(args: Batch) -> Result<()> {
                         } else {
                             flow
                         };
-                        let launch = project_batch::run_direct(
-                            &root,
-                            n,
-                            &key_file,
-                            &through,
-                            group_tokens,
-                            width,
-                            Some(flow),
-                        )
-                        .await;
+                        let launch = primary
+                            .run_packet(n, &key_file, &through, group_tokens, width, Some(flow))
+                            .await;
                         let result = match launch {
                             Ok(v) => v,
                             Err(e) => {

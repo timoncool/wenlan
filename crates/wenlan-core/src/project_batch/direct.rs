@@ -282,7 +282,7 @@ fn error_evidence_is_not_a_generic_discard_filter() {
 mod pipeline;
 pub(super) mod stream;
 mod wave;
-pub use pipeline::run_direct;
+pub use pipeline::{run_direct, PrimaryRunner};
 pub use stream::StreamWindow;
 fn supported(check: &V, src: &[V]) -> Result<V> {
     let report = &check["report"];

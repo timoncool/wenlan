@@ -71,6 +71,35 @@ pub(super) fn screen(check: &V, req: &V) -> Result<()> {
     Ok(())
 }
 
+/// A single OS lease for all primary transports. Hold the same runner
+/// lock across the whole range, not across unrelated local DB/repair work.
+/// Legacy one-packet runners and interactive requests use this lock too.
+pub struct PrimaryRunner {
+    root: PathBuf,
+    _runner: fs::File,
+}
+impl PrimaryRunner {
+    pub fn acquire(root: &Path) -> Result<Self> {
+        Ok(Self {
+            root: root.to_owned(),
+            _runner: lock(&root.join("direct").join("runner"))?,
+        })
+    }
+}
+
+#[test]
+fn primary_lease_excludes_single_calls_and_releases_before_publication() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let _publisher = ProjectWriter::exclusive(root)?;
+    let first = PrimaryRunner::acquire(root)?;
+    assert!(PrimaryRunner::acquire(root).is_err());
+    assert!(lock(&root.join("direct/runner")).is_err());
+    drop(first);
+    let _next = PrimaryRunner::acquire(root)?;
+    Ok(())
+}
+
 pub async fn run_direct(
     root: &Path,
     ordinal: usize,
@@ -80,73 +109,93 @@ pub async fn run_direct(
     parallel: usize,
     stream: Option<StreamWindow>,
 ) -> Result<V> {
-    let dir = root.join("direct");
-    let _single = lock(&dir.join("runner"))?;
-    let mut tip = through.to_owned();
-    ensure!(hash_id(&json!(tip))? == through, "invalid starting receipt");
-    let mut calls = 0;
-    if let Some(flow) = stream {
-        // The pre-stream checkpoint remains immutable. It is not a completion
-        // counter for any requests made by this window.
-        screened(&dir, &tip)?;
-        accept_direct(root, &tip, &[], &[])?;
-        return respond_ordered(
-            root,
-            ordinal,
-            Some(key),
-            None,
-            Some(&tip),
-            false,
-            None,
-            budget,
-            parallel,
-            Some(flow),
-        )
-        .await;
-    }
-    loop {
-        let started = std::time::Instant::now();
-        screened(&dir, &tip)?;
-        let summary = accept_direct(root, &tip, &[], &[])?;
-        let inspect_ms = started.elapsed().as_millis();
-        let preview = respond(root, ordinal, None, None, Some(&tip), false, None, budget).await?;
-        if preview["finished_transport"] == true {
-            return Ok(json!({"packet":ordinal,"accepted":summary,"calls":calls,"complete":true}));
+    let mut runner = PrimaryRunner::acquire(root)?;
+    runner
+        .run_packet(ordinal, key, through, budget, parallel, stream)
+        .await
+}
+
+impl PrimaryRunner {
+    pub async fn run_packet(
+        &mut self,
+        ordinal: usize,
+        key: &Path,
+        through: &str,
+        budget: usize,
+        parallel: usize,
+        stream: Option<StreamWindow>,
+    ) -> Result<V> {
+        let root = self.root.as_path();
+        let dir = root.join("direct");
+        let mut tip = through.to_owned();
+        ensure!(hash_id(&json!(tip))? == through, "invalid starting receipt");
+        let mut calls = 0;
+        if let Some(flow) = stream {
+            // The pre-stream checkpoint remains immutable. It is not a completion
+            // counter for any requests made by this window.
+            screened(&dir, &tip)?;
+            accept_direct(root, &tip, &[], &[])?;
+            return respond_ordered(
+                root,
+                ordinal,
+                Some(key),
+                None,
+                Some(&tip),
+                false,
+                None,
+                budget,
+                parallel,
+                Some(flow),
+            )
+            .await;
         }
-        let meta = &preview["metadata"];
-        ensure!(
-            meta["after"] == tip && meta["packet"] == ordinal && preview["sent"] == 0,
-            "lost ownership"
-        );
-        let expected = hash_id(&preview["preflight"])?;
-        let check_ms = started.elapsed().as_millis();
-        eprintln!(
-            "{}",
-            json!({"packet":ordinal,"accepted":summary["parts"],"claims":summary["claims"],"held":summary["held_edges"],"verify_ms":inspect_ms,"prepare_ms":check_ms-inspect_ms,"first":meta["first"],"end":meta["end"]})
-        );
-        let response = respond_ordered(
-            root,
-            ordinal,
-            Some(key),
-            Some(expected),
-            Some(&tip),
-            false,
-            None,
-            budget,
-            parallel,
-            None,
-        )
-        .await?;
-        ensure!(
-            response["received"] == expected && response["processed"] == meta["end"],
-            "check response before continuing"
-        );
-        calls += 1;
-        tip = expected.to_owned();
-        eprintln!(
-            "{}",
-            json!({"received_through":response["processed"],"cycle_ms":started.elapsed().as_millis(),"receipt":tip,"input":response["summary"]["input"],"output":response["summary"]["output"],"checks":response["summary"]["counts"]})
-        );
+        loop {
+            let started = std::time::Instant::now();
+            screened(&dir, &tip)?;
+            let summary = accept_direct(root, &tip, &[], &[])?;
+            let inspect_ms = started.elapsed().as_millis();
+            let preview =
+                respond(root, ordinal, None, None, Some(&tip), false, None, budget).await?;
+            if preview["finished_transport"] == true {
+                return Ok(
+                    json!({"packet":ordinal,"accepted":summary,"calls":calls,"complete":true}),
+                );
+            }
+            let meta = &preview["metadata"];
+            ensure!(
+                meta["after"] == tip && meta["packet"] == ordinal && preview["sent"] == 0,
+                "lost ownership"
+            );
+            let expected = hash_id(&preview["preflight"])?;
+            let check_ms = started.elapsed().as_millis();
+            eprintln!(
+                "{}",
+                json!({"packet":ordinal,"accepted":summary["parts"],"claims":summary["claims"],"held":summary["held_edges"],"verify_ms":inspect_ms,"prepare_ms":check_ms-inspect_ms,"first":meta["first"],"end":meta["end"]})
+            );
+            let response = respond_ordered(
+                root,
+                ordinal,
+                Some(key),
+                Some(expected),
+                Some(&tip),
+                false,
+                None,
+                budget,
+                parallel,
+                None,
+            )
+            .await?;
+            ensure!(
+                response["received"] == expected && response["processed"] == meta["end"],
+                "check response before continuing"
+            );
+            calls += 1;
+            tip = expected.to_owned();
+            eprintln!(
+                "{}",
+                json!({"received_through":response["processed"],"cycle_ms":started.elapsed().as_millis(),"receipt":tip,"input":response["summary"]["input"],"output":response["summary"]["output"],"checks":response["summary"]["counts"]})
+            );
+        }
     }
 }
 
