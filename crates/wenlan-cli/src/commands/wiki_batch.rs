@@ -271,18 +271,26 @@ pub async fn run(args: Batch) -> Result<()> {
                         && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1"),
                     "use the dedicated model-free server"
                 );
-                let _exclusive = project_batch::ProjectWriter::exclusive(&root)?;
-                let writer = project_batch::ProjectWriter::open(&root, packet)?;
+                let publication_root = root.clone();
+                let publisher = tokio::task::spawn_blocking(move || {
+                    project_batch::ProjectWriter::exclusive(&publication_root)
+                });
+                let cut = tokio::sync::Mutex::new(());
                 // A validated result can occupy at most one slot per source.
                 // Bound memory by this packet, not by the HTTP window: slow OKF
                 // persistence must not stop the network when all slots are busy.
-                let route = writer.route(packet, through_packet.unwrap_or(packet))?;
+                let route = project_batch::ProjectWriter::planned_route(
+                    &root,
+                    packet,
+                    through_packet.unwrap_or(packet),
+                )?;
                 let capacity = route.iter().map(|p| p.2).max().unwrap_or(1).max(width);
-                let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+                let (tx, mut rx) = tokio::sync::mpsc::channel(capacity);
                 let network = async {
                     let tx = tx;
                     let mut stats = Vec::new();
                     for (n, digest, count) in route {
+                        let _packet = cut.lock().await;
                         anyhow::ensure!(!tx.is_closed(), "local writer stopped");
                         eprintln!(
                             "{}",
@@ -327,6 +335,27 @@ pub async fn run(args: Batch) -> Result<()> {
                     })
                 };
                 let (api, local) = tokio::join!(network, async {
+                    // Every update is already on disk before tx.send. While an older
+                    // writer drains, keep the paid stream moving. Take over between
+                    // packets, replay all receipts up to that cut, then consume deltas.
+                    let _exclusive = publisher.await??;
+                    let boundary = cut.lock();
+                    tokio::pin!(boundary);
+                    let mut open = true;
+                    let guard = loop {
+                        tokio::select! {
+                            biased;
+                            g = &mut boundary => break g,
+                            row = rx.recv(), if open => open = row.is_some(),
+                        }
+                    };
+                    while rx.try_recv().is_ok() {}
+                    let path = root.clone();
+                    let writer = tokio::task::spawn_blocking(move || {
+                        project_batch::ProjectWriter::open(&path, packet)
+                    })
+                    .await??;
+                    drop(guard);
                     let r = publish_ready(&root, space, writer, rx).await;
                     if let Err(e) = &r {
                         eprintln!("local writer stopped; draining paid requests: {e}");

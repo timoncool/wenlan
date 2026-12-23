@@ -504,6 +504,24 @@ impl ProjectWriter {
         );
         let queue = queue_snapshot(&self.root)?;
         ensure!(queue["projection"] == self.generation, "changed projection");
+        Self::planned_route(&self.root, first, last)
+    }
+    pub fn planned_route(
+        root: &Path,
+        first: usize,
+        last: usize,
+    ) -> Result<Vec<(usize, String, usize)>> {
+        let (m, _) = active(root)?;
+        ensure!(
+            first > 0 && first <= last && last <= m.packets.len(),
+            "invalid range"
+        );
+        let queue = queue_snapshot(root)?;
+        ensure!(
+            queue["plan"] == sha(fs::read(root.join("plan.json"))?)
+                && read::<V>(&root.join("verified.json"))?["sha"] == queue["plan"],
+            "unverified plan"
+        );
         let mut route = Vec::new();
         for n in first..=last {
             let p = &m.packets[n - 1];
