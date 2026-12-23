@@ -113,16 +113,17 @@ impl Modules {
         )
     }
     pub(super) fn load(entries: &[Entry], docs: &[Vec<u8>]) -> Self {
-        Self::with_local(entries, docs, &HashMap::new())
+        Self::with_local(entries, docs, &HashMap::new(), &HashMap::new())
     }
 
     // Local-only declarations can establish module topology, but never enter
     // the provider projection, claims, or production graph. The only accepted
-    // extra input is the exact snapshot digest for a current held origin.
+    // extra inputs are hash-bound to the current held source or local snapshot.
     pub(super) fn with_local(
         entries: &[Entry],
         docs: &[Vec<u8>],
         held: &HashMap<String, String>,
+        originals: &HashMap<String, Vec<u8>>,
     ) -> Self {
         let mut m = Self::default();
         let files: Vec<_> = entries
@@ -136,7 +137,13 @@ impl Modules {
                     if !local_origin(o) {
                         return None;
                     }
-                    Some((o.path.replace('\\', "/"), held.get(&e.hash)?.as_bytes()))
+                    Some((
+                        o.path.replace('\\', "/"),
+                        originals
+                            .get(&o.path)
+                            .map(Vec::as_slice)
+                            .or_else(|| held.get(&e.hash).map(String::as_bytes))?,
+                    ))
                 })
             })
             .map(|(file, text)| {

@@ -3,6 +3,7 @@
 use super::*;
 use syn::visit::{self, Visit};
 mod modules;
+mod originals;
 
 #[derive(Default)]
 struct Bodies {
@@ -279,23 +280,41 @@ async fn live_calls() -> Result<()> {
         .map(|e| e.hash.clone())
         .collect();
     let mut held = HashMap::new();
+    let mut originals = HashMap::new();
     if !wanted.is_empty() {
         let profile = frozen_profile(&root, &manifest)?;
         if let Some(file) = &profile.snapshot {
-            held = input::snapshot(file, profile.edit_targets)
-                .await?
-                .into_iter()
-                .filter(|d| wanted.contains(&d.digest))
-                .map(|d| (d.digest, d.text))
+            if let Some(base) = std::env::var_os("WENLAN_AUDIT_CHECKOUT") {
+                originals = originals::originals(file, &entries, Path::new(&base)).await?;
+            }
+            let remaining: HashSet<_> = entries
+                .iter()
+                .filter(|e| {
+                    wanted.contains(&e.hash)
+                        && e.origins
+                            .iter()
+                            .any(|o| modules::local_origin(o) && !originals.contains_key(&o.path))
+                })
+                .map(|e| &e.hash)
                 .collect();
+            if !remaining.is_empty() {
+                held = input::snapshot(file, profile.edit_targets)
+                    .await?
+                    .into_iter()
+                    .filter(|d| remaining.contains(&d.digest))
+                    .map(|d| (d.digest, d.text))
+                    .collect();
+            }
         }
     }
     eprintln!(
-        "private syntax inputs verified {}/{}",
+        "original paths verified {}; fallback snapshot texts {}; held digests {}",
+        originals.len(),
         held.len(),
         wanted.len()
     );
-    let modules = modules::Modules::with_local(&entries, &docs, &held);
+    let modules = modules::Modules::with_local(&entries, &docs, &held, &originals);
+    drop(originals);
     eprintln!(
         "modules (files, reachable, broken, leading declarations): {:?}",
         modules.stats()
