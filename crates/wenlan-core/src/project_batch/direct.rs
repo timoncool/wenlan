@@ -256,12 +256,36 @@ fn preserve_threshold_without_altering_other_languages() {
         )
     }
 }
+// This is a generator failure record, not a claim about the product. Do
+// not generalise to other errors, logs, instructions or issue descriptions.
+pub(super) fn diagnostic(s: &V) -> bool {
+    s["kind"] == "data"
+        && s["role"] == "source"
+        && s["start"] == 0
+        && s["file"].as_str().is_some_and(|s| s.ends_with(".json"))
+        && s["text"]
+            .as_str()
+            .is_some_and(|t| t.trim() == r#"{"error":"the assistant returned no JSON object"}"#)
+}
+#[test]
+fn error_evidence_is_not_a_generic_discard_filter() {
+    let mut s = json!({"file":"x.json","kind":"data","role":"source","start":0,"text":r#"{"error":"the assistant returned no JSON object"}"#});
+    assert!(diagnostic(&s));
+    s["text"] = json!(r#"{"error":"the assistant returned no JSON object","detail":"important"}"#);
+    assert!(!diagnostic(&s));
+    s["text"] = json!(r#"{"error":"failed to import"}"#);
+    assert!(!diagnostic(&s));
+}
 fn supported(check: &V, src: &[V]) -> Result<V> {
     let report = &check["report"];
     ensure!(check["invalid"] == json!([]), "invalid source or line");
     let mut headings = vec![];
     for skip in report["gaps"].as_array().context("gaps")? {
         let i = contract::index(skip, src.len())?;
+        if skip["reason"] == "skipped" && diagnostic(&src[i]) {
+            headings.push(json!({"part":i+1,"reason":"diagnostic:no-json-object","text":src[i]["text"],"document":src[i]["id"],"start":src[i]["start"],"provider_reason":skip["provider_reason"]}));
+            continue;
+        }
         ensure!(
             skip["reason"] == "skipped" && structure(&src[i]),
             "unaccounted source part {}",
@@ -429,7 +453,12 @@ pub fn accept_direct(root: &Path, tip: &str, cite: &[String], supplement: &[Stri
         .iter()
         .map(|r| r["knowledge"]["skipped"].as_array().unwrap().len())
         .sum::<usize>();
-    let summary = json!({"plan":plan,"through":tip,"claims":claims,"parts":parts,"structural_headings":headings,"parts_with_claims":parts-headings,"held_edges":held,"requests_including_retries":cursor["history"].as_array().unwrap().len(),"all_input_tokens":totals[0],"all_output_tokens":totals[1],"all_cached_tokens":totals[2]});
+    let diagnostics = accepted
+        .iter()
+        .flat_map(|r| r["knowledge"]["skipped"].as_array().unwrap())
+        .filter(|r| r["reason"] == "diagnostic:no-json-object")
+        .count();
+    let summary = json!({"plan":plan,"through":tip,"claims":claims,"parts":parts,"structural_headings":headings-diagnostics,"technical_diagnostics":diagnostics,"parts_with_claims":parts-headings,"held_edges":held,"requests_including_retries":cursor["history"].as_array().unwrap().len(),"all_input_tokens":totals[0],"all_output_tokens":totals[1],"all_cached_tokens":totals[2]});
     let payload = json!({"summary":summary,"accepted":accepted});
     let digest = sha(payload.to_string());
     save(&dir.join(format!("{digest}.accepted")), &payload)?;

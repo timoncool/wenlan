@@ -511,12 +511,13 @@ pub fn materialize(root: &Path) -> Result<V> {
                         && end <= src.len()
                         && x["knowledge"]["skipped"]
                             .as_array()
-                            .is_some_and(|v| v.iter().all(|s| s["reason"]
-                                == "structural:markdown-heading"
-                                && contract::index(s, end - start)
-                                    .is_ok_and(|k| s["document"] == src[start + k]["id"]
-                                        && s["start"] == src[start + k]["start"]
-                                        && s["text"] == src[start + k]["text"]))),
+                            .is_some_and(|v| v.iter().all(|s| contract::index(s, end - start)
+                                .is_ok_and(|k| (s["reason"] == "structural:markdown-heading"
+                                    || (s["reason"] == "diagnostic:no-json-object"
+                                        && super::direct::diagnostic(&src[start + k])))
+                                    && s["document"] == src[start + k]["id"]
+                                    && s["start"] == src[start + k]["start"]
+                                    && s["text"] == src[start + k]["text"]))),
                     "invalid interval"
                 );
                 n += pages.accept(
