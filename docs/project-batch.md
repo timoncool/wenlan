@@ -238,6 +238,21 @@ measurement record from review-scoped research data. Unrecognized payloads
 topic, privacy and credential checks still apply. Raw results must not be
 confused with a verified claim about the current release.
 
+Enable `structured_documents` for mixed notes and scoped comparison
+reports. The parent remains held. Markdown uses CommonMark heading offsets,
+never headings inside code or quotations. A section needs a named project
+in its heading and must include all children, including exceptions, without
+foreign markers. The local origin records the parent hash and byte range.
+For comparisons only, the field projection preserves all revision hashes
+and positions. Titles matching the other-topic rule remain local; explicit
+markers and zero-based indices in the ledger disclose those gaps. Neither
+projection is evidence that its entire parent was processed.
+
+Component labels on earlier jobs which did not include them can be
+recovered locally when rendering, using the adopted profile and the
+original document reference. Labels describe provenance, not an inferred
+edge. They cannot make an unsupported graph link valid.
+
 `trace [--projection <id>] [--document <digest-prefix>]` is read-only.
 It validates the ledger and the materialized request bodies, including
 reserved packets carried into a staged projection. Use at least 16 hex

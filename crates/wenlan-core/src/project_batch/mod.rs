@@ -85,6 +85,9 @@ struct Project {
     /// Explicit paths for structured measurements and comparison results, not raw logs.
     #[serde(default)]
     research_evidence: String,
+    /// Preserve mixed parents and recover complete independently scoped sections.
+    #[serde(default)]
+    structured_documents: bool,
     #[serde(default)]
     snapshot: Option<PathBuf>,
     #[serde(default)]

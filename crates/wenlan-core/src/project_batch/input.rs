@@ -5,6 +5,8 @@ mod holds;
 pub use holds::audit_holds;
 #[path = "evidence.rs"]
 mod evidence;
+#[path = "sections.rs"]
+mod sections;
 #[path = "source_symbols.rs"]
 mod source_symbols;
 #[allow(dead_code)]
@@ -360,6 +362,10 @@ pub(super) async fn collect(p: &Project, root: &Path) -> Result<Vec<Document>> {
         let policy = Policy::new(p)?;
         supplement_turns(&mut docs, &policy);
     }
+    if p.structured_documents {
+        let policy = Policy::new(p)?;
+        sections::supplement(&mut docs, &policy);
+    }
     ensure!(!docs.is_empty(), "no input documents");
     Ok(docs)
 }
@@ -439,6 +445,9 @@ pub(super) fn supplement_turns(docs: &mut Vec<Document>, policy: &Policy) {
             out
         })
         .collect();
+    merge_units(docs, extra);
+}
+fn merge_units(docs: &mut Vec<Document>, extra: Vec<Vec<(String, String, Origin)>>) {
     let mut ids: HashMap<_, _> = docs
         .iter()
         .enumerate()
