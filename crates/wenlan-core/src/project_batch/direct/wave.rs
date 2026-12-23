@@ -12,27 +12,38 @@ pub(super) fn prior_inputs(
     q: &V,
     cursor: &V,
 ) -> Result<HashMap<String, (String, usize)>> {
-    let mut seen = HashMap::new();
-    for p in &m.packets {
-        let prior = if !q["jobs"][&p.digest].is_null() {
-            usize::MAX
-        } else {
-            cursor["packets"][&p.digest].as_u64().unwrap_or(0) as usize
-        };
-        if prior == 0 {
-            continue;
-        }
-        let mut i = 0;
-        provider::visit_inputs(root, p, |_, rows| {
-            for r in rows {
-                if i < prior {
-                    seen.entry(sha(r["text"].as_str().context("previous input")?))
-                        .or_insert_with(|| (p.digest.clone(), i + 1));
-                }
-                i += 1;
+    // Parallelize verification, not tie-breaking. The earliest occurrence
+    // must be identical at every Rayon width and after a process restart.
+    let histories = m
+        .packets
+        .par_iter()
+        .map(|p| -> Result<Vec<String>> {
+            let prior = if !q["jobs"][&p.digest].is_null() {
+                usize::MAX
+            } else {
+                cursor["packets"][&p.digest].as_u64().unwrap_or(0) as usize
+            };
+            if prior == 0 {
+                return Ok(Vec::new());
             }
-            Ok(())
-        })?;
+            let mut hashes = Vec::new();
+            provider::visit_inputs(root, p, |_, rows| {
+                for r in rows {
+                    if hashes.len() < prior {
+                        hashes.push(sha(r["text"].as_str().context("previous input")?));
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(hashes)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut seen = HashMap::new();
+    for (p, hashes) in m.packets.iter().zip(histories) {
+        for (i, hash) in hashes.into_iter().enumerate() {
+            seen.entry(hash)
+                .or_insert_with(|| (p.digest.clone(), i + 1));
+        }
     }
     Ok(seen)
 }

@@ -361,6 +361,9 @@ fn closed(dir: &Path, p: &Packet) -> Result<bool> {
             "format-hold",
             "incomplete",
             "provider-hold",
+            // A timed-out attempt stays permanently reserved. No receipt
+            // means tasks() cannot send a retry for this interval.
+            "transport-hold",
         ]
         .iter()
         .any(|f| path.join(f).is_file())
@@ -380,18 +383,65 @@ pub async fn correct(
     manual_retry: bool,
     tx: Ready,
 ) -> Result<V> {
-    correct_limited(
-        root,
-        key,
-        first,
-        last,
-        width,
-        follow,
-        manual_retry,
-        tx,
-        std::sync::Arc::new(tokio::sync::Semaphore::new(width)),
-    )
-    .await
+    ensure!(
+        first > 0 && last >= first && (1..=32).contains(&width),
+        "invalid repair range"
+    );
+    let (m, _) = active(root)?;
+    ensure!(last <= m.packets.len(), "invalid repair range");
+    let q = queue_snapshot(root)?;
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(width));
+    // Waiting for legacy Batch status is a single operation on the provider
+    // queue. Regular packets have independent ownership and no such barrier.
+    if first == last || (first..=last).any(|n| !q["jobs"][&m.packets[n - 1].digest].is_null()) {
+        return correct_limited(
+            root,
+            key,
+            first,
+            last,
+            width,
+            follow,
+            manual_retry,
+            tx,
+            slots,
+        )
+        .await;
+    }
+    let mut pending = first..=last;
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut rounds = Vec::new();
+    let mut failure = None;
+    loop {
+        while tasks.len() < width {
+            let Some(n) = pending.next() else { break };
+            let (root, key, tx, slots) =
+                (root.to_owned(), key.to_owned(), tx.clone(), slots.clone());
+            tasks.spawn(async move {
+                correct_limited(&root, &key, n, n, width, follow, manual_retry, tx, slots)
+                    .await
+                    .with_context(|| format!("repair packet {n}"))
+            });
+        }
+        let Some(done) = tasks.join_next().await else {
+            break;
+        };
+        match done.map_err(anyhow::Error::from).and_then(|v| v) {
+            Ok(mut v) => {
+                if let Some(rows) = v["rounds"].as_array_mut() {
+                    rounds.append(rows);
+                }
+            }
+            Err(e) => {
+                eprintln!("repair retained: {e:#}");
+                failure.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    rounds.sort_by_key(|v| (v["repair_packet"].as_u64(), v["round"].as_u64()));
+    Ok(json!({"rounds":rounds}))
 }
 
 // Each packet owns its repair chain, not the transport. Keep one global
@@ -439,6 +489,38 @@ pub async fn correct_limited(
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
         let _single = lock(&dir.join("corrections").join(&p.digest))?;
+        if manual_retry && !legacy {
+            ensure!(closed(&dir, p)?, "primary transport not settled");
+            // Do not race an automatic pass, even if an operator supplied a
+            // range covering not-yet-ready packets. This guard is checked
+            // while we hold the same per-digest lock as the automatic stage.
+            for (_, lane) in lanes(&dir, &p.digest, 0)? {
+                let repair = lane.join("repair");
+                if !repair.is_dir() {
+                    continue;
+                }
+                for pos in fs::read_dir(repair)? {
+                    let unit = pos?.path();
+                    for pass in 2..=LAST {
+                        let child = unit.join(pass.to_string());
+                        if !child.try_exists()? {
+                            continue;
+                        }
+                        let group = child.join("group");
+                        let physical = if group.try_exists()? {
+                            let meta: V = read(&group)?;
+                            dir.join("corrections/groups").join(hash_id(&meta["id"])?)
+                        } else {
+                            child
+                        };
+                        ensure!(
+                            physical.join("receipt").is_file(),
+                            "automatic correction still awaiting receipt"
+                        );
+                    }
+                }
+            }
+        }
         ensure!(
             queue_snapshot(root)?["projection"] == q["projection"],
             "projection changed"
@@ -463,6 +545,12 @@ pub async fn correct_limited(
             } else {
                 tasks(&dir, p, &src)?
             };
+            if manual_retry {
+                ensure!(
+                    todo.iter().all(|t| t.round == OPERATOR_PASS),
+                    "automatic rounds not complete"
+                );
+            }
             let jobs = todo
                 .into_iter()
                 .filter(|t| t.round == pass)

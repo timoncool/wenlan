@@ -802,12 +802,20 @@ async fn respond_ordered(
             .map(|s| plan::tokens(&s.to_string()))
             .collect::<Vec<_>>();
         let mut known = cursor.clone();
-        for packet in &m.packets {
-            let n = known["packets"][&packet.digest]
-                .as_u64()
-                .unwrap_or_default() as usize;
-            let total = packet.requests.iter().map(|r| r.parts.len()).sum();
-            let occupied = stream::reserved_end(&dir, &packet.digest, n, total)?;
+        // A previous wave may settle in any order. Keep the reservation
+        // checks, but do not serialize the file reads across packets.
+        let ends = m
+            .packets
+            .par_iter()
+            .map(|packet| -> Result<usize> {
+                let n = cursor["packets"][&packet.digest]
+                    .as_u64()
+                    .unwrap_or_default() as usize;
+                let total = packet.requests.iter().map(|r| r.parts.len()).sum();
+                stream::reserved_end(&dir, &packet.digest, n, total)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (packet, occupied) in m.packets.iter().zip(ends) {
             known["packets"][&packet.digest] = json!(occupied);
         }
         ensure!(known["packets"][&p.digest] == first, "overlapping recovery");
