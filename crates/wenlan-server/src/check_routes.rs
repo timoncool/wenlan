@@ -195,7 +195,7 @@ pub async fn handle_check_context(
         hide_unservable_pages(&db, &view, &mut sources).await?;
         Ok::<_, ServerError>((scope, decisions))
     };
-    let (scope, decisions) = match tokio::time::timeout_at(deadline, first).await {
+    let (scope, decisions) = match tokio::time::timeout_at(deadline, db.with_project_reader(first)).await {
         Ok(result) => result?,
         Err(_) => {
             return Ok(Json(ChatContextResponse {
@@ -225,7 +225,7 @@ pub async fn handle_check_context(
             hide_unservable_pages(&db, &view, &mut sources).await?;
             Ok::<_, ServerError>(facts)
         };
-        match tokio::time::timeout_at(deadline, work).await {
+        match tokio::time::timeout_at(deadline, db.with_project_reader(work)).await {
             Ok(result) => result?,
             Err(_) => {
                 tracing::debug!("[check] facts for the prompt passed the budget; left out");

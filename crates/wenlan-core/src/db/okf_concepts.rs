@@ -196,7 +196,7 @@ impl MemoryDB {
         &self,
         page_id: &str,
     ) -> Result<Option<OkfConceptRecord>, WenlanError> {
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         let mut rows = conn
             .query(
                 "SELECT page_id, source_id, concept_id, frontmatter_json, updated_at

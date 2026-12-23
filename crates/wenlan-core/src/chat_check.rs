@@ -603,7 +603,14 @@ pub async fn fact_context(
             else {
                 continue;
             };
-            let mut source = decision_source(db, memory, scope).await?;
+            // A project citation must resolve to a verified topic below.
+            // Do not fetch and sort generic pages only to discard them.
+            let mut source = DecisionSource {
+                memory_id: memory.source_id.clone(),
+                memory_version: memory.version,
+                page: None,
+                link: String::new(),
+            };
             // OKF source pages can cite a particular chunk, not the document ID.
             let mut found = false;
             for hit in hits.iter().filter(|h| &h.source_id == id) {

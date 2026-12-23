@@ -166,6 +166,55 @@ pub(super) struct Dispatch {
 }
 tokio::task_local! { static WRITES: Dispatch; }
 
+// Only the hook's pure SELECTs can opt into the snapshot. No mutation,
+// spawned task, or other database can inherit the connection. Opening the
+// snapshot here avoids queuing behind every stage of an active import.
+struct ProjectReader {
+    owner: Weak<tokio::sync::Mutex<Conn>>,
+    reader: Arc<tokio::sync::Mutex<Conn>>,
+}
+tokio::task_local! { static PROJECT_READER: ProjectReader; }
+
+impl MemoryDB {
+    pub async fn with_project_reader<F: Future>(&self, work: F) -> F::Output {
+        if std::env::var("WENLAN_BATCH_ONLY").as_deref() != Ok("1") || self.embedder_ready() {
+            return work.await;
+        }
+        self.with_import_snapshot(work).await
+    }
+
+    async fn with_import_snapshot<F: Future>(&self, work: F) -> F::Output {
+        let Ok(reader) = self._db.connect() else {
+            return work.await;
+        };
+        // Only WAL permits this without blocking the writer. In-memory
+        // databases have no shared WAL. Never change the journal mode here.
+        let wal = async {
+            let mut rows = reader.query("PRAGMA journal_mode", ()).await.ok()?;
+            rows.next().await.ok()??.get::<String>(0).ok()
+        }.await;
+        if wal.as_deref() != Some("wal")
+            || reader.execute_batch("PRAGMA foreign_keys=ON; PRAGMA query_only=ON; BEGIN;")
+                .await.is_err()
+        {
+            return work.await;
+        }
+        // The connection is not pooled: dropping the scoped future also
+        // closes its transaction on cancellation/timeout.
+        PROJECT_READER.scope(ProjectReader {
+            owner: Arc::downgrade(&self.conn),
+            reader: Arc::new(tokio::sync::Mutex::new(reader)),
+        }, work).await
+    }
+
+    pub(super) async fn context_read(&self) -> tokio::sync::OwnedMutexGuard<Conn> {
+        let reader = PROJECT_READER.try_with(|r| {
+            (r.owner.as_ptr() == Arc::as_ptr(&self.conn)).then(|| Arc::clone(&r.reader))
+        }).ok().flatten().unwrap_or_else(|| Arc::clone(&self.conn));
+        reader.lock_owned().await
+    }
+}
+
 // A statement belongs to exactly one connection and its single writer;
 // never share a cursor across DBs, tasks or requests. Only static SQL with
 // a complete parameter set is eligible. Reset after errors as well as DONE.
@@ -540,6 +589,36 @@ async fn local_db() -> (MemoryDB, tempfile::TempDir) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn import_reader_is_query_only_does_not_wait_for_writer_and_keeps_its_snapshot() {
+        let (db, _dir) = local_db().await;
+        let (other, _other_dir) = local_db().await;
+        let writer = db.conn.lock().await;
+        writer.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE snapshot_probe(n); INSERT INTO snapshot_probe VALUES(1);").await.unwrap();
+        let read = async {
+            let reader = db.context_read().await;
+            assert!(reader.execute("DELETE FROM snapshot_probe", ()).await.is_err());
+            let count = |conn: Conn| async move {
+                let mut rows = conn.query("SELECT COUNT(*) FROM snapshot_probe", ()).await.unwrap();
+                rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+            };
+            assert_eq!(count(reader.clone()).await, 1);
+            writer.execute("INSERT INTO snapshot_probe VALUES(2)", ()).await.unwrap();
+            assert_eq!(count(reader.clone()).await, 1);
+            assert_eq!(count(writer.clone()).await, 2);
+            let second = other.context_read().await;
+            assert!(other.conn.try_lock().is_err());
+            drop(second);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), db.with_import_snapshot(read))
+            .await.unwrap();
+        assert!(db.conn.try_lock().is_err());
+        drop(writer);
+        let primary = db.context_read().await;
+        assert!(db.conn.try_lock().is_err());
+        drop(primary);
+    }
 
     #[tokio::test]
     async fn alias_membership_matches_scan_after_archive_auto_alias_edit_and_rollback() {

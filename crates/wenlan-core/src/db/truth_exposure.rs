@@ -392,7 +392,7 @@ impl MemoryDB {
         if page_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         Self::page_truth_states_on_conn(&conn, page_ids).await
     }
 

@@ -26112,7 +26112,7 @@ impl MemoryDB {
             return Ok(None);
         };
 
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         let mut rows = conn
             .query("SELECT name FROM spaces WHERE name = ?1", [name])
             .await
@@ -30111,7 +30111,7 @@ impl MemoryDB {
         let fetch_limit = (limit * 3) as i64;
 
         let t_lock = std::time::Instant::now();
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         log::warn!(
             "[memory_db] timing: conn_lock={}ms",
             t_lock.elapsed().as_millis()
@@ -30921,7 +30921,7 @@ impl MemoryDB {
                 .map(|id| libsql::Value::Text(id.clone()))
                 .collect();
             let mut entity_names: HashMap<String, String> = HashMap::new();
-            let conn = self.conn.lock().await;
+            let conn = self.context_read().await;
             if let Ok(mut rows) = conn.query(&sql, params).await {
                 loop {
                     let row = match rows.next().await {
@@ -32605,7 +32605,7 @@ impl MemoryDB {
         if entity_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         let placeholders: Vec<String> = (1..=entity_ids.len()).map(|i| format!("?{i}")).collect();
         let scope_parameter = entity_ids.len() + 1;
         let (join, scope_sql, scope_value) = match scope {
@@ -32670,7 +32670,7 @@ impl MemoryDB {
             .enumerate()
             .map(|(i, id)| (id.as_str(), i))
             .collect();
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         let placeholders: Vec<String> = (1..=ranked_anchor_ids.len())
             .map(|i| format!("?{i}"))
             .collect();
@@ -32783,7 +32783,7 @@ impl MemoryDB {
             return Ok(out);
         }
 
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         let mut frontier: Vec<String> = seed_ids.to_vec();
 
         for _hop in 0..depth {
@@ -37949,7 +37949,7 @@ impl MemoryDB {
         limit: usize,
         include_held: bool,
     ) -> Result<Vec<MemoryItem>, WenlanError> {
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
 
         let hidden_by_superseder = not_hidden_by_superseder(scope, "memories");
         let held_filter = if include_held {
@@ -38233,7 +38233,7 @@ impl MemoryDB {
              WHERE {conditions_sql}
              GROUP BY source_id"
         );
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         let mut rows = conn
             .query(&sql, libsql::params_from_iter(values))
             .await
@@ -62766,7 +62766,7 @@ impl MemoryDB {
         &self,
         memory_source_id: &str,
     ) -> Result<Vec<crate::pages::Page>, WenlanError> {
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         let mut rows = conn
             .query(
                 "SELECT c.id, c.title, c.summary, c.content, c.entity_id, c.space,
@@ -65896,7 +65896,7 @@ impl MemoryDB {
 
     /// Get a value from the app_metadata key-value store.
     pub async fn get_app_metadata(&self, key: &str) -> Result<Option<String>, WenlanError> {
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         let mut rows = conn
             .query(
                 "SELECT value FROM app_metadata WHERE key = ?1",

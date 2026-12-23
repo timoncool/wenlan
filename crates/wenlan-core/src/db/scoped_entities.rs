@@ -457,7 +457,7 @@ impl MemoryDB {
         if let Some(value) = scope_value {
             params.push(value);
         }
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         let mut rows = conn
             .query(&sql, params)
             .await
@@ -495,7 +495,7 @@ impl MemoryDB {
         let embedding = self.get_or_compute_embedding(query)?;
         let vec_str = Self::vec_to_sql(&embedding);
 
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         // G6 Stage 2 PR 2c sub-step 1: selection now ranks on the
         // `kind='entity'` shadow page's own embedding/space (via
         // `entity_page_map` joined to `pages`) instead of brute-forcing
