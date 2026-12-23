@@ -21,6 +21,7 @@ mod trace;
 pub use trace::trace;
 mod source_audit;
 pub use source_audit::audit_chats;
+mod context_scope;
 mod diagnostics;
 mod github;
 mod graph;
@@ -107,6 +108,9 @@ struct Project {
     /// Complete, project-specific logger tags, not a keyword denylist.
     #[serde(default)]
     engine_log_tags: Vec<String>,
+    /// Disambiguate shared model names in otherwise foreign transcripts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_identity: Option<context_scope::Identity>,
     /// Positive attribution for local-only discovery. Never an implicit upload grant.
     roots: String,
     anchors: String,

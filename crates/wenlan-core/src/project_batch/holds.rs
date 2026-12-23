@@ -78,6 +78,9 @@ fn classify(policy: &Policy, e: &Entry, s: &str) -> (String, BTreeSet<String>) {
         (false, false) => "unattributed",
     };
     let mut reasons = BTreeSet::new();
+    if e.decision == "hold:foreign-context" {
+        reasons.insert("shared-name-in-another-workflow".into());
+    }
     if e.decision == "hold:secrets" {
         for m in SECRET.find_iter(s) {
             reasons.insert(secret_type(m.as_str()).to_owned());

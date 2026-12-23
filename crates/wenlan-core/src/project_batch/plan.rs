@@ -715,6 +715,7 @@ async fn build(
         .collect();
     let mut texts: Vec<_> = docs.into_iter().map(|d| d.text).collect();
     policy.conversations(&mut entries, &texts);
+    let conflicts = context_scope::check(p.context_identity.as_ref(), &mut entries, &texts)?;
     let logs = diagnostics::Filter::new(&p.engine_log_tags)?;
     entries
         .par_iter_mut()
@@ -789,6 +790,9 @@ async fn build(
     }
     let mut stats = json!({"project":p.name,"records":origins,"documents":entries.len(),"source_bytes":bytes,"by_status_documents_records_bytes":counts,"workers":rayon::current_num_threads()});
     stats["cleaned_texts"] = json!(entries.iter().filter(|e| e.hash != e.clean).count());
+    if !conflicts.is_empty() {
+        stats["conflicting_threads"] = json!(conflicts);
+    }
     if numbered {
         stats["wire_version"] = json!(2);
     }
@@ -835,6 +839,18 @@ async fn build(
                     mapping.insert(orig, priority.len());
                     priority.push(i);
                     unchanged += 1;
+                } else if new.decision == "hold:foreign-context"
+                    && p.context_identity.is_some()
+                    && (new.clean == e.clean || {
+                        let mut masked = texts[i].clone();
+                        redact_transfer(&mut masked);
+                        sha(masked) == e.clean
+                    })
+                {
+                    // Same material, conflicting project attribution. Keep it
+                    // locally. Do not map it to a paid part: schedule must
+                    // still fail if it was ever reserved.
+                    continue;
                 } else if recorded_cleanup
                     && matches!(new.decision.as_str(), "ready" | "local:diagnostic")
                 {

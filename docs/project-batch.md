@@ -40,6 +40,17 @@ another pin to check the content. Binary objects and symlinks are inventoried,
 not executed. Pinned source is historical evidence. Working folders do not
 automatically include arbitrary older revisions or unpack archives.
 
+**Ambiguous conversation names.** A shared engine can turn up in a
+different application's catalog. For mixed archives set `context_identity`
+to an object with `project` (strong project identifiers) and `competing`
+(different application/workflow identifiers). Both are nonempty regexes.
+After timeline resolution, a competing thread with no project evidence
+cannot admit turns on a shared name alone. The local ledger keeps these
+as `hold:foreign-context` and inventory maps each thread hash to a witness
+document. This is a conflict, not a deletion or evidence of completeness.
+Check the witnesses before adoption. An independent origin protects a
+shared document, and no change is allowed to a reserved request.
+
 **Project diagnostic output.** Set `engine_log_tags` to the exact,
 case-sensitive names printed by the project's loggers (without brackets).
 In prose sources only, an anchored `[tag] message` line is retained locally
