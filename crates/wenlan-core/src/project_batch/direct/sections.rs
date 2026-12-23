@@ -1,6 +1,57 @@
 //! Give each line range of a long input a required answer while preserving
 //! the original slot, line numbers and the full text for cross-references.
 use super::*;
+// Models sometimes put supported claims inside the next section. Assign
+// coverage from the actual in-file citations, not the JSON field alone.
+// Preserve original placement. No borrowing from other sources or punctuation.
+pub(super) fn locate(src: &[V], answer: &V, sections: &mut [V]) -> Result<()> {
+    for span in sections {
+        let part = contract::index(span, src.len())?;
+        let a = span["start"].as_u64().context("start")?;
+        let b = span["end"].as_u64().context("end")?;
+        let lines = src[part]["text"]
+            .as_str()
+            .context("text")?
+            .split('\n')
+            .collect::<Vec<_>>();
+        let items = answer[slot(part)]["items"].as_array().context("claims")?;
+        let actual = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                item["lines"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(V::as_u64)
+                    .any(|n| {
+                        (a..=b).contains(&n)
+                            && lines
+                                .get(n as usize - 1)
+                                .is_some_and(|s| s.chars().any(char::is_alphanumeric))
+                    })
+                    .then_some(i + 1)
+            })
+            .collect::<Vec<_>>();
+        span["anchored_in_field"] = span["anchored"].clone();
+        span["anchored"] = json!(!actual.is_empty());
+        span["cited_by"] = json!(actual);
+    }
+    Ok(())
+}
+#[test]
+fn misplaced_claim_must_cite_its_own_nonempty_text() -> Result<()> {
+    let src = [json!({"text":"first\n}\nthird"}), json!({"text":"other"})];
+    let mut spans = json!([{"part":1,"start":1,"end":1,"anchored":false},{"part":1,"start":2,"end":2,"anchored":false},{"part":2,"start":1,"end":1,"anchored":false}]);
+    locate(
+        &src,
+        &json!({"p0001":{"items":[{"lines":[1,2]}]},"p0002":{"items":[]}}),
+        spans.as_array_mut().unwrap(),
+    )?;
+    assert_eq!(spans[0]["cited_by"], json!([1]));
+    assert_eq!(spans[1]["anchored"], false);
+    assert_eq!(spans[2]["anchored"], false);
+    Ok(())
+}
 pub(super) fn ranges(text: &str) -> Vec<(usize, usize)> {
     let lines: Vec<_> = text.split('\n').collect();
     let n = lines.len();

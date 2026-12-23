@@ -97,7 +97,8 @@ fn preflight(src: &[V], body: &V) -> Result<()> {
 fn evaluate(src: &[V], raw: &V) -> Result<V> {
     let response = json!({"response":{"body":raw,"status_code":200},"error":null});
     let (mut result, n, out) = contract::decode(&response)?;
-    let sections = sections::unpack(src, &mut result)?;
+    let mut sections = sections::unpack(src, &mut result)?;
+    sections::locate(src, &result, &mut sections)?;
     let mut items = vec![];
     let mut skipped = vec![];
     let mut failures = vec![];
