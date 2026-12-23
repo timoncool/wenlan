@@ -519,6 +519,15 @@ shows `original_state` and `original_gap_reason`. `unresolved_routes` counts
 the original gap once by reason and available source neighbourhood. A
 neighbour can restore context, but does not establish evidence for the gap.
 
+Use `recovery-plan [--projection <id>]` for the complete read-only inventory
+of original partial and unresolved positions. Keys bind ledger, packet,
+request and one-based part. The target and its neighbours have separate
+byte ranges and hashes; neighbours are never a substitute citation.
+`recovery_counts` is also available in trace. Partial results are retained;
+unknown charges and missing receipts require reconciliation, and privacy
+or provider holds stay separate. An explicit skip with neighbours can be
+reviewed in context. No lane grants permission to send, advances receipt
+state, or treats a skipped item as knowledge.
 Unique bytes plus exact reuse must equal reconstructed bytes. This equality
 only covers ready documents. Held and local records have separate counts.
 An API completion is not a checked response. Even a checked response

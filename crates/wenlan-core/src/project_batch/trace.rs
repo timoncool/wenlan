@@ -156,15 +156,15 @@ fn nested_trace_cannot_create_verdicts() -> Result<()> {
     Ok(())
 }
 pub fn trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<V> {
-    audit_pool()?.install(|| inspect_trace(root, id, prefix))
+    audit_pool()?.install(|| inspect_trace(root, id, prefix, false))
 }
 
 #[test]
 #[ignore = "requires a complete local direct project; reads receipts without sending"]
 fn reconcile_live_direct_failures() -> Result<()> {
     let root = PathBuf::from(std::env::var_os("WENLAN_TRACE_ROOT").context("WENLAN_TRACE_ROOT")?);
-    let summary = trace(&root, None, None)?;
-    let reasons = &summary["direct_unresolved_by_reason"];
+    let summary = recovery_plan(&root, None)?;
+    eprintln!("repair lanes: {}", summary["recovery_counts"]); let reasons = &summary["direct_unresolved_by_reason"];
     let mut total = 0;
     for n in reasons.as_object().context("missing reasons")?.values() {
         total += n.as_u64().context("invalid count")?;
@@ -176,7 +176,39 @@ fn reconcile_live_direct_failures() -> Result<()> {
     assert!(reasons.get("accepted_missing_in_replay").is_none());
     Ok(())
 }
-fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<V> {
+/// Read-only, content-addressed repair inventory. Not a submission permit.
+pub fn recovery_plan(root: &Path, id: Option<&str>) -> Result<V> {
+    audit_pool()?.install(|| inspect_trace(root, id, None, true))
+}
+
+fn recovery_lane(state: &str, reason: &str, route: &str) -> &'static str {
+    match (state, reason, route) {
+        ("partial", _, _) => "retain_partial",
+        (_, "payment_unknown" | "attempt_without_receipt", _) => "reconcile_charge",
+        (_, "privacy_hold" | "provider_refused", _) => "protected",
+        ("unresolved", "explicit_skip", "same_document" | "same_thread") => "context_review",
+        ("unresolved", "explicit_skip", "isolated") => "isolated_review",
+        _ => "review_receipt",
+    }
+}
+
+#[test]
+fn no_context_can_override_a_hold_or_partial_result() {
+    for route in ["same_document", "same_thread", "isolated"] {
+        for reason in ["payment_unknown", "attempt_without_receipt"] {
+            assert_eq!(recovery_lane("unresolved", reason, route), "reconcile_charge");
+        }
+        for reason in ["privacy_hold", "provider_refused"] {
+            assert_eq!(recovery_lane("unresolved", reason, route), "protected");
+        }
+        assert_eq!(recovery_lane("partial", "explicit_skip", route), "retain_partial");
+    }
+    assert_eq!(recovery_lane("unresolved","explicit_skip","isolated"), "isolated_review");
+    assert_eq!(recovery_lane("unresolved","explicit_skip","same_thread"), "context_review");
+    assert_eq!(recovery_lane("unresolved","unknown","same_thread"), "review_receipt");
+}
+
+fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>, plan_gaps: bool) -> Result<V> {
     let now = std::time::Instant::now();
     let qpath = root.join("queue.json");
     let queue = if qpath.exists() {
@@ -207,6 +239,8 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
     let rebuilt = coverage::rebuild(root, &plan, &entries)?;
     let nearby = surroundings::Nearby::new(&entries);
     let mut context_routes = Counts::new();
+    let mut recovery = BTreeMap::new();
+    let mut lanes = Counts::new();
     let jobs = queue["jobs"].as_object();
     let mut accounted = 0;
     let mut direct = vec![vec![]; entries.len()];
@@ -455,6 +489,19 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
                 // Reused ranges have their own neighbourhood, not another
                 // paid gap. Count the original once, expose each on lookup.
                 if src.doc == i && src.start == s.at {
+                    let reason = gap_reasons.get(&s.part).copied().unwrap_or("unclassified");
+                    let lane = recovery_lane(rc.state, reason, route);
+                    count(&mut lanes, lane, 1);
+                    if plan_gaps {
+                        let (packet, request, part, _) = pointers[s.part];
+                        let key = sha(serde_json::to_vec(&(&plan.ledger, packet, request, part))?);
+                        let bytes = &rebuilt[i][s.at..s.at + s.len];
+                        let row = json!({"packet":packet,"request":request,"part":part,
+                            "state":rc.state,"lane":lane,"reason":reason,"document":e.hash,
+                            "clean":e.clean,"range":[s.at,s.at+s.len],"text_sha":sha(bytes),
+                            "route":route,"context_only":links});
+                        ensure!(recovery.insert(key, row).is_none(), "duplicate recovery position");
+                    }
                     count(&mut context_routes, &format!("{}:{route}",rc.state), 1);
                     if let Some(reason) = gap_reasons.get(&s.part) {
                         count(&mut unresolved_routes,&format!("{reason}:{route}"),1);
@@ -500,11 +547,12 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
     ensure!(context_routes.values().sum::<usize>() ==
         ["unresolved","partial"].iter().map(|k| parts_by_state.get(*k).copied().unwrap_or(0)).sum::<usize>(),
         "missing gap context route");
+    ensure!(!plan_gaps || recovery.len() == lanes.values().sum::<usize>(), "incomplete recovery plan");
     ensure!(unresolved_routes.values().sum::<usize>() == gap_reasons.len(),"lost direct gap reason");
     Ok(
         json!({"ledger":plan.ledger,"jobs":accounted,"documents":inventory,"origins":occurrence,
         "duplicates_by_original_state":copies_by_state,"unresolved_routes":unresolved_routes,
-        "context_routes":context_routes,
+        "context_routes":context_routes,"recovery_counts":lanes,"recovery":recovery,
         "parts_by_state":parts_by_state,"direct_unresolved_by_reason":unresolved_by_reason,
         "unique_bytes_by_state":paid,"reconstructed_bytes_by_state":states,"exact_reuse_bytes":reused,
         "unique_bytes_by_kind_and_state":by_kind,"documents_all_parts_checked":checked,

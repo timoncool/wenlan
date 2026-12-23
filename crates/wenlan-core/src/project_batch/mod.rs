@@ -18,7 +18,7 @@ mod contract;
 pub use acceptance::probe;
 mod coverage;
 mod trace;
-pub use trace::trace;
+pub use trace::{recovery_plan, trace};
 mod source_audit;
 pub use source_audit::audit_chats;
 mod context_scope;

@@ -154,6 +154,11 @@ enum Action {
     },
     /// Last persisted counts and reservations (local, never polls or submits).
     Status,
+    /// List uncovered original positions and context hashes without submitting.
+    RecoveryPlan {
+        #[arg(long)]
+        projection: Option<String>,
+    },
     /// Check exact dedup provenance and receipt coverage without submitting.
     Trace {
         #[arg(long)]
@@ -511,6 +516,7 @@ pub async fn run(args: Batch) -> Result<()> {
             .await?
         }
         Action::Status => project_batch::status(&root)?,
+        Action::RecoveryPlan { projection } => project_batch::recovery_plan(&root, projection.as_deref())?,
         Action::Trace {
             projection,
             document,
