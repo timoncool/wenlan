@@ -7,11 +7,18 @@ use syn::visit::{self, Visit};
 struct Bodies {
     owner: Option<String>,
     calls: HashMap<String, HashSet<String>>,
+    paths: HashMap<String, HashSet<String>>,
+    ambiguous: HashSet<String>,
 }
 
 impl Bodies {
     fn body(&mut self, sig: &syn::Signature, block: &syn::Block) {
         let name = sig.ident.to_string();
+        if self.calls.contains_key(&name) {
+            // The same method name may belong to different impls. Do not
+            // pool them into a positive result for one unqualified owner.
+            self.ambiguous.insert(name.clone());
+        }
         self.calls.entry(name.clone()).or_default();
         let old = self.owner.replace(name);
         self.visit_block(block);
@@ -21,6 +28,22 @@ impl Bodies {
     fn record(&mut self, name: &syn::Ident) {
         if let Some(owner) = &self.owner {
             self.calls.get_mut(owner).unwrap().insert(name.to_string());
+        }
+    }
+
+    fn classify(&self, owner: &str, callee: &str) -> &'static str {
+        if self.ambiguous.contains(owner) {
+            return "ambiguous_owner";
+        }
+        let Some(calls) = self.calls.get(owner) else {
+            return "no_exact_owner";
+        };
+        if self.paths.get(owner).is_some_and(|paths| paths.contains(callee)) {
+            "qualified_match"
+        } else if calls.contains(callee) {
+            "syntactic_match"
+        } else {
+            "not_observed"
         }
     }
 }
@@ -36,6 +59,14 @@ impl<'a> Visit<'a> for Bodies {
         if let syn::Expr::Path(p) = &*n.func {
             if let Some(last) = p.path.segments.last() {
                 self.record(&last.ident);
+            }
+            if p.qself.is_none() && p.path.segments.len() > 1 {
+                if let Some(owner) = &self.owner {
+                    let name = p.path.segments.iter().map(|s| s.ident.to_string())
+                        .collect::<Vec<_>>().join("::");
+                    let prefix = if p.path.leading_colon.is_some() { "::" } else { "" };
+                    self.paths.entry(owner.clone()).or_default().insert(format!("{prefix}{name}"));
+                }
             }
         }
         visit::visit_expr_call(self, n);
@@ -58,10 +89,22 @@ fn siblings_are_not_callers() {
     );
     assert!(b.calls["ready"].is_empty());
     assert!(b.calls["nested"].contains("private_fn"));
+    assert_eq!(b.classify("outer", "assets::missing"), "qualified_match");
+    assert_eq!(b.classify("outer", "other::missing"), "not_observed");
+    assert_eq!(b.classify("ready", "assets::missing"), "not_observed");
     assert_eq!(
         b.calls["outer"],
         HashSet::from(["ready".into(), "missing".into()])
     );
+}
+
+#[test]
+fn same_method_in_different_impls_is_not_a_proven_owner() {
+    let mut b = Bodies::default();
+    b.visit_file(&syn::parse_file(
+        "impl A { fn run(){ abc::parse::<u8>(); } } impl B { fn run(){} }"
+    ).unwrap());
+    assert_eq!(b.classify("run", "abc::parse"), "ambiguous_owner");
 }
 
 #[tokio::test]
@@ -96,8 +139,8 @@ async fn live_calls() -> Result<()> {
         .query(
             "SELECT p.content,o.frontmatter_json FROM okf_concepts o
         JOIN pages p ON p.id=o.page_id WHERE o.source_id=?1 AND p.status='active'
-        AND json_array_length(o.frontmatter_json,'$.wenlan_batch.edges')>0",
-            [std::env::var("WENLAN_AUDIT_SOURCE")?],
+        AND p.space=?2 AND json_array_length(o.frontmatter_json,'$.wenlan_batch.edges')>0",
+            [std::env::var("WENLAN_AUDIT_SOURCE")?, std::env::var("WENLAN_AUDIT_SPACE")?],
         )
         .await?;
     let cite = Regex::new(r" · ([0-9a-f]{16}):[0-9]+–[0-9]+ «")?;
@@ -195,11 +238,7 @@ async fn live_calls() -> Result<()> {
             let category = match parsed.get(&id) {
                 None => "outside_rust",
                 Some(None) => "fragment_or_parse_error",
-                Some(Some(f)) => match f.calls.get(&a) {
-                    None => "no_exact_owner",
-                    Some(c) if c.contains(&b) => "syntactic_match",
-                    Some(_) => "not_observed",
-                },
+                Some(Some(f)) => f.classify(&a, &b),
             };
             *counts.entry((scope, category)).or_default() += 1;
         }
