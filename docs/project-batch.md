@@ -650,6 +650,11 @@ latency; test both retrieval and false positives on each dataset. For a
 paired run use `WENLAN_QA_INFLECTIONS=1` with the specificity settings
 above and the same candidate limit as the server.
 
+With inflections, optional WENLAN_PROJECT_TERMS=1 also ranks nearby
+regular English plural/singular pairs and gives evidence-backed rules
+priority on normative questions. Preserve the original spelling for
+identifier checks. No extra match can relax the citation threshold.
+Use WENLAN_QA_TERMS=1 alongside WENLAN_QA_INFLECTIONS=1 to isolate this change.
 To compare both orders, set `WENLAN_QA_DB` to a WAL database,
 `WENLAN_QA_SPACE` to the project, and `WENLAN_QA_SUITES` to a
 platform path list of independent JSON arrays (id, prompt, expect,

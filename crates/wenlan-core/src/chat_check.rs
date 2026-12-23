@@ -608,15 +608,18 @@ pub async fn fact_context(
     let mut statements = std::collections::HashMap::new();
     if fusion {
         let priority = std::env::var("WENLAN_PROJECT_EVIDENCE").as_deref() == Ok("1");
-        let roots = (priority && crate::retrieval::fts_query::project_inflections()
-            && query.iter().filter(|w| crate::retrieval::fts_query::russian_root(w).is_some())
-                .nth(1).is_some()).then(|| project_roots(&query));
+        let inflect = priority && crate::retrieval::fts_query::project_inflections();
+        let terms = inflect && crate::retrieval::fts_query::project_terms_enabled();
+        let ask_rule = terms && crate::retrieval::fts_query::asks_for_rule(
+            prompt.split(|c: char| !c.is_alphanumeric()),
+        );
+        let roots = if inflect { project_query_roots(prompt, &query, terms) } else { None };
         let mut ranks = Vec::new();
         let mut coverage = std::collections::HashMap::new();
         for item in &memories {
             if item.source_agent.as_deref() == Some(crate::project_batch::PAGE_AGENT) {
                 let mut shared = None;
-                let found = score_statement(&item.content, &item.title, &query, floor, priority, roots.as_ref(), &mut shared);
+                let found = score_statement(&item.content, &item.title, &query, floor, priority, roots.as_ref(), ask_rule, &mut shared);
                 coverage.insert(&item.source_id, shared);
                 statements.insert(&item.source_id, found);
             }
@@ -774,9 +777,35 @@ fn project_statement(
     query: &HashSet<String>,
     floor: FactFloor,
 ) -> Option<String> {
-    score_statement(body, title, query, floor, false, None, &mut None).map(|(_, text)| text)
+    score_statement(body, title, query, floor, false, None, false, &mut None).map(|(_, text)| text)
 }
 
+fn project_query_roots(prompt: &str, query: &HashSet<String>, terms: bool) -> Option<HashSet<String>> {
+    use crate::retrieval::fts_query::{plural_base, russian_root};
+    // Check spelling before tokens() lowercases platform names and identifiers.
+    let plurals: std::collections::HashMap<_, _> = prompt
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|w| terms && query.contains(*w))
+        .filter_map(|w| plural_base(w).map(|base| (w, base)))
+        .collect();
+    if plurals.is_empty() && query.iter().filter(|w| russian_root(w).is_some()).nth(1).is_none() {
+        return None;
+    }
+    let mut roots = project_roots(query);
+    for (plural, base) in plurals {
+        roots.remove(plural);
+        roots.insert(base.to_owned());
+    }
+    Some(roots)
+}
+
+#[test]
+fn expansion_uses_original_spelling() {
+    let text = "Windows APIKeys lib-servers";
+    assert!(project_query_roots(text, &tokens(text), true).is_none());
+    let text = "Windows servers";
+    assert_eq!(project_query_roots(text, &tokens(text), true), Some(tokens("windows server")));
+}
 fn project_roots(words: &HashSet<String>) -> HashSet<String> {
     words.iter().map(|word| crate::retrieval::fts_query::russian_root(word)
         .unwrap_or_else(|| word.clone())).collect()
@@ -793,7 +822,7 @@ fn inflections_never_promote_a_quote_or_an_unmatched_claim() {
     let query = tokens("сборка пакетов компонентов");
     let keys = project_roots(&query);
     let score = |body: &str| score_statement(body, "пакеты компонентов", &query,
-        FACT_FLOOR, true, Some(&keys), &mut None);
+        FACT_FLOOR, true, Some(&keys), false, &mut None);
     assert!(score("- **rule** · другое — Источники: code «сборка пакетов компонентов»").is_none());
     assert!(score("- **rule** · сборка отключена — Источники: code «ok»").is_some());
     assert!(score("- **rule** · сборка отключена").is_none());
@@ -806,6 +835,7 @@ fn score_statement(
     floor: FactFloor,
     priority: bool,
     roots: Option<&HashSet<String>>,
+    ask_rule: bool,
     coverage: &mut Option<usize>,
 ) -> Option<(usize, String)> {
     let subject = tokens(title);
@@ -854,7 +884,7 @@ fn score_statement(
                     matches!(field.split_whitespace().next(),
                         Some("code" | "docs" | "memory" | "skill" | "release"))
                 });
-                2 * shared + 3 * usize::from(primary)
+                2 * shared + 3 * usize::from(primary) + 3 * usize::from(primary && ask_rule && kind=="rule")
             } else {
                 shared
             };
@@ -868,7 +898,7 @@ fn evidence_boost_never_qualifies_a_quote_or_changes_conditions() {
     let query = tokens("alpha release gate");
     let raw = "- **rule** · alpha release gate only if signed — Источники: project · code 2026 «record»";
     let ordinary = raw.replace("code 2026 «record»","notes 2026 «code 2026»");
-    let score = |body: &str| score_statement(body,"topic",&query,FACT_FLOOR,true,None,&mut None);
+    let score = |body: &str| score_statement(body,"topic",&query,FACT_FLOOR,true,None,false,&mut None);
     let (weight, fact) = score(raw).unwrap();
     assert!(weight > score(&ordinary).unwrap().0);
     assert!(fact.ends_with("only if signed"));

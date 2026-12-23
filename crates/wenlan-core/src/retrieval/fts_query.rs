@@ -61,6 +61,26 @@ pub(crate) fn project_focus(raw: &str) -> Option<String> {
         for (a,b) in project_pairs(&split) {
             extra.insert(format!("NEAR(\"{a}\"* \"{b}\"*, 4)"));
         }
+        if project_terms_enabled() {
+            let words=raw.split(|c:char| !c.is_alphanumeric() && c != '_' && c != '-').filter(|s| !s.is_empty()).collect::<Vec<_>>();
+            if asks_for_rule(words.iter().copied()) {
+                for (a,b) in project_pairs(&split) {
+                    extra.insert(format!("NEAR(\"rule\" \"{a}\"* \"{b}\"*, 32)"));
+                }
+            }
+            for pair in words.windows(2) {
+                let (a,b)=(pair[0],pair[1]);
+                if ![a,b].iter().all(|w| w.len()>=4 && w.bytes().all(|c| c.is_ascii_alphabetic())
+                    && !WORDS.contains(w.to_ascii_lowercase().as_str())) {continue;}
+                let left=plural_base(a);
+                let right=plural_base(b);
+                if left.is_some() || right.is_some() {
+                    let l=left.unwrap_or(a);
+                    let r=right.unwrap_or(b);
+                    extra.insert(format!("NEAR(\"{l}\" \"{r}\", 4)"));
+                }
+            }
+        }
         if extra.len() > 128 { return (Some(&focused) != build_relaxed_or(raw, stopwords()).as_ref()).then_some(focused); }
         for pair in extra {
             focused.push_str(" OR ");
@@ -68,6 +88,34 @@ pub(crate) fn project_focus(raw: &str) -> Option<String> {
         }
     }
     (Some(&focused) != build_relaxed_or(raw, stopwords()).as_ref()).then_some(focused)
+}
+
+pub(crate) fn project_terms_enabled()->bool {
+    std::env::var("WENLAN_PROJECT_TERMS").as_deref()==Ok("1")
+}
+
+pub(crate) fn asks_for_rule<'a>(words: impl Iterator<Item=&'a str>)->bool {
+    words.into_iter().any(|s|matches!(s.to_lowercase().as_str(),
+        "обязательно"|"следует"|"нельзя"|"правило"|"правила"|"обязан"|"требуется"|
+        "must"|"required"|"rule"|"rules"|"mandatory"|"should"))
+}
+
+// Restrict expansion to simple regular plurals. Don't split or stem technical
+// identifiers or accept a prefix as an independent word.
+pub(crate) fn plural_base(word:&str)->Option<&str>{
+    let base=word.strip_suffix('s')?;
+    if base.len()<4 || base.ends_with(['s','u','i']) || !base.bytes().all(|c|c.is_ascii_lowercase()){return None;}
+    let root=waken_snowball::stem(waken_snowball::Algorithm::English,word);
+    (root==base || waken_snowball::stem(waken_snowball::Algorithm::English,base)==root).then_some(base)
+}
+
+#[test]
+fn technical_plural_is_not_an_identifier_prefix(){
+    assert_eq!(plural_base("servers"),Some("server"));
+    assert_eq!(plural_base("runtimes"),Some("runtime"));
+    for name in ["APIKeys","cuda12s","status","class","ios","lib-v1s"]{
+        assert_eq!(plural_base(name),None);
+    }
 }
 
 pub(crate) fn project_pairs(text: &str) -> Vec<(String,String)> {
