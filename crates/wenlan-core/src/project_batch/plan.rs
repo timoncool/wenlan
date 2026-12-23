@@ -238,6 +238,11 @@ fn requests(
                     }
                     .replace('\\', "/");
                     annotate(&label_rules, &path, v);
+                    if o.kind == "memory" {
+                        v["revision"] = json!("historical");
+                        v["archived"] =
+                            json!(path.split('/').any(|s| s.eq_ignore_ascii_case("trash")));
+                    }
                     if o.kind == "pinned-source" {
                         if let Some((_, suffix)) = path.rsplit_once('@') {
                             if let Some((rev, _)) = suffix.split_once('!') {

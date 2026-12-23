@@ -111,6 +111,9 @@ struct Project {
     /// Disambiguate shared model names in otherwise foreign transcripts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context_identity: Option<context_scope::Identity>,
+    /// Project-owned notes outside a dedicated source root (e.g. a shared memory directory).
+    #[serde(default)]
+    memory_paths: String,
     /// Positive attribution for local-only discovery. Never an implicit upload grant.
     roots: String,
     anchors: String,

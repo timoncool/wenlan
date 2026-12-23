@@ -3,7 +3,7 @@
 use super::*;
 
 pub(in crate::project_batch::input) fn reviewed_document(d: &Document, p: &Policy) -> bool {
-    if reviewed_public_source(d, p) {
+    if reviewed_public_source(d, p) || d.origins.iter().any(|o| p.project_note(o)) {
         return approved(&d.digest, &d.text, p) && sha(&d.text) == d.digest;
     }
     d.origins.iter().any(|o| {

@@ -30,6 +30,21 @@ read-only. This reuses the legacy inventory without running an external
 importer. For direct folders, use `files` for text and `claude`, `codex`
 or `posts` for JSONL or Zstandard-compressed JSONL (.jsonl.zst). A dedicated source is a positive attribution; mark
 shared roots mixed. Do not point files at an entire home directory.
+
+For a project's own Claude memory folder use the `memory` source kind
+(Markdown). For notes in shared roots/snapshots, set `mixed: true` and
+`memory_paths` to a regex for the project's dedicated note names, not the
+whole parent directory. The matcher sees slash-normalized paths. The native
+Claude memory reader keeps the description and body, removing only known
+bookkeeping. Mixed parents remain local. `structured_documents` enables
+Markdown heading and list recovery for those notes. Nested conditions stay
+with their item, and original UTF-8 ranges are in the ledger. References to
+another project need the exact reviewed document or section digest and
+specific matched references; a matching name does not allow a different
+document. Dated memories and archived feedback are evidence of what was
+written then, not current code, release receipts or executable instructions.
+They cannot on their own promote a dependency into the current graph.
+
 Use a separate `git_trees` list to add pinned local source trees, for
 example `[{"path":"D:/project/engine","revision":"<full-commit-id>"}]`.
 The reader checks commit identity, timestamp, each path and Git object ID

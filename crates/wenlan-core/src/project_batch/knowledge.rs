@@ -38,13 +38,16 @@ impl Pages {
             let fact = plain(item["claim"].as_str().context("missing claim")?);
             let mut notes = BTreeSet::new();
             let mut current_source = true;
+            let mut dated_notes_only = true;
             for q in item["evidence"].as_array().context("no citations")? {
                 let i = q["part"].as_u64().context("no part")? as usize - 1;
                 let part = &refs[i];
                 let e = &entries[part.doc];
                 let o = &e.origins[0];
+                dated_notes_only &= o.kind == "memory";
                 current_source &= matches!(o.scope.as_str(), "current" | "direct")
                     && src[i]["role"] == "source"
+                    && o.kind != "memory"
                     && !o.kind.contains("draft");
                 let quote = plain(q["quote"].as_str().context("no quotation")?);
                 let names = src[i]["components"]
@@ -62,6 +65,8 @@ impl Pages {
                 };
                 let origin = if o.reason == "public-github" {
                     format!(" · {} ({})", plain(&o.path), plain(&o.actor))
+                } else if o.kind == "memory" && src[i]["archived"] == true {
+                    " · архив".to_owned()
                 } else {
                     String::new()
                 };
@@ -76,13 +81,25 @@ impl Pages {
                 ));
             }
             let evidence = notes.into_iter().collect::<Vec<_>>().join("; ");
-            let mut line = format!("**{}** · {} — Источники: {}", plain(state), fact, evidence);
+            let qualifier = if dated_notes_only {
+                "запись на дату источника · "
+            } else {
+                ""
+            };
+            let mut line = format!(
+                "**{}** · {qualifier}{} — Источники: {}",
+                plain(state),
+                fact,
+                evidence
+            );
             let mut edges = vec![];
             for edge in item["edges"].as_array().context("no relations")? {
                 let a = edge["from"].as_str().context("no subject")?.trim();
                 let b = edge["to"].as_str().context("no object")?.trim();
                 let relation = plain(edge["relation"].as_str().context("no predicate")?);
-                if !matches!(state, "observed" | "implemented" | "release" | "rule") {
+                if dated_notes_only
+                    || !matches!(state, "observed" | "implemented" | "release" | "rule")
+                {
                     line += &format!(" · {} → {relation} → {}", plain(a), plain(b));
                     continue;
                 }

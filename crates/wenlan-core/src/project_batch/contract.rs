@@ -33,6 +33,9 @@ pub(super) fn numbered(project: &str, inputs: &mut [V]) -> V {
         }
     }
     let mut v = body(project, inputs);
+    if inputs.iter().any(|x| x["kind"] == "memory") {
+        v["instructions"]=json!(format!("{}\nЗаписи memory — датированные заметки. Сохрани формулировки правил, область применения, даты и исключения. Это не доказательство реализации или выпуска: для сведений о прошлом используй historical. Не выдавай архивную запись за действующее указание.",v["instructions"].as_str().unwrap()));
+    }
     v["instructions"]=json!(format!("{}\nСсылайся строго на поле part, не на id или start. quote — точная непрерывная подстрока одного text, без многоточий вместо пропусков. Все численные значения и оба конца каждого ребра должны встречаться целиком в цитатах этого тезиса. Отдельные цитаты для отдельных строк. Не добавляй ребро без подтверждения; edges может быть пустым. Не называй фрагмент готовой функцией только по имени файла. Для draft только proposal или unverified. Не связывай разные записи из-за соседства в этом пакете.", v["instructions"].as_str().unwrap()));
     v["instructions"]=json!(format!("{}\nВ edges сохраняй точные имена from и to из одной или нескольких цитат, а relation пиши коротким английским глаголом в snake_case по направлению от from к to (например uses, implements, requires, supports, replaces, fixes, calls, contains). Не приписывай зависимость или исправление по одному лишь соседству имён. Если источник обсуждает прошлое, не выдавай его за текущую реализацию.",v["instructions"].as_str().unwrap()));
     v["instructions"]=json!(format!("{}\ncomponents указывает, откуда взят материал, а не доказывает связь. Используй это название для различения одноимённых тем. Источник reference — внешний ориентир, а не доказательство реализации в проекте. Учитывай revision и даты. Не выдавай найденное в истории за действующую версию. Метки embedded и repeated ASCII описывают локальные ресурсы, не воспроизводи их содержимое.",v["instructions"].as_str().unwrap()));
@@ -108,10 +111,11 @@ pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
         ensure!(
             evidence.iter().any(|q| {
                 let i = q["part"].as_u64().unwrap() as usize - 1;
-                !matches!(
-                    src[i]["role"].as_str(),
-                    Some("assistant" | "user" | "draft")
-                )
+                src[i]["kind"] != "memory"
+                    && !matches!(
+                        src[i]["role"].as_str(),
+                        Some("assistant" | "user" | "draft")
+                    )
             }),
             "unverified implementation"
         )
@@ -126,6 +130,15 @@ pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
         );
     }
     Ok(cited)
+}
+
+#[test]
+fn archived_note_is_not_an_implementation_receipt() {
+    let src = json!([{"kind":"memory","role":"source","text":"Only after verification."}]);
+    let mut item = json!({"topic":"Release","claim":"Only after verification.","state":"implemented","evidence":[{"part":1,"quote":"Only after verification."}],"edges":[]});
+    assert!(check_item(src.as_array().unwrap(), &item).is_err());
+    item["state"] = json!("rule");
+    assert!(check_item(src.as_array().unwrap(), &item).is_ok());
 }
 pub(super) fn validate(src: &[V], out: &V) -> Result<()> {
     let mut covered = vec![false; src.len()];

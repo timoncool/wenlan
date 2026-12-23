@@ -5,14 +5,7 @@ use super::*;
 use pulldown_cmark::HeadingLevel;
 use std::ops::Range;
 
-pub(super) fn split(d: &Document, o: &Origin, p: &Policy, out: &mut Vec<Unit>) {
-    let text = &d.text;
-    if text.contains('\0')
-        || SECRET.is_match(text)
-        || crate::quality_gate::check_credentials(text).is_some()
-    {
-        return;
-    }
+pub(super) fn blocks(text: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     let mut titles = vec![];
     let mut items = vec![];
     let mut depth = 0usize;
@@ -35,6 +28,17 @@ pub(super) fn split(d: &Document, o: &Origin, p: &Policy, out: &mut Vec<Unit>) {
             _ => {}
         }
     }
+    (titles, items)
+}
+pub(super) fn split(d: &Document, o: &Origin, p: &Policy, out: &mut Vec<Unit>) {
+    let text = &d.text;
+    if text.contains('\0')
+        || SECRET.is_match(text)
+        || crate::quality_gate::check_credentials(text).is_some()
+    {
+        return;
+    }
+    let (titles, items) = blocks(text);
     static VERSION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"(?i)^##[ \t]+(?:\[?v?\d+\.\d+\.\d+\b|earlier$|(?:\d{4}-\d{2}-\d{2}|\[?unreleased\]?)(?:$|\s*[-–—:]\s*v?\d+\.\d+\.\d+\b))").unwrap()

@@ -278,7 +278,10 @@ pub(super) async fn collect(p: &Project, root: &Path) -> Result<Vec<Document>> {
         let mut files = vec![];
         for src in &p.sources {
             ensure!(
-                matches!(src.kind.as_str(), "claude" | "codex" | "posts" | "files"),
+                matches!(
+                    src.kind.as_str(),
+                    "claude" | "codex" | "posts" | "files" | "memory"
+                ),
                 "unknown source type"
             );
             for f in walkdir::WalkDir::new(src.path.canonicalize()?)
@@ -291,7 +294,15 @@ pub(super) async fn collect(p: &Project, root: &Path) -> Result<Vec<Document>> {
                     continue;
                 }
                 ensure!(!f.path().starts_with(root), "output inside input");
-                if src.kind != "files"
+                if src.kind == "memory"
+                    && !f
+                        .path()
+                        .extension()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("md"))
+                {
+                    continue;
+                }
+                if !matches!(src.kind.as_str(), "files" | "memory")
                     && !f.file_name().to_str().is_some_and(|name| {
                         name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")
                     })
@@ -304,7 +315,7 @@ pub(super) async fn collect(p: &Project, root: &Path) -> Result<Vec<Document>> {
         let parsed: Vec<Vec<_>> = files
             .into_par_iter()
             .map(|(s, path)| -> Result<_> {
-                let rows = if s.kind == "files" {
+                let rows = if matches!(s.kind.as_str(), "files" | "memory") {
                     let bytes = fs::read(&path)?;
                     match String::from_utf8(bytes) {
                         Ok(text) if !text.contains('\0') => {
@@ -318,7 +329,8 @@ pub(super) async fn collect(p: &Project, root: &Path) -> Result<Vec<Document>> {
                 Ok(rows
                     .into_iter()
                     .map(|(line, text, actor, stamp)| {
-                        let binary = text.is_empty() && s.kind == "files";
+                        let binary =
+                            text.is_empty() && matches!(s.kind.as_str(), "files" | "memory");
                         (
                             sha(&text),
                             text,
@@ -487,6 +499,7 @@ pub(super) fn unsafe_text(t: &str) -> bool {
 }
 pub(super) struct Policy {
     reviewed: BTreeMap<String, Vec<String>>,
+    memory: Option<Regex>,
     structured_files: bool,
     research: Option<Regex>,
     symbols: bool,
@@ -507,6 +520,7 @@ impl Policy {
         };
         let me = Self {
             reviewed: p.reviewed_references.clone(),
+            memory: optional(&p.memory_paths)?,
             structured_files: p.structured_documents,
             research: optional(&p.research_evidence)?,
             symbols: p.source_symbols,
@@ -520,6 +534,7 @@ impl Policy {
             !me.roots.is_match("")
                 && !me.anchors.is_match("")
                 && !me.other.is_match("")
+                && !me.memory.as_ref().is_some_and(|r| r.is_match(""))
                 && !me.research.as_ref().is_some_and(|r| r.is_match(""))
                 && !me.allow.as_ref().is_some_and(|r| r.is_match("")),
             "empty project matcher"
@@ -533,12 +548,25 @@ impl Policy {
                     && names.iter().all(|name| !name.is_empty()
                         && name
                             .chars()
-                            .all(|c| c.is_alphanumeric() || c == ' ' || c == '-')
+                            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
                         && me.other.find(name).is_some_and(|m| m.as_str() == name)),
                 "invalid reviewed reference"
             );
         }
         Ok(me)
+    }
+    fn project_note(&self, o: &Origin) -> bool {
+        if o.kind != "memory" || !o.target.is_empty() || o.reason.contains("sensitive") {
+            return false;
+        }
+        let path = o.path.replace('\\', "/");
+        path.to_ascii_lowercase().ends_with(".md")
+            && !self.other.is_match(&path)
+            && ((o.scope == "direct" && o.reason == "source")
+                || (o.scope == "history"
+                    && o.reason.starts_with("section:")
+                    && o.reason.contains(":direct-memory:"))
+                || self.memory.as_ref().is_some_and(|r| r.is_match(&path)))
     }
     pub fn assess(&self, d: &mut Document) -> String {
         if d.origins
@@ -633,6 +661,7 @@ impl Policy {
                 && self.research.as_ref().is_some_and(|r| r.is_match(&path))
                 && evidence::recognized(&d.text);
             let trusted = owned_edit
+                || self.project_note(o)
                 || structured
                 || (o.reason == "public-github"
                     && o.scope == "history"
@@ -765,6 +794,9 @@ impl Policy {
         }
         if let Some(idx) = attributed {
             d.origins.swap(0, idx);
+            if self.project_note(&d.origins[0]) {
+                sections::memory::prepare(d);
+            }
             return "ready".into();
         }
         if self.anchors.is_match(&d.text) || related {

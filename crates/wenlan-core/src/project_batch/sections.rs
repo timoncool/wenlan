@@ -3,6 +3,8 @@
 use super::*;
 use pulldown_cmark::{Event, Parser, Tag};
 type Unit = (String, String, Origin);
+#[path = "note_sections.rs"]
+pub(super) mod memory;
 #[path = "references.rs"]
 mod references;
 #[path = "release_sections.rs"]
@@ -89,6 +91,13 @@ fn units(d: &Document, p: &Policy) -> Vec<Unit> {
         return out;
     }
     for o in &d.origins {
+        if p.project_note(o) && p.other.is_match(&d.text) {
+            if !references::reviewed_document(d, p) {
+                memory::units(d, o, p, &mut out);
+            }
+            // Also preserve previously generated section origins; an
+            // approved parent cannot erase a sealed partial projection.
+        }
         let md = matches!(
             o.kind.as_str(),
             "memory" | "rules" | "docs" | "research" | "files"
