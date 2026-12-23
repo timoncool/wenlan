@@ -434,6 +434,7 @@ pub async fn respond(
     send: Option<&str>,
     after: Option<&str>,
     retry: bool,
+    recover_unknown: Option<&str>,
     budget: usize,
 ) -> Result<V> {
     ensure!(
@@ -603,15 +604,49 @@ pub async fn respond(
     ensure!(send == Some(id.as_str()), "not the checked request");
     let mut sent = 0;
     if !response.exists() {
-        ensure!(!pending.exists(), "unresolved POST; do not pay again");
+        let abandoned = if pending.exists() {
+            let prev: V = read(&pending)?;
+            let attempt = prev["attempt"].as_str().unwrap_or(&id);
+            ensure!(
+                recover_unknown == Some(attempt),
+                "unresolved POST; do not pay again"
+            );
+            ensure!(
+                attempt.len() == 64 && attempt.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid attempt"
+            );
+            let tombstone = dir.join(format!("{attempt}.unknown"));
+            ensure!(!tombstone.exists(), "previous recovery already used");
+            Some((prev, tombstone))
+        } else {
+            ensure!(recover_unknown.is_none(), "nothing to recover");
+            None
+        };
+        let attempt = sha(format!("{}:{:?}", id, std::time::SystemTime::now()));
         let client = provider::connect(key.context("missing key file")?)?;
         let req = client
             .post("https://api.openai.com/v1/responses")
+            .header("X-Client-Request-Id", &attempt)
             .json(&body)
             .build()?;
-        save(&pending, &json!({"id":id}))?;
+        if let Some((prev, tombstone)) = abandoned {
+            save(
+                &tombstone,
+                &json!({"previous":prev,"replacement":attempt,"usage":"unknown","body_sha":meta["body_sha"]}),
+            )?;
+        }
+        save(&pending, &json!({"id":id,"attempt":attempt}))?;
         let reply = client.execute(req).await?;
         let status = reply.status();
+        let server_id = reply
+            .headers()
+            .get("x-request-id")
+            .and_then(|s| s.to_str().ok())
+            .map(str::to_owned);
+        save(
+            &dir.join(format!("{attempt}.transport")),
+            &json!({"id":id,"server_id":server_id,"status":status.as_u16()}),
+        )?;
         let bytes = reply.bytes().await?;
         if !status.is_success() {
             save(
@@ -635,6 +670,9 @@ pub async fn respond(
     let data = fs::read(&response)?;
     let result: V = serde_json::from_slice(&data)?;
     let mut checked = evaluate(source, &result)?;
+    if pending.exists() {
+        checked["attempt"] = read::<V>(&pending)?["attempt"].clone();
+    }
     checked["response_sha"] = json!(sha(&data));
     checked["metadata"] = meta;
     let rec = dir.join(format!("{id}.checked"));

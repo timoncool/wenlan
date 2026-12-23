@@ -72,6 +72,9 @@ enum Action {
         /// Correct the previous response using the exact same source interval.
         #[arg(long, requires = "after")]
         retry: bool,
+        /// Explicitly reissue the identical request after a lost connection, once per unknown attempt.
+        #[arg(long, requires = "send")]
+        recover_unknown: Option<String>,
         #[arg(long, default_value_t = 3072)]
         group_tokens: usize,
     },
@@ -162,6 +165,7 @@ pub async fn run(args: Batch) -> Result<()> {
             send,
             after,
             retry,
+            recover_unknown,
             group_tokens,
         } => {
             project_batch::respond(
@@ -171,6 +175,7 @@ pub async fn run(args: Batch) -> Result<()> {
                 send.as_deref(),
                 after.as_deref(),
                 retry,
+                recover_unknown.as_deref(),
                 group_tokens,
             )
             .await?
