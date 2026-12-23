@@ -14,8 +14,28 @@ pub(super) fn plain(s: &str) -> String {
 pub(super) fn page_id(kind: &str, name: &str) -> String {
     format!("{kind}-{}", &sha(name)[..32])
 }
+// Keep symbolic code entities such as [] addressable: the normal
+// Markdown sanitizer replaces every character of these names with spaces.
+fn page_title(name: &str) -> String {
+    let clean = plain(name);
+    if clean.trim().is_empty() {
+        name.trim().to_owned()
+    } else {
+        clean
+    }
+}
+fn display_name(name: &str) -> String {
+    let clean = plain(name);
+    if !clean.trim().is_empty() {
+        return clean;
+    }
+    name.trim()
+        .chars()
+        .map(|c| format!("&#{};", c as u32))
+        .collect()
+}
 pub(super) fn link(kind: &str, name: &str) -> String {
-    format!("[{}]({}.md)", plain(name), page_id(kind, name))
+    format!("[{}]({}.md)", display_name(name), page_id(kind, name))
 }
 #[derive(Default)]
 struct Pages(
@@ -140,7 +160,6 @@ impl Pages {
         } else {
             BTreeMap::new()
         };
-        let mut work = Vec::new();
         if incremental {
             manifest.clone_from(&previous);
         }
@@ -149,64 +168,83 @@ impl Pages {
         } else {
             self.0.keys().collect::<Vec<_>>()
         };
-        for key in keys {
-            let (kind, name) = key;
-            let lines = &self.0[key];
-            let id = page_id(kind, name);
-            let file = dir.join(format!("{id}.md"));
-            let edges = if kind == "topic" {
-                self.1.get(name)
-            } else {
-                None
-            };
-            let mut graph = json!({"version":1,"edges":edges.cloned().unwrap_or_default()});
-            if edges.is_some_and(|e| !e.is_empty()) {
-                graph["vocabulary"] = json!("software-v2");
-                graph["projection"] = json!("tracked-assertion-refresh-v1");
-            }
-            let mut text = format!(
+        // Rendering, YAML round-trip and edit proofs are independent per
+        // page. Keep the write barrier: no file is touched until ALL pass.
+        let work = keys
+            .into_par_iter()
+            .map(|key| -> Result<_> {
+                let (kind, name) = key;
+                let lines = &self.0[key];
+                let id = page_id(kind, name);
+                let file = dir.join(format!("{id}.md"));
+                let edges = if kind == "topic" {
+                    self.1.get(name)
+                } else {
+                    None
+                };
+                let mut graph = json!({"version":1,"edges":edges.cloned().unwrap_or_default()});
+                if edges.is_some_and(|e| !e.is_empty()) {
+                    graph["vocabulary"] = json!("software-v2");
+                    graph["projection"] = json!("tracked-assertion-refresh-v1");
+                }
+                let mut text = format!(
                 "---\ntitle: {}\ntype: {kind}\ntags: [{}]\nwenlan_batch: {graph}\n---\n\n# {}\n",
-                json!(plain(name)),
+                json!(page_title(name)),
                 json!(project),
-                plain(name)
+                display_name(name)
             );
-            for line in lines {
-                text += &format!("\n- {line}\n")
-            }
-            let (concept, _) =
-                okf::parse_concept(&dir, &file, &text).map_err(anyhow::Error::msg)?;
-            ensure!(
-                concept.concept_id == id
-                    && concept.title == plain(name).trim()
-                    && concept.frontmatter.get("wenlan_batch") == Some(&graph)
-                    && !concept.is_deprecated(),
-                "invalid OKF projection"
-            );
-            let hash = sha(&text);
-            if file.exists() {
-                let old = sha(fs::read(&file)?);
+                for line in lines {
+                    text += &format!("\n- {line}\n")
+                }
+                let (concept, _) =
+                    okf::parse_concept(&dir, &file, &text).map_err(anyhow::Error::msg)?;
                 ensure!(
-                    old == hash || previous.get(&id) == Some(&old),
-                    "edited knowledge page protected"
+                    concept.concept_id == id
+                        && concept.title == page_title(name).trim()
+                        && concept.frontmatter.get("wenlan_batch") == Some(&graph)
+                        && !concept.is_deprecated(),
+                    "invalid OKF projection {id} (id={}, title={}, graph={}, deprecated={})",
+                    concept.concept_id == id,
+                    concept.title == page_title(name).trim(),
+                    concept.frontmatter.get("wenlan_batch") == Some(&graph),
+                    concept.is_deprecated()
                 );
-            }
-            manifest.insert(id, hash);
-            work.push((file, text));
+                let hash = sha(&text);
+                if file.exists() {
+                    let old = sha(fs::read(&file)?);
+                    ensure!(
+                        old == hash || previous.get(&id) == Some(&old),
+                        "edited knowledge page protected"
+                    );
+                }
+                Ok((id, hash, file, text))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (id, hash, _, _) in &work {
+            manifest.insert(id.clone(), hash.clone());
         }
         ensure!(
             previous.keys().all(|id| manifest.contains_key(id)),
             "refusing to orphan existing pages"
         );
-        work.par_iter().try_for_each(|(path, text)| -> Result<()> {
-            if path.exists() && fs::read(path)? == text.as_bytes() {
-                return Ok(());
-            }
-            let mut f = NamedTempFile::new_in(&dir)?;
-            f.write_all(text.as_bytes())?;
-            f.as_file().sync_all()?;
-            f.persist(path)?;
-            Ok(())
-        })?;
+        work.par_iter()
+            .try_for_each(|(id, hash, path, text)| -> Result<()> {
+                if path.exists() && fs::read(path)? == text.as_bytes() {
+                    return Ok(());
+                }
+                if path.exists() {
+                    let current = sha(fs::read(path)?);
+                    ensure!(
+                        &current == hash || previous.get(id) == Some(&current),
+                        "edited during publication"
+                    );
+                }
+                let mut f = NamedTempFile::new_in(&dir)?;
+                f.write_all(text.as_bytes())?;
+                f.as_file().sync_all()?;
+                f.persist(path)?;
+                Ok(())
+            })?;
         ensure!(
             okf::scan_concepts(&dir).len() == manifest.len(),
             "OKF source inventory mismatch"
@@ -216,6 +254,25 @@ impl Pages {
     }
 }
 
+#[test]
+fn symbolic_names_keep_their_original_title_and_stable_safe_link() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut pages = Pages::default();
+    for name in ["[]", "*", "\\", ">>"] {
+        pages.add("entity", name, "source".into());
+    }
+    assert_eq!(pages.write(root.path(), "test")?, 4);
+    for name in ["[]", "*", "\\", ">>"] {
+        let id = page_id("entity", name);
+        let dir = root.path().join("knowledge");
+        let p = dir.join(format!("{id}.md"));
+        let (parsed, _) =
+            okf::parse_concept(&dir, &p, &fs::read_to_string(&p)?).map_err(anyhow::Error::msg)?;
+        assert_eq!(parsed.title, name);
+        assert!(link("entity", name).starts_with("[&#"));
+    }
+    Ok(())
+}
 #[test]
 fn verified_pages_have_native_links_provenance_and_stable_identity() -> Result<()> {
     let root = tempfile::tempdir()?;

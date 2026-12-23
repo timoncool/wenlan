@@ -1307,6 +1307,56 @@ pub async fn handle_sync_source(
     }
 
     if matches!(source.source_type, SourceType::Directory | SourceType::Okf) {
+        // A dedicated project daemon has no background scheduler. Reuse the
+        // admitted work instead of walking every OKF file on every time slice.
+        // A drained or stalled queue MUST go through a fresh inventory before
+        // completion. Only the verified local projection can use this path.
+        if source.source_type == SourceType::Okf
+            && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
+            && source.waiting_files > 0
+            && source.last_sync_errors == 0
+            && matches!(source.status, SyncStatus::Active)
+            && source.path.parent().is_some_and(|p| p.join("knowledge-map.json").is_file())
+            && directory_root_is_live(&source.path)
+            && source.path.is_dir()
+            && !okf::is_wenlan_export(&source.path)
+        {
+            let live_space = match source.space.as_deref() {
+                Some(s) => db.get_space(s).await?.is_some(),
+                None => true,
+            };
+            let before = db.count_unprepared_documents_for_source(&id).await?;
+            if live_space && before != 0 && db.count_exhausted_documents_for_source(&id).await? == 0 {
+                let mut pending: Vec<_> = db.unfinished_project_paths(&id).await?.into_iter().collect();
+                pending.sort_unstable();
+                if pending.iter().all(|p| {
+                    let file = std::path::Path::new(p);
+                    file.parent() == Some(source.path.as_path())
+                        && file.extension().is_some_and(|x| x == "md")
+                        && file.symlink_metadata().is_ok_and(|m| m.is_file())
+                }) {
+                    // claim_fresh_document is atomic. The document worker
+                    // rechecks the bytes and graph proof even on this path.
+                    prepare_queued_documents(&state, &db, &id, &pending).await;
+                    let after = db.count_unprepared_documents_for_source(&id).await?;
+                    if after > 0 && after < before
+                        && db.count_exhausted_documents_for_source(&id).await? == 0
+                    {
+                        return Ok(Json(SyncStatsResponse {
+                            files_found: source.file_count as usize,
+                            ingested: 0,
+                            skipped: 0,
+                            errors: 0,
+                            error_detail: None,
+                            paused: db.document_enrichment_queue_status().await?.paused_reason,
+                            queued_files: Some(after),
+                            waiting_files: Some(source.waiting_files),
+                            skipped_files: Vec::new(),
+                        }));
+                    }
+                }
+            }
+        }
         let mut outcome = sync_directory_source(db.clone(), &source, &config).await?;
         if source.source_type == SourceType::Okf
             && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
