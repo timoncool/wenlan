@@ -921,6 +921,17 @@ mod audit_calls_cli {
     }
 
     #[test]
+    fn recovery_inventory_is_not_a_submission_command() {
+        let mut args = vec!["batch", "--workspace", "workspace", "recovery-plan"];
+        let action = Local::try_parse_from(&args).unwrap().batch.action;
+        assert!(matches!(action, Action::RecoveryPlan { projection: None }));
+        args.extend(["--projection", "ledger"]);
+        let action = Local::try_parse_from(&args).unwrap().batch.action;
+        assert!(matches!(action, Action::RecoveryPlan { projection: Some(p) } if p == "ledger"));
+        args.push("--retry");
+        assert!(Local::try_parse_from(&args).is_err());
+    }
+    #[test]
     fn checkout_must_be_explicit_and_scope_is_required() {
         let mut argv = vec!["batch", "--workspace", "workspace", "audit-calls", "--database", "db"];
         assert!(Local::try_parse_from(&argv).is_err());
