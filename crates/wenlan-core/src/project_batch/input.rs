@@ -153,7 +153,7 @@ fn restore(docs: &[Document], size: usize, data: &[u8], recipe: Blocks) -> Resul
     );
     Ok(String::from_utf8(dst)?)
 }
-async fn snapshot(path: &Path, edit_targets: bool) -> Result<Vec<Document>> {
+pub(super) async fn snapshot(path: &Path, edit_targets: bool) -> Result<Vec<Document>> {
     let db = libsql::Builder::new_local(path)
         .flags(libsql::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .build()

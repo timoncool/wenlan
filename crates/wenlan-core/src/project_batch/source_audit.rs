@@ -15,7 +15,41 @@ fn increment(c: &mut Counts, k: &str) {
 fn display_path(s: &str) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(s).replace('\\', "/")
 }
-pub fn audit_chats(
+// Compare only with the document at the original physical position. Do not
+// equate semantic text, merge documents or expose the differing substrings.
+fn compare_text(a: &str, b: &str) -> V {
+    let nonspace = |c: &char| !c.is_whitespace();
+    let kind = if a == b {
+        "exact"
+    } else if a.chars().filter(nonspace).eq(b.chars().filter(nonspace)) {
+        "whitespace"
+    } else if crate::privacy::redact_pii(a).trim() == b.trim() {
+        "privacy"
+    } else if a.contains(b) {
+        "snapshot_substring"
+    } else if b.contains(a) {
+        "source_substring"
+    } else {
+        "different"
+    };
+    let overlap = |a: &str, b: &str| {
+        a.chars()
+            .zip(b.chars())
+            .take_while(|(x, y)| x == y)
+            .map(|(x, _)| x.len_utf8())
+            .sum::<usize>()
+    };
+    let common = overlap(a, b);
+    let suffix = a[common..]
+        .chars()
+        .rev()
+        .zip(b[common..].chars().rev())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x.len_utf8())
+        .sum::<usize>();
+    json!({"kind":kind,"prefix":common,"suffix":suffix,"source_changed_bytes":a.len()-common-suffix,"snapshot_changed_bytes":b.len()-common-suffix})
+}
+pub async fn audit_chats(
     root: &Path,
     id: Option<&str>,
     codex: &[PathBuf],
@@ -81,6 +115,22 @@ pub fn audit_chats(
             t.hashes.insert(e.hash.clone());
         }
         known.insert(e.hash, e.decision);
+    }
+    let mut reference = HashMap::new();
+    if let Some(file) = &profile.snapshot {
+        let documents = input::snapshot(file, profile.edit_targets).await?;
+        reference = documents
+            .into_iter()
+            .filter(|d| {
+                d.origins.iter().any(|o| {
+                    matches!(
+                        o.kind.as_str(),
+                        "claude" | "codex" | "legacy-chat" | "rust-supplement" | "codex-projection"
+                    )
+                })
+            })
+            .map(|d| (d.digest, d.text))
+            .collect::<HashMap<_, _>>();
     }
     let mut extra = Vec::new();
     for (kind, dirs) in [("codex", codex), ("claude", claude)] {
@@ -170,7 +220,17 @@ pub fn audit_chats(
                         else {"inspect"};
                     increment(&mut stats,&format!("anchor: {state}: {class}"));
                     if class=="inspect"{candidate.insert(hash.clone());}
-                    unresolved.push(json!({"pos":pos,"digest":hash,"actor":actor,"label":class,"match":state,"bytes":s.len(),"prior":prior}));
+                    let mut comparison=BTreeMap::new();
+                    if prior.is_none(){
+                        for h in t.rows.get(pos).into_iter().flatten() {
+                            if let Some(base)=reference.get(h){
+                                let delta=compare_text(s,base);
+                                increment(&mut stats,&format!("compared: {class}: {}",delta["kind"].as_str().unwrap()));
+                                comparison.insert(h.clone(),delta);
+                            }
+                        }
+                    }
+                    unresolved.push(json!({"pos":pos,"digest":hash,"actor":actor,"label":class,"match":state,"bytes":s.len(),"prior":prior,"comparison":comparison}));
                 }
                 if before!=fs::metadata(raw).and_then(|m|m.modified()).ok(){increment(&mut stats,"changed_during_read");}
                 *stats.entry("prior_positions_not_seen".into()).or_default()+=t.rows.keys().filter(|k|!observed.contains(k)).count();
@@ -221,7 +281,13 @@ async fn finds_an_appended_turn_without_touching_the_queue() -> Result<()> {
     )?;
     prepare(&root, false).await?;
     let bytes = fs::read(root.join("plan.json"))?;
-    let first = audit_chats(&root, None, &[], &[])?;
+    assert_eq!(
+        compare_text("тест\r\nправила", "тест\nправила")["kind"],
+        "whitespace"
+    );
+    assert_eq!(compare_text("a+b", "a-b")["kind"], "different");
+    assert_eq!(compare_text("aб", "a")["source_changed_bytes"], 2);
+    let first = audit_chats(&root, None, &[], &[]).await?;
     assert_eq!(first["counts"]["same_line_exact"], 1);
     let mut f = fs::OpenOptions::new().append(true).open(&file)?;
     f.write_all(b"\0\0\n\xff\n{\"partial\":\n")?;
@@ -229,7 +295,7 @@ async fn finds_an_appended_turn_without_touching_the_queue() -> Result<()> {
     f.write_all(turn("Wenlan unrelated").as_bytes())?;
     f.write_all(turn("Wenlan next revision").as_bytes())?;
     f.write_all(turn("  Wenlan source audit \n").as_bytes())?;
-    let next = audit_chats(&root, None, &[], &[])?;
+    let next = audit_chats(&root, None, &[], &[]).await?;
     assert_eq!(next["counts"]["normalized: trim"], 1);
     assert_eq!(next["counts"]["damaged_records"], 3);
     assert!(input::chats::extract(&file, "codex").is_err());
@@ -240,7 +306,7 @@ async fn finds_an_appended_turn_without_touching_the_queue() -> Result<()> {
         json!({"type":"session_meta","payload":{"source":{"subagent":{"other":"guardian"}}}});
     fs::write(&g, format!("{meta}\n{}", turn("Wenlan mirrored approval")))?;
     assert!(input::chats::extract(&g, "codex")?.is_empty());
-    let extended = audit_chats(&root, None, &[sessions], &[])?;
+    let extended = audit_chats(&root, None, &[sessions], &[]).await?;
     assert_eq!(extended["counts"]["new_sessions"], 2);
     assert_eq!(extended["counts"]["approval_sessions"], 1);
     assert_eq!(extended["inspect_distinct"], 3);

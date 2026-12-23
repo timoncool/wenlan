@@ -98,7 +98,10 @@ pub async fn run(args: Batch) -> Result<()> {
             projection,
             codex_dir,
             claude_dir,
-        } => project_batch::audit_chats(&root, projection.as_deref(), &codex_dir, &claude_dir)?,
+        } => {
+            project_batch::audit_chats(&root, projection.as_deref(), &codex_dir, &claude_dir)
+                .await?
+        }
         Action::Delta => project_batch::delta(&root).await?,
         Action::Stage => project_batch::stage(&root).await?,
         Action::Adopt { projection } => project_batch::adopt(&root, &projection)?,
