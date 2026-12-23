@@ -40,6 +40,18 @@ another pin to check the content. Binary objects and symlinks are inventoried,
 not executed. Pinned source is historical evidence. Working folders do not
 automatically include arbitrary older revisions or unpack archives.
 
+**Project diagnostic output.** Set `engine_log_tags` to the exact,
+case-sensitive names printed by the project's loggers (without brackets).
+In prose sources only, an anchored `[tag] message` line is retained locally
+rather than sent. A fence alone is not evidence of a log. Typed program
+examples, untagged explanations, and ordinary code files are not stripped.
+Contiguous cuts have one visible marker and a ledger receipt with original
+UTF-8 byte ranges, range hashes and the hashes of the full text before
+and after transfer masking, prior to cutting. Check these ranges against
+the original material. A diagnostic-only item is local, not extracted.
+Previously reserved packet bodies are immutable; these settings are not
+permission to overwrite a paid request or silently change unrelated text.
+
 **Public GitHub history.** Run `sync-github --repo owner/name` with the
 already configured GitHub CLI. The action reads GitHub only; it does not
 submit to OpenAI, modify a repository, or change the active profile. It

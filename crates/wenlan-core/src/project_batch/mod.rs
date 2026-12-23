@@ -21,6 +21,7 @@ mod trace;
 pub use trace::trace;
 mod source_audit;
 pub use source_audit::audit_chats;
+mod diagnostics;
 mod github;
 mod graph;
 pub use github::sync_github;
@@ -103,6 +104,9 @@ struct Project {
     /// Local, immutable, public repository snapshots. History is append-only.
     #[serde(default)]
     github: BTreeMap<String, Vec<String>>,
+    /// Complete, project-specific logger tags, not a keyword denylist.
+    #[serde(default)]
+    engine_log_tags: Vec<String>,
     /// Positive attribution for local-only discovery. Never an implicit upload grant.
     roots: String,
     anchors: String,
@@ -155,6 +159,8 @@ struct Entry {
     origins: Vec<Origin>,
     decision: String,
     clean: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagnostic_ranges: Option<diagnostics::Receipt>,
     size: usize,
     recipe: Vec<[usize; 3]>,
 }

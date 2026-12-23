@@ -638,9 +638,6 @@ impl Policy {
         if all_local {
             return "local:profile".into();
         }
-        if d.origins.iter().any(|o| o.reason == "public-github") && github::diagnostic(&d.text) {
-            return "hold:noise".into();
-        }
         if self.other.is_match(&d.text) && !sections::reviewed_document(d, self) {
             return "hold:mixed".into();
         }

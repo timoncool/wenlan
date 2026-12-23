@@ -258,6 +258,7 @@ fn preserve_annotated_rule_without_admitting_the_mixed_parent() -> Result<()> {
             clean: sha(text),
             size: text.len(),
             recipe: vec![],
+            diagnostic_ranges: None,
         });
     }
     policy.conversations(&mut chain, &texts);

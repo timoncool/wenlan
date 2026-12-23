@@ -213,6 +213,7 @@ fn verified_pages_have_native_links_provenance_and_stable_identity() -> Result<(
         size: text.len(),
         clean: sha(text),
         recipe: vec![],
+        diagnostic_ranges: None,
     };
     let part = Part {
         doc: 0,
@@ -271,6 +272,7 @@ async fn real_rust_calls_reach_the_native_directed_graph_without_a_model() -> Re
         size: text.len(),
         clean: sha(text),
         recipe: vec![],
+        diagnostic_ranges: None,
     };
     let mut pages = Pages::default();
     pages.accept(

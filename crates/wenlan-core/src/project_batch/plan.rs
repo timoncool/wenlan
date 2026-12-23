@@ -709,11 +709,17 @@ async fn build(
                 clean: sha(&d.text),
                 size: d.text.len(),
                 recipe: vec![],
+                diagnostic_ranges: None,
             }
         })
         .collect();
     let mut texts: Vec<_> = docs.into_iter().map(|d| d.text).collect();
     policy.conversations(&mut entries, &texts);
+    let logs = diagnostics::Filter::new(&p.engine_log_tags)?;
+    entries
+        .par_iter_mut()
+        .zip(texts.par_iter_mut())
+        .for_each(|(e, t)| logs.project(e, t));
     if numbered {
         entries
             .par_iter_mut()
@@ -821,10 +827,20 @@ async fn build(
                     .or_default() += 1;
             }
             if e.decision == "ready" {
+                let recorded_cleanup = new
+                    .diagnostic_ranges
+                    .as_ref()
+                    .is_some_and(|r| r.matches(&e.clean));
                 if new.decision == "ready" && e.clean == new.clean {
                     mapping.insert(orig, priority.len());
                     priority.push(i);
                     unchanged += 1;
+                } else if recorded_cleanup
+                    && matches!(new.decision.as_str(), "ready" | "local:diagnostic")
+                {
+                    // Replan as new. NEVER create a mapping for a changed
+                    // source: schedule() must refuse if money was reserved.
+                    continue;
                 } else {
                     risks.push(json!({"hash":e.hash,"previous":e.decision,"now":new.decision}));
                 }

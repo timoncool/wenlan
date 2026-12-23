@@ -43,7 +43,6 @@ pub(in crate::project_batch::input) fn review_candidates(
     if reviewed_public_source(d, p)
         && p.other.is_match(&d.text)
         && !unsafe_text(&d.text)
-        && !github::diagnostic(&d.text)
         && crate::quality_gate::check_credentials(&d.text).is_none()
         && !approved(&d.digest, &d.text, p)
         && p.other.find_iter(&d.text).all(|m| {
