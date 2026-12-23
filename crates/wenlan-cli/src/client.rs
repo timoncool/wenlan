@@ -161,8 +161,12 @@ impl WenlanClient {
             space: Some(space.into()),
             ..Default::default()
         };
+        // The local FTS scan may finish after the daemon's cooperative
+        // timeout while its task is inside SQLite. Don't discard a ready
+        // result during ingestion. Concurrent project reads also include
+        // dispatch time. Keep two seconds of headroom for the 5s hook.
         let reply: wenlan_types::chat_check::ChatContextResponse = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(3),
             client.post_json("/api/check/context", &req),
         )
         .await??;

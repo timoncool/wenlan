@@ -669,6 +669,25 @@ mod project_retry_tests {
     use super::wait_for_sync_retry;
 
     #[tokio::test]
+    #[ignore = "requires a running loopback Wenlan service and external reference cases"]
+    async fn live_project_hook_under_ingest_load() -> anyhow::Result<()> {
+        let root = std::path::PathBuf::from(std::env::var("WENLAN_TRACE_ROOT")?);
+        let space = std::env::var("WENLAN_QA_SPACE")?;
+        let port: u16 = std::env::var("WENLAN_PORT")?.parse()?;
+        let suites = std::env::var_os("WENLAN_QA_SUITES").ok_or_else(|| anyhow::anyhow!("missing suites"))?;
+        for path in std::env::split_paths(&suites) {
+            let space = space.clone();
+            let report = super::project_batch::probe(&root, &path, move |prompt| {
+                let space = space.clone();
+                async move { crate::client::WenlanClient::project_context(&space, port, prompt).await }
+            }).await?;
+            eprintln!("live project hook: {report}");
+            anyhow::ensure!(report["routed"].as_u64().unwrap_or_default() > 0, "no project queries");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn published_manifest_interrupts_retry_even_after_writer_exits() {
         let (tx, mut rx) = tokio::sync::watch::channel(0);
         tx.send_replace(1);
