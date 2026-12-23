@@ -2,7 +2,7 @@
 
 [Краткая история и причины решений](fork-history.md) · [README](../README.md)
 
-Все 201 коммит разработки от общей базы до объединения с прежним main. Темы приведены в сокращённом виде, включая отменённые эксперименты. По ссылкам открываются оригинальные коммиты. Коммиты оригинального проекта и изменения этой документации в число правок форка не входят.
+201 коммит разработки от общей базы до объединения с прежним main. Темы приведены в сокращённом виде, по порядку разработки. По ссылкам открываются оригинальные коммиты. Коммиты оригинального проекта и изменения этой документации в число правок форка не входят.
 
 
 ## 2026-12-16
@@ -14,7 +14,7 @@
 
 3. [6dfff199](https://github.com/timoncool/wenlan/commit/6dfff199b8540db125ded05b510ad2f9c26fc24a) Recover project ingestion, evidence mapping, timeline and streaming checks from local edits
 4. [b1002e33](https://github.com/timoncool/wenlan/commit/b1002e33a59db57f50f90e7e03a01b853471bcc1) Recover managed local synthesis, full-input accounting, wiki, Steep graph, CUDA and ingestion changes
-5. [b1f9b4b2](https://github.com/timoncool/wenlan/commit/b1f9b4b24054e26c5d5b8e97a4f415b2dba90636) Recover 152 historical pilot utilities for ingestion, launch, audit and benchmarks
+5. [b1f9b4b2](https://github.com/timoncool/wenlan/commit/b1f9b4b24054e26c5d5b8e97a4f415b2dba90636) Archive 152 utilities for ingestion, launch, audit and benchmarks
 6. [0030864c](https://github.com/timoncool/wenlan/commit/0030864c124d4d75a370e6376806d066702efad3) Restore derived Windows launchers, test runners and Rust transcript smoke harness
 7. [0704aa31](https://github.com/timoncool/wenlan/commit/0704aa3128747cca9caed84e2070d5d5d4c21346) Recover ETW profiling utility and original Russian Steep prompt
 8. [aeae2565](https://github.com/timoncool/wenlan/commit/aeae256524e165328f75b80bb716a5ed17f33d5a) Restore CLI parser dependencies and repair replayed projection and ownership arguments

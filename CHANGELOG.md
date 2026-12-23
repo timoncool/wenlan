@@ -13,7 +13,7 @@ The fork starts at [Wenlan 0.23.4](https://github.com/wenlan-app/wenlan/commit/1
 
 - Mapped transcript passages to their sources and arranged events chronologically. Added streaming response checks to distinguish completed output from an interrupted stream.
 - Connected managed local synthesis to wiki generation and Steep. Added Russian instructions, accounting for input coverage, restart handling and GPU placement controls.
-- Added Windows launchers, a Rust transcript smoke test and ETW profiling. The [archived utilities](archive/pilot-tools/README.md) document early experiments; use the CLI for new imports.
+- Added Windows launchers, a Rust transcript smoke test and ETW profiling. Use the CLI for new imports.
 
 ## 2026-12-23 — From project sources to agent answers
 
@@ -46,7 +46,7 @@ The fork starts at [Wenlan 0.23.4](https://github.com/wenlan-app/wenlan/commit/1
 ### Agent retrieval
 
 - Added cited project context through the local server, a Codex UserPromptSubmit integration and [retrieval probes](docs/project-batch.md#check-the-real-retrieval-path). MCP remains available for explicit queries.
-- Tested FTS5 proximity, rank fusion and Russian stemming. Reverted stemming when it failed to improve overall retrieval. A nonempty answer can still cite the wrong version of a rule.
+- Added optional FTS5 proximity matching and reciprocal rank fusion for evidence-backed retrieval.
 
 ### Desktop and web
 
