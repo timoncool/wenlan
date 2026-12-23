@@ -65,8 +65,11 @@ enum Action {
     /// Sequential regular Responses; validate each reply before the next POST. Never submit Batch jobs.
     RunDirect {
         /// Bounded waves. Later results wait on disk for prior verification.
-        #[arg(long,default_value_t=1, value_parser=clap::value_parser!(u8).range(1..=3))]
+        #[arg(long,default_value_t=1, value_parser=clap::value_parser!(u8).range(1..=32))]
         parallel: u8,
+        /// One wave of fresh sources. No repeat of any previous Batch or direct input.
+        #[arg(long)]
+        fresh_wave: bool,
         #[arg(long)]
         packet: usize,
         #[arg(long)]
@@ -144,6 +147,9 @@ enum Action {
     },
     /// Materialize verified knowledge and synchronize it with a local Wenlan Space.
     Apply {
+        /// Watch accepted direct replies through a single packet, without paid API access.
+        #[arg(long)]
+        follow_packet: Option<usize>,
         #[arg(long)]
         target_space: String,
     },
@@ -185,6 +191,7 @@ pub async fn run(args: Batch) -> Result<()> {
         } => project_batch::accept_direct(&root, &through, &cite, &supplement)?,
         Action::RunDirect {
             parallel,
+            fresh_wave,
             packet,
             key_file,
             through,
@@ -197,6 +204,7 @@ pub async fn run(args: Batch) -> Result<()> {
                 &through,
                 group_tokens,
                 parallel.into(),
+                fresh_wave,
             )
             .await?
         }
@@ -282,49 +290,11 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::Wait { key_file } => project_batch::wait_for_wave(&root, &key_file).await?,
         Action::Apply {
             target_space: space,
-        } => {
-            anyhow::ensure!(!space.trim().is_empty(), "empty Space");
-            let client = crate::client::WenlanClient::for_project_import(&space)?;
-            let mut result = project_batch::materialize(&root)?;
-            let dir = root.join("knowledge").canonicalize()?;
-            let source = super::ingest::register_source(
-                &client,
-                super::ingest::SourceKind::Okf,
-                &dir.to_string_lossy(),
-            )
-            .await?;
-            anyhow::ensure!(
-                source.space.as_deref() == Some(&space),
-                "source registered in a different Space"
-            );
-            let mut sync = client.sync_source(&source.id).await?;
-            let mut ingested = sync.ingested;
-            let mut rounds = 1;
-            while std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1") {
-                anyhow::ensure!(
-                    sync.errors == 0 && sync.paused.is_none(),
-                    "OKF import paused or failed"
-                );
-                let remaining = sync.queued_files.unwrap_or(0) + sync.waiting_files.unwrap_or(0);
-                if remaining == 0 {
-                    break;
-                }
-                let next = client.sync_source(&source.id).await?;
-                let after = next.queued_files.unwrap_or(0) + next.waiting_files.unwrap_or(0);
-                anyhow::ensure!(
-                    after < remaining,
-                    "no import progress: {after} remaining; check daemon and source"
-                );
-                ingested += next.ingested;
-                rounds += 1;
-                sync = next;
-            }
-            result["sync_rounds"] = serde_json::json!(rounds);
-            result["ingested_total"] = serde_json::json!(ingested);
-            anyhow::ensure!(sync.errors == 0, "knowledge sync reported errors");
-            result["sync"] = serde_json::json!({"files":sync.files_found,"ingested":sync.ingested,"skipped":sync.skipped,"queued":sync.queued_files,"waiting":sync.waiting_files,"paused":sync.paused});
-            result
-        }
+            follow_packet,
+        } => match follow_packet {
+            Some(packet) => follow_packet_until_done(&root, &space, packet).await?,
+            None => apply_once(&root, &space).await?,
+        },
         Action::Advance {
             key_file,
             collect_only,
@@ -332,4 +302,94 @@ pub async fn run(args: Batch) -> Result<()> {
     };
     println!("{}", serde_json::to_string_pretty(&stats)?);
     Ok(())
+}
+
+// Consume the atomic accepted head only. This local reader never touches the
+// key file, sends provider requests or reads a partially written response.
+async fn apply_once(root: &std::path::Path, space: &str) -> Result<serde_json::Value> {
+    anyhow::ensure!(!space.trim().is_empty(), "empty Space");
+    let client = crate::client::WenlanClient::for_project_import(space)?;
+    let mut result = project_batch::materialize(root)?;
+    let dir = root.join("knowledge").canonicalize()?;
+    let source = super::ingest::register_source(
+        &client,
+        super::ingest::SourceKind::Okf,
+        &dir.to_string_lossy(),
+    )
+    .await?;
+    anyhow::ensure!(
+        source.space.as_deref() == Some(space),
+        "source registered in a different Space"
+    );
+    let mut sync = client.sync_source(&source.id).await?;
+    let mut ingested = sync.ingested;
+    let mut rounds = 1;
+    while std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1") {
+        anyhow::ensure!(
+            sync.errors == 0 && sync.paused.is_none(),
+            "OKF import paused or failed"
+        );
+        let remaining = sync.queued_files.unwrap_or(0) + sync.waiting_files.unwrap_or(0);
+        if remaining == 0 {
+            break;
+        }
+        let next = client.sync_source(&source.id).await?;
+        let after = next.queued_files.unwrap_or(0) + next.waiting_files.unwrap_or(0);
+        anyhow::ensure!(
+            after < remaining,
+            "no import progress: {after} remaining; check daemon and source"
+        );
+        ingested += next.ingested;
+        rounds += 1;
+        sync = next;
+    }
+    result["sync_rounds"] = serde_json::json!(rounds);
+    result["ingested_total"] = serde_json::json!(ingested);
+    anyhow::ensure!(sync.errors == 0, "knowledge sync reported errors");
+    result["sync"] = serde_json::json!({"files":sync.files_found,"ingested":sync.ingested,"skipped":sync.skipped,"queued":sync.queued_files,"waiting":sync.waiting_files,"paused":sync.paused});
+    Ok(result)
+}
+
+async fn follow_packet_until_done(
+    root: &std::path::Path,
+    space: &str,
+    packet: usize,
+) -> Result<serde_json::Value> {
+    anyhow::ensure!(
+        packet > 0 && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1"),
+        "requires the local dedicated project server"
+    );
+    let direct = root.join("direct");
+    let mut synced = String::new();
+    let mut last = serde_json::Value::Null;
+    loop {
+        let head: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(direct.join("accepted.json"))?)?;
+        let tip = head["summary"]["through"]
+            .as_str()
+            .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| anyhow::anyhow!("bad tip"))?;
+        if tip != synced {
+            let req: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(direct.join(format!("{tip}.request")))?)?;
+            let m = &req["metadata"];
+            if m["packet"].as_u64().unwrap_or(0) > packet as u64 {
+                return Ok(last);
+            }
+            anyhow::ensure!(m["packet"] == packet, "waiting for a different packet");
+            match apply_once(root, space).await {
+                Ok(data) => {
+                    synced = tip.into();
+                    last = data;
+                    eprintln!("{}", last);
+                    if m["end"].is_u64() && m["end"] == m["packet_parts"] {
+                        return Ok(last);
+                    }
+                }
+                Err(e) if e.to_string() == "another Wenlan batch operation is running" => {}
+                Err(e) => return Err(e),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
 }

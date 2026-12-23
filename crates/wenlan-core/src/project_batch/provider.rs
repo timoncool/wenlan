@@ -408,9 +408,34 @@ fn reservations_count_before_create_and_across_restarts() {
 }
 /// Atomically attach a reproduced projection to the SAME durable queue.
 /// Completed or review receipts remain attached to their original hashes.
+fn retained(job: &Job) -> bool {
+    matches!(job.phase.as_str(), "verified" | "review")
+        || (job.attempted
+            && job.phase == "in_progress"
+            && job.provider_status == "in_progress"
+            && job
+                .batch
+                .as_deref()
+                .is_some_and(|s| s.starts_with("batch_")))
+}
+#[test]
+fn waiting_requires_existing_provider_reservation() {
+    let mut j = Job {
+        attempted: true,
+        phase: "in_progress".into(),
+        provider_status: "in_progress".into(),
+        ..Job::default()
+    };
+    assert!(!retained(&j));
+    j.batch = Some("batch_retained".into());
+    assert!(retained(&j));
+    j.phase = "uncertain".into();
+    assert!(!retained(&j));
+}
 pub fn adopt(root: &Path, digest: &str) -> Result<V> {
     let _guard = lock(root)?;
     let _staging = lock(&root.join("delta"))?;
+    let _direct = lock(&root.join("direct"))?;
     let path = root.join("queue.json");
     let mut q: Queue = read(&path)?;
     let staged: V = read(&root.join("staged.json"))?;
@@ -423,10 +448,8 @@ pub fn adopt(root: &Path, digest: &str) -> Result<V> {
         "queue belongs to a different project"
     );
     ensure!(
-        q.jobs
-            .values()
-            .all(|j| matches!(j.phase.as_str(), "verified" | "review")),
-        "collect running jobs first"
+        q.jobs.values().all(retained),
+        "resolve uncertain or unbound legacy jobs first"
     );
     let (m, ledger) = projection(root, digest)?;
     ensure!(
@@ -448,6 +471,23 @@ pub fn adopt(root: &Path, digest: &str) -> Result<V> {
         "reservation count changed"
     );
     let ids: HashSet<_> = m.packets.iter().map(|p| p.digest.as_str()).collect();
+    // A GET-only poll can coexist with new disjoint direct inputs. Never
+    // change the packet, ordinal or old wire bytes under the active job.
+    let (prior, _) = active(root)?;
+    for (id, job) in &q.jobs {
+        if job.phase == "in_progress" {
+            let idx = prior
+                .packets
+                .iter()
+                .position(|p| p.digest == *id)
+                .context("missing reserved packet")?;
+            ensure!(
+                m.packets.get(idx).is_some_and(|p| p.digest == *id),
+                "moved active job"
+            );
+            visit_inputs(root, &m.packets[idx], |_, _| Ok(()))?;
+        }
+    }
     ensure!(
         ids.len() == m.packets.len() && q.jobs.keys().all(|k| ids.contains(k.as_str())),
         "reservation identities changed"

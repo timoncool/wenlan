@@ -4,6 +4,39 @@ use super::*;
 use std::path::PathBuf;
 use std::time::Instant;
 
+// Check exact wire content, not names. A pre-paid fragment elsewhere in
+// the project is not allowed to consume another benchmark slot.
+pub(super) fn fresh(root: &Path, m: &Manifest, q: &V, cursor: &V, next: &[V]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for p in &m.packets {
+        let prior = if !q["jobs"][&p.digest].is_null() {
+            usize::MAX
+        } else {
+            cursor["packets"][&p.digest].as_u64().unwrap_or(0) as usize
+        };
+        if prior == 0 {
+            continue;
+        }
+        let mut i = 0;
+        provider::visit_inputs(root, p, |_, rows| {
+            for r in rows {
+                if i < prior {
+                    seen.insert(sha(r["text"].as_str().context("previous input")?));
+                }
+                i += 1;
+            }
+            Ok(())
+        })?;
+    }
+    for f in next {
+        ensure!(
+            seen.insert(sha(f["text"].as_str().context("fresh input")?)),
+            "already processed or repeated source in speed measurement"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn slot(dir: &Path, meta: &V) -> Result<PathBuf> {
     let first = meta["first"].as_u64().filter(|i| *i > 0).context("start")?;
     Ok(dir
@@ -38,7 +71,7 @@ pub(super) fn attach(lane: &Path, record: &V, dst: &Path) -> Result<()> {
 }
 
 fn check_slots(rows: &[V]) -> Result<()> {
-    ensure!((1..=3).contains(&rows.len()), "invalid wave");
+    ensure!((1..=32).contains(&rows.len()), "invalid wave");
     let first = &rows[0]["metadata"];
     let mut offset = first["first"]
         .as_u64()
@@ -168,7 +201,16 @@ mod tests {
         assert!(check_slots(&[record(1), record(2), record(3)]).is_ok());
         assert!(check_slots(&[record(1), record(1)]).is_err());
         assert!(check_slots(&[record(1), record(3)]).is_err());
-        assert!(check_slots(&[record(1), record(2), record(3), record(4)]).is_err());
+        for n in [8, 16, 32, 33] {
+            let inputs = (1..=n)
+                .map(|i| {
+                    let mut r = record(i);
+                    r["metadata"]["packet_parts"] = json!(n);
+                    r
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(check_slots(&inputs).is_ok(), n <= 32);
+        }
     }
     #[test]
     fn bind_paid_reply_only_to_same_input_after_previous_repair() -> Result<()> {

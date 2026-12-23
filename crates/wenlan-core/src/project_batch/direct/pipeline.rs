@@ -75,16 +75,21 @@ pub async fn run_direct(
     through: &str,
     budget: usize,
     parallel: usize,
+    fresh_wave: bool,
 ) -> Result<V> {
     let dir = root.join("direct");
     let _single = lock(&dir.join("runner"))?;
     let mut tip = through.to_owned();
     ensure!(hash_id(&json!(tip))? == through, "invalid starting receipt");
     let mut calls = 0;
+    let mut submitted = 0;
     loop {
         let started = std::time::Instant::now();
         screened(&dir, &tip)?;
         let summary = accept_direct(root, &tip, &[], &[])?;
+        if fresh_wave && submitted > 0 && calls >= submitted {
+            return Ok(json!({"packet":ordinal,"accepted":summary,"calls":calls,"fresh_wave":true}));
+        }
         let inspect_ms = started.elapsed().as_millis();
         let preview = respond(root, ordinal, None, None, Some(&tip), false, None, budget).await?;
         if preview["finished_transport"] == true {
@@ -111,6 +116,7 @@ pub async fn run_direct(
             None,
             budget,
             parallel,
+            fresh_wave,
         )
         .await?;
         ensure!(
@@ -118,6 +124,7 @@ pub async fn run_direct(
             "check response before continuing"
         );
         calls += 1;
+        submitted += response["sent"].as_u64().context("unknown request count")?;
         tip = expected.to_owned();
         eprintln!(
             "{}",
@@ -136,8 +143,8 @@ fn isolated_import_is_a_literal_not_a_skip_or_inferred_usage() {
     s["text"] = json!("import A from 'lib';\nimport { B, type C } from './a';");
     let multi = literal_import(&s, 0).unwrap();
     assert_eq!(multi["evidence"][0]["quote"], s["text"]);
-    let node=json!({"role":"source","kind":"test","text":"import { test } from 'node:test';"});
-    assert!(literal_import(&node,0).is_some());
+    let node = json!({"role":"source","kind":"test","text":"import { test } from 'node:test';"});
+    assert!(literal_import(&node, 0).is_some());
     s["kind"] = json!("test");
     assert!(literal_import(&s, 0).unwrap()["claim"]
         .as_str()

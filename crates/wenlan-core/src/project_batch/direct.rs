@@ -559,6 +559,7 @@ pub async fn respond(
         recover_unknown,
         budget,
         1,
+        false,
     )
     .await
 }
@@ -573,8 +574,9 @@ async fn respond_ordered(
     recover_unknown: Option<&str>,
     budget: usize,
     parallel: usize,
+    fresh_wave: bool,
 ) -> Result<V> {
-    ensure!((1..=3).contains(&parallel), "parallel must be 1..=3");
+    ensure!((1..=32).contains(&parallel), "parallel must be 1..=32");
     ensure!(
         (256..=65536).contains(&budget) && ordinal > 0,
         "invalid size or packet"
@@ -585,6 +587,12 @@ async fn respond_ordered(
     let (m, _) = active(root)?;
     let p = m.packets.get(ordinal - 1).context("unknown packet")?;
     let job = &q["jobs"][&p.digest];
+    if fresh_wave {
+        ensure!(
+            job.is_null() && !retry && parallel > 1,
+            "fresh wave cannot replay a paid packet"
+        );
+    }
     let plan = sha(fs::read(root.join("plan.json"))?);
     ensure!(
         q["plan"] == plan && read::<V>(&root.join("verified.json"))?["sha"] == plan,
@@ -598,7 +606,12 @@ async fn respond_ordered(
                         .as_object()
                         .context("jobs")?
                         .values()
-                        .all(|j| j["phase"] == "verified" || j["phase"] == "review"),
+                        .all(|j| j["phase"] == "verified"
+                            || j["phase"] == "review"
+                            || (j["phase"] == "in_progress"
+                                && j["attempted"] == true
+                                && j["provider_status"] == "in_progress"
+                                && j["batch"].as_str().is_some_and(|s| s.starts_with("batch_")))),
             "unadopted or active legacy generation"
         );
     } else {
@@ -771,6 +784,10 @@ async fn respond_ordered(
                 ensure!(next > offset, "wave did not advance");
                 slots.push(json!({"metadata":meta,"body":body}));
                 offset = next;
+            }
+            if fresh_wave {
+                ensure!(slots.len() == parallel, "insufficient fresh inputs");
+                wave::fresh(root, &m, &q, &cursor, &parts[first..offset])?;
             }
             sent = wave::submit(&dir, &slots, key.context("missing key file")?).await?;
             wave::attach(&lane, &record, &response)?;
