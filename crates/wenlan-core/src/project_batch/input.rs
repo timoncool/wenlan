@@ -497,6 +497,33 @@ static NOISE: LazyLock<Regex> = LazyLock::new(|| {
 pub(super) fn unsafe_text(t: &str) -> bool {
     source_symbols::suspect(t) || NOISE.is_match(t)
 }
+// Include held turns too. A rejected turn must remain a barrier, not
+// disappear from the sequence when looking up surrounding context.
+pub(super) fn timelines(entries: &[Entry]) -> HashMap<&str, Vec<(usize, usize, usize)>> {
+    let mut threads = HashMap::<&str, Vec<(usize, usize, usize)>>::new();
+    for (doc, e) in entries.iter().enumerate() {
+        for (occ, o) in e.origins.iter().enumerate() {
+            if matches!(
+                o.kind.as_str(),
+                "codex"
+                    | "claude"
+                    | "legacy-chat"
+                    | "claude-export"
+                    | "rust-supplement"
+                    | "codex-projection"
+            ) {
+                if let Ok(pos) = o.pos.parse::<usize>() {
+                    threads
+                        .entry(o.path.as_str())
+                        .or_default()
+                        .push((pos, doc, occ));
+                }
+            }
+        }
+    }
+    threads
+}
+
 pub(super) struct Policy {
     reviewed: BTreeMap<String, Vec<String>>,
     memory: Option<Regex>,
@@ -808,27 +835,7 @@ impl Policy {
     /// Resolve complete conversational spans on the original timeline, not
     /// on digest order. Never propagate from a project to a mixed-topic turn.
     pub fn conversations(&self, entries: &mut [Entry], texts: &[String]) {
-        let mut threads = HashMap::<&str, Vec<(usize, usize, usize)>>::new();
-        for (doc, e) in entries.iter().enumerate() {
-            for (occ, o) in e.origins.iter().enumerate() {
-                if matches!(
-                    o.kind.as_str(),
-                    "codex"
-                        | "claude"
-                        | "legacy-chat"
-                        | "claude-export"
-                        | "rust-supplement"
-                        | "codex-projection"
-                ) {
-                    if let Ok(pos) = o.pos.parse::<usize>() {
-                        threads
-                            .entry(o.path.as_str())
-                            .or_default()
-                            .push((pos, doc, occ));
-                    }
-                }
-            }
-        }
+        let threads = timelines(entries);
         let accepted: Vec<Vec<_>> = threads
             .into_par_iter()
             .map(|(path, mut rows)| {

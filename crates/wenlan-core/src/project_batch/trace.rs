@@ -2,6 +2,7 @@
 //! paid requests or none of its own. Never count the whole document as a
 //! returned fact because one of those requests completed.
 use super::*;
+mod surroundings;
 #[derive(Clone, Copy)]
 struct Range {
     at: usize,
@@ -169,6 +170,7 @@ fn reconcile_live_direct_failures() -> Result<()> {
         total += n.as_u64().context("invalid count")?;
     }
     eprintln!("direct failure diagnostics: {reasons}");
+    eprintln!("context routes: {}; states: {}; elapsed ms: {}", summary["context_routes"], summary["parts_by_state"], summary["elapsed_ms"]);
     assert_eq!(total, summary["parts_by_state"]["unresolved"].as_u64().unwrap_or(0));
     assert!(reasons.get("accepted_missing_in_replay").is_none());
     Ok(())
@@ -201,7 +203,9 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
             "missing or ambiguous document id"
         );
     }
-    coverage::check(root, &plan, &entries)?;
+    let rebuilt = coverage::rebuild(root, &plan, &entries)?;
+    let nearby = surroundings::Nearby::new(&entries);
+    let mut context_routes = Counts::new();
     let jobs = queue["jobs"].as_object();
     let mut accounted = 0;
     let mut direct = vec![vec![]; entries.len()];
@@ -216,12 +220,25 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
     let mut duplicates = HashMap::new();
     let mut parts_by_state = Counts::new();
     let mut unresolved_by_reason = Counts::new();
-    for (ordinal, p) in plan.packets.iter().enumerate() {
+    // Split ownership before the parallel pass: a receipt belongs to one
+    // packet only. Keep the ordered fold for global offsets and backrefs.
+    let work = plan.packets.iter().map(|p| {
+        let mut local = knowledge::DirectIndex::new();
+        if let Some(rows) = index.remove(&p.digest) {
+            local.insert(p.digest.clone(), rows);
+        }
+        local
+    }).collect::<Vec<_>>();
+    ensure!(index.is_empty(), "direct receipts outside manifest");
+    let inspect = |(ordinal, (p, mut index)): (usize, (&Packet, knowledge::DirectIndex))| -> Result<_> {
+        ensure!(read_only(), "trace worker cannot write");
+        let mut hashes = HashMap::new();
+        let mut duplicates = HashMap::new();
+        let mut unresolved_by_reason = Counts::new();
         let job = &queue["jobs"][&p.digest];
         let state = if job.is_null() {
             "unsubmitted"
         } else {
-            accounted += 1;
             if job["attempted"] != true {
                 "reserved"
             } else {
@@ -243,7 +260,7 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
                 Ok(())
             })?;
         }
-        let mut part_receipts = if let Some(data) = &replay {
+        let part_receipts = if let Some(data) = &replay {
             let mut rows = replay_receipts(data)?;
             for (pos, unit) in data.src.iter().enumerate() {
                 hashes.insert(
@@ -275,7 +292,7 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
                     "bad duplicate"
                 );
                 rows[pos].state = "duplicate";
-                duplicates.insert(receipts.len() + pos, target.clone());
+                duplicates.insert(pos, target.clone());
             }
             let legacy = dir.join("legacy").join(&p.digest);
             let is_legacy = legacy.join("ready").try_exists()?;
@@ -304,11 +321,22 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
             grounded(root, p, job)?
         } else {
             vec![]
-        }
-        .into_iter();
+        };
+        ensure!(index.is_empty(), "unconsumed direct receipts");
+        Ok((hashes, duplicates, unresolved_by_reason, part_receipts,
+            replay.is_some() || state == "verified", state))
+    };
+    let results = plan.packets.par_iter().zip(work.into_par_iter()).enumerate()
+        .map(inspect).collect::<Result<Vec<_>>>()?;
+    for (p, (local, copies, reasons, rows, verified, state)) in plan.packets.iter().zip(results) {
+        accounted += usize::from(!queue["jobs"][&p.digest].is_null());
+        hashes.extend(local);
+        duplicates.extend(copies.into_iter().map(|(pos, value)| (receipts.len() + pos, value)));
+        for (reason, n) in reasons { count(&mut unresolved_by_reason, &reason, n); }
+        let mut part_receipts = rows.into_iter();
         for r in &p.requests {
             for (k, part) in r.parts.iter().enumerate() {
-                let rc = if replay.is_some() || state == "verified" {
+                let rc = if verified {
                     part_receipts.next().context("missing verified part")?
                 } else {
                     Receipt {
@@ -345,7 +373,6 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
         }
         ensure!(part_receipts.next().is_none(), "unexpected verified part");
     }
-    ensure!(index.is_empty(), "direct receipts outside manifest");
     for target in duplicates.values() {
         let id = target["digest"]
             .as_str()
@@ -399,8 +426,20 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
         let mut links = vec![];
         let mut cited = false;
         let mut complete = !here.is_empty();
-        for s in &here {
+        for (span, s) in here.iter().enumerate() {
             let rc = &receipts[s.part];
+            let src = pointers[s.part].3;
+            let mut context = V::Null;
+            if matches!(rc.state, "unresolved" | "partial") &&
+                (want || (src.doc == i && src.start == s.at)) {
+                let (route, links) = nearby.resolve(i, &here, span, &entries, &rebuilt)?;
+                // Reused ranges have their own neighbourhood, not another
+                // paid gap. Count the original once, expose each on lookup.
+                if src.doc == i && src.start == s.at {
+                    count(&mut context_routes, &format!("{}:{route}",rc.state), 1);
+                }
+                if want { context = json!({"route":route,"references":links}); }
+            }
             count(&mut states, rc.state, s.len);
             complete &= rc.state == "checked";
             let mut topics = std::collections::BTreeSet::new();
@@ -418,7 +457,8 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
                 let (p, r, n, src) = pointers[s.part];
                 links.push(json!({"range":[s.at,s.at+s.len],"state":rc.state,"packet":p,"request":r,"part":n,
                     "within_part":[s.offset,s.offset+s.len],"original_document":entries[src.doc].hash,
-                    "duplicate_of":duplicates.get(&s.part),"checked_quote_topics":topics}));
+                    "duplicate_of":duplicates.get(&s.part),"checked_quote_topics":topics,
+                    "context_only":context}));
             }
         }
         checked += usize::from(complete);
@@ -433,8 +473,12 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
         states.values().sum::<usize>() == paid.values().sum::<usize>() + reused,
         "unaccounted dedup bytes"
     );
+    ensure!(context_routes.values().sum::<usize>() ==
+        ["unresolved","partial"].iter().map(|k| parts_by_state.get(*k).copied().unwrap_or(0)).sum::<usize>(),
+        "missing gap context route");
     Ok(
         json!({"ledger":plan.ledger,"jobs":accounted,"documents":inventory,"origins":occurrence,
+        "context_routes":context_routes,
         "parts_by_state":parts_by_state,"direct_unresolved_by_reason":unresolved_by_reason,
         "unique_bytes_by_state":paid,"reconstructed_bytes_by_state":states,"exact_reuse_bytes":reused,
         "unique_bytes_by_kind_and_state":by_kind,"documents_all_parts_checked":checked,

@@ -2,6 +2,9 @@
 //! the user-data field of the final requests and the backreferences.
 use super::*;
 pub(super) fn check(root: &Path, m: &Manifest, entries: &[Entry]) -> Result<()> {
+    rebuild(root, m, entries).map(drop)
+}
+pub(super) fn rebuild(root: &Path, m: &Manifest, entries: &[Entry]) -> Result<Vec<Vec<u8>>> {
     let mut chunks: Vec<Vec<(usize, String)>> = (0..entries.len()).map(|_| vec![]).collect();
     let mut seen = HashSet::new();
     for r in m.packets.iter().flat_map(|p| &p.requests) {
@@ -74,5 +77,5 @@ pub(super) fn check(root: &Path, m: &Manifest, entries: &[Entry]) -> Result<()> 
         );
         rebuilt.push(dst);
     }
-    Ok(())
+    Ok(rebuilt)
 }
