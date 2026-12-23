@@ -264,6 +264,25 @@ async fn unpublished_generation_cannot_starve_the_next_verified_page() {
 }
 
 #[tokio::test]
+async fn waiting_for_a_manifest_does_not_suspend_ready_documents() {
+    let _lock = data_dir_lock().await;
+    let _env = DataDirGuard::new();
+    let (db, _db_dir) = new_test_db().await;
+    let wait = "missing or stale project receipt";
+    db.enqueue_document("x", "a", Some("hash")).await.unwrap();
+    db.mark_paused("x", "a", wait, None).await.unwrap();
+    assert_eq!(db.project_sync_pause("x", false).await.unwrap().as_deref(), Some(wait));
+    assert!(db.project_sync_pause("x", true).await.unwrap().is_none());
+    db.enqueue_document("x", "b", Some("second")).await.unwrap();
+    assert!(db.project_sync_pause("x", false).await.unwrap().is_none());
+    assert_eq!(db.awaiting_project_manifest("x").await.unwrap(), 1);
+    assert_eq!(db.count_unprepared_documents_for_source("x").await.unwrap(), 2);
+    db.mark_paused("x", "b", "graph failure", None).await.unwrap();
+    assert_eq!(db.project_sync_pause("x",true).await.unwrap().as_deref(),Some("graph failure"));
+    assert!(db.project_sync_pause("other", false).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn grouped_project_admission_and_claim_preserve_other_owners_and_retries() {
     let _lock = data_dir_lock().await;
     let _env = DataDirGuard::new();

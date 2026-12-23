@@ -4,6 +4,30 @@ use super::{FileSyncState, MemoryDB};
 use crate::error::WenlanError;
 
 impl MemoryDB {
+    /// A paused document is not a paused source. Never report another
+    /// project's pause. Keep receipt waits visible until their manifest
+    /// arrives, but do not tell the transport to back off while work is ready.
+    pub async fn project_sync_pause(&self, source: &str, backlog: bool) -> Result<Option<String>, WenlanError> {
+        let err = |e| WenlanError::VectorDb(format!("project sync status: {e}"));
+        let conn = self.conn.lock().await;
+        let mut rows = conn.query(
+            "SELECT COALESCE(error_detail,'document enrichment paused') FROM document_enrichment_queue
+             WHERE source_id=?1 AND status='paused'
+               AND (attempt_count>=?2 OR error_detail IS NOT 'missing or stale project receipt'
+                    OR (?3=0 AND NOT EXISTS (
+                        SELECT 1 FROM document_enrichment_queue ready
+                        WHERE ready.source_id=?1 AND ready.last_completed_chunk=-1
+                          AND ready.status IN ('pending','in_progress')
+                    )))
+             ORDER BY (attempt_count>=?2) DESC,
+                      (error_detail IS 'missing or stale project receipt'), next_retry_at, rowid
+             LIMIT 1",
+            libsql::params![source,Self::DOC_ENRICHMENT_MAX_ATTEMPTS,i64::from(backlog)],
+        ).await.map_err(err)?;
+        rows.next().await.map_err(err)?
+            .map(|row| row.get::<String>(0).map_err(err)).transpose()
+    }
+
     /// A receipt waiting for publication is not a runnable worker slot. It
     /// still counts toward outstanding work and must be retried after swap.
     pub async fn awaiting_project_manifest(&self, source: &str) -> Result<u64, WenlanError> {

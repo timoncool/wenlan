@@ -1390,7 +1390,7 @@ pub async fn handle_sync_source(
                             skipped: 0,
                             errors: 0,
                             error_detail: None,
-                            paused: db.document_enrichment_queue_status().await?.paused_reason,
+                            paused: db.project_sync_pause(&id, source.waiting_files > 0).await?,
                             queued_files: Some(after),
                             waiting_files: Some(source.waiting_files),
                             skipped_files: Vec::new(),
@@ -1411,7 +1411,9 @@ pub async fn handle_sync_source(
             // finalize_sync saw the queue before the synchronous import.
             // Return the real current pause state, not a stale failure or
             // a false success when a graph write just stopped.
-            outcome.stats.paused = db.document_enrichment_queue_status().await?.paused_reason;
+            outcome.stats.paused = db.project_sync_pause(
+                &source.id, outcome.stats.waiting_files.unwrap_or_default() > 0,
+            ).await?;
             return Ok(Json(outcome.stats));
         }
         // Prepare what this sync queued now, so a changed file's text and its
