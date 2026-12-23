@@ -84,7 +84,64 @@ pub(super) fn reserved_end(
     Ok(pos)
 }
 
-fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Option<V>> {
+// Each pNNNN contains a completely independent source, including all of its
+// sections. Never split claims within a source or trust model-selected ids.
+fn by_source(
+    lane: &Path,
+    request: &V,
+    body: &V,
+    reply: &V,
+    src: &[V],
+    first: usize,
+) -> Result<Vec<V>> {
+    let path = lane.join("by-source.v1");
+    let parent = &request["work_id"];
+    let digest = &request["metadata"]["digest"];
+    let mut rows = Vec::new();
+    let mut decisions = Vec::new();
+    let decoded =
+        contract::decode(&json!({"response":{"body":body,"status_code":200},"error":null}));
+    let exact = decoded.ok().map(|(v, _, _)| v).filter(|v| {
+        v.as_object().is_some_and(|o| {
+            o.len() == src.len() && (0..src.len()).all(|i| o.contains_key(&slot(i)))
+        })
+    });
+    if let Some(slots) = exact.filter(|_| src.len() > 1) {
+        let bound: V =
+            serde_json::from_str(request["body"]["input"].as_str().context("bound sources")?)?;
+        for (i, part) in src.iter().enumerate() {
+            let name = slot(i);
+            let unit = std::slice::from_ref(part);
+            let start = first + i;
+            let id = sha(json!([parent, name]).to_string());
+            let verify = || -> Result<V> {
+                let check = evaluate_slots(unit, json!({"p0001":slots[&name]}), 0, 0)?;
+                let isolated = json!({"p0001":bound[&name]});
+                pipeline::screen(&check, &json!({"body":{"input":isolated.to_string()}}))?;
+                let answer = supported(&check, unit)?;
+                contract::validate(unit, &answer)?;
+                Ok(
+                    json!({"id":id,"digest":digest,"start":start,"end":start+1,"knowledge":answer,"held_edges":check["report"]["issues"]}),
+                )
+            };
+            match verify() {
+                Ok(row)=>{
+                    decisions.push(json!({"slot":name,"part":start+1,"id":id,"status":"accepted","result":sha(row.to_string()),"claims":row["knowledge"]["items"].as_array().context("claims")?.len(),"held_edges":row["held_edges"]}));
+                    rows.push(row);
+                }
+                Err(e)=>decisions.push(json!({"slot":name,"part":start+1,"id":id,"status":"held","reason":e.to_string()}))
+            }
+        }
+    }
+    let audit = json!({"work_id":parent,"reply":reply,"parts":src.len(),"decisions":decisions});
+    if path.try_exists()? {
+        ensure!(read::<V>(&path)? == audit, "source verification changed");
+    } else {
+        save(&path, &audit)?;
+    }
+    Ok(rows)
+}
+fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Vec<V>> {
     let r: V = read(&lane.join("input"))?;
     let end = bounds(&r, digest, first, src.len())?;
     let m = &r["metadata"];
@@ -110,7 +167,7 @@ fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Option<
         } else {
             save(&path, &hold)?;
         }
-        return Ok(None);
+        return Ok(vec![]);
     }
     let legacy = lane.join("review");
     let review = lane.join("review.v3");
@@ -139,7 +196,7 @@ fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Option<
                 "{}",
                 json!({"format_hold":true,"first":first+1,"end":end,"work_id":id})
             );
-            return Ok(None);
+            return by_source(lane, &r, &parsed, &receipt["reply"], source, first);
         }
     };
     let valid = (|| -> Result<V> {
@@ -178,7 +235,10 @@ fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Option<
     } else {
         save(&review, &verdict)?
     }
-    Ok(valid.ok())
+    match valid {
+        Ok(row) => Ok(vec![row]),
+        Err(_) => by_source(lane, &r, &parsed, &receipt["reply"], source, first),
+    }
 }
 
 pub(in crate::project_batch) fn replay(
@@ -190,21 +250,22 @@ pub(in crate::project_batch) fn replay(
     let pending = lanes(dir, digest, start)?;
     let checked = pending
         .par_iter()
-        .map(|(first, path)| -> Result<Option<V>> {
+        .map(|(first, path)| -> Result<Vec<V>> {
             if !path.join("receipt").try_exists()? {
                 ensure!(
                     !path.join("incomplete").try_exists()?
+                        && !path.join("by-source.v1").try_exists()?
                         && !path.join("format-hold").try_exists()?
                         && !path.join("review").try_exists()?
                         && !path.join("review.v2").try_exists()?
                         && !path.join("review.v3").try_exists()?,
                     "missing reviewed receipt"
                 );
-                return Ok(None);
+                return Ok(vec![]);
             }
             let r: V = read(&path.join("input"))?;
             if r.get("work_id").is_none() {
-                return Ok(None);
+                return Ok(vec![]);
             } // ordered legacy receipt
             inspect(path, digest, *first, src)
         })
@@ -244,16 +305,20 @@ async fn one(
     let digest = hash_id(&m["digest"])?.to_owned();
     let result =
         tokio::task::spawn_blocking(move || inspect(&lane, &digest, first, &src)).await??;
-    let accepted = result.is_some();
+    let accepted_parts: usize = result
+        .iter()
+        .map(|v| (v["end"].as_u64().unwrap() - v["start"].as_u64().unwrap()) as usize)
+        .sum();
+    let accepted = accepted_parts == end - first;
     let verify_ms = now.elapsed().as_millis();
-    if let Some(row) = result {
+    for row in result {
         tx.send(Verified(row))
             .await
             .context("ready result retained on disk; writer stopped")?
     }
     eprintln!(
         "{}",
-        json!({"work_id":r["work_id"],"first":first+1,"end":m["end"],"accepted":accepted,"verify_ms":verify_ms,"publish_wait_ms":now.elapsed().as_millis()-verify_ms})
+        json!({"work_id":r["work_id"],"first":first+1,"end":m["end"],"accepted":accepted,"accepted_parts":accepted_parts,"verify_ms":verify_ms,"publish_wait_ms":now.elapsed().as_millis()-verify_ms})
     );
     Ok(accepted)
 }
@@ -306,6 +371,40 @@ pub(super) async fn pump(
         return Err(e);
     }
     Ok(stats)
+}
+#[test]
+fn invalid_neighbor_does_not_hide_verified_source_or_change_its_binding() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let digest = sha("packet");
+    let src = [
+        json!({"id":"a","start":0,"kind":"test","text":"assert_eq!(X, 32);"}),
+        json!({"id":"b","start":0,"kind":"code","text":"const X: u8 = 32;"}),
+    ];
+    let b = request("Example", &src)?;
+    let meta =
+        json!({"first":3,"end":4,"packet_parts":4,"digest":digest,"body_sha":sha(b.to_string())});
+    let req = json!({"metadata":meta,"work_id":work_id(&meta),"body":b});
+    let item = json!({"claim_ru":"Значение X = 32","state":"implemented","topic":"X","edges":[],"lines":[1]});
+    let result = json!({"p0001":{"items":[item],"reason":""},"p0002":{"items":[item],"reason":""}});
+    let body = json!({"status":"completed","output":[{"type":"message","status":"completed","content":[{"type":"output_text","text":result.to_string()}]}],"usage":{"input_tokens":1,"output_tokens":1}});
+    let raw = body.to_string();
+    let dir = tmp.path();
+    save(&dir.join("input"), &req)?;
+    save(&dir.join("attempt"), &json!({"id":sha("attempt")}))?;
+    fs::write(dir.join("response"), &raw)?;
+    save(
+        &dir.join("receipt"),
+        &json!({"http":200,"attempt":sha("attempt"),"request":sha(req.to_string()),"reply":sha(&raw)}),
+    )?;
+    let all = [V::Null, V::Null, src[0].clone(), src[1].clone()];
+    let clean = inspect(dir, &digest, 2, &all)?;
+    assert_eq!(clean.len(), 1);
+    assert_eq!(clean[0]["start"], 3);
+    assert_eq!(clean[0]["knowledge"]["items"][0]["evidence"][0]["part"], 1);
+    assert_eq!(clean, inspect(dir, &digest, 2, &all)?);
+    fs::write(dir.join("by-source.v1"), "{}")?;
+    assert!(inspect(dir, &digest, 2, &all).is_err());
+    Ok(())
 }
 #[test]
 fn identity_tracks_work_not_queue_position() -> Result<()> {
