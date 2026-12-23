@@ -250,7 +250,7 @@ fn found() -> Vec<FoundMemory> {
 }
 
 async fn db_with_a_point(dir: &std::path::Path) -> MemoryDB {
-    let db = MemoryDB::new(dir, Arc::new(NoopEmitter)).await.unwrap();
+    let db = crate::project_test_db(dir).await;
     db.upsert_documents(vec![wenlan_core::sources::RawDocument {
         source: "memory".into(),
         source_id: "mem_release".into(),

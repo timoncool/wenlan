@@ -2158,25 +2158,7 @@ mod tests {
 
     pub(super) async fn new_test_db() -> (Arc<wenlan_core::db::MemoryDB>, tempfile::TempDir) {
         let db_dir = tempfile::tempdir().unwrap();
-        use wenlan_core::db::MemoryEmbeddingRecovery;
-        // These tests also exercise the regular queued (not foreground)
-        // import path. Its scheduling must not depend on loading ONNX.
-        let recovery = if std::env::var("WENLAN_TEST_DEFER_EMBEDDING").as_deref() == Ok("1")
-            || std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
-        {
-            MemoryEmbeddingRecovery::Deferred
-        } else {
-            MemoryEmbeddingRecovery::AtOpen
-        };
-        let db = Arc::new(
-            wenlan_core::db::MemoryDB::new_with_embedding_recovery(
-                db_dir.path(),
-                Arc::new(NoopEmitter),
-                recovery,
-            )
-            .await
-            .unwrap(),
-        );
+        let db = Arc::new(crate::project_test_db(db_dir.path()).await);
         (db, db_dir)
     }
 

@@ -124,6 +124,27 @@ pub mod weekly_rules;
 #[cfg(test)]
 mod large_library_fixture;
 
+/// The same DB schema and ingestion paths as the daemon, including its
+/// deferred startup when exercising project hooks without loading ONNX.
+#[cfg(test)]
+async fn project_test_db(dir: &std::path::Path) -> wenlan_core::db::MemoryDB {
+    use wenlan_core::db::{MemoryDB, MemoryEmbeddingRecovery};
+    let recovery = if std::env::var("WENLAN_TEST_DEFER_EMBEDDING").as_deref() == Ok("1")
+        || std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
+    {
+        MemoryEmbeddingRecovery::Deferred
+    } else {
+        MemoryEmbeddingRecovery::AtOpen
+    };
+    MemoryDB::new_with_embedding_recovery(
+        dir,
+        std::sync::Arc::new(wenlan_core::events::NoopEmitter),
+        recovery,
+    )
+    .await
+    .unwrap()
+}
+
 #[cfg(test)]
 #[path = "brief_files_test.rs"]
 mod brief_files_test;

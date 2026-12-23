@@ -37,11 +37,7 @@ async fn uncontended_project_receipt_completes_inline() {
 
 async fn state_with_db() -> (Arc<RwLock<ServerState>>, Arc<MemoryDB>, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
-    let db = Arc::new(
-        MemoryDB::new(tmp.path(), Arc::new(wenlan_core::events::NoopEmitter))
-            .await
-            .unwrap(),
-    );
+    let db = Arc::new(crate::project_test_db(tmp.path()).await);
     let state = ServerState {
         db: Some(db.clone()),
         ..Default::default()
