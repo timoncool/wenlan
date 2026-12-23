@@ -27,8 +27,10 @@ mod direct;
 pub use direct::{accept_direct, respond, run_direct, PrimaryRunner, StreamWindow};
 mod github;
 mod graph;
-#[cfg(test)]
+#[cfg(any(test,feature="project-call-audit"))]
 mod call_audit;
+#[cfg(any(test,feature="project-call-audit"))]
+pub use call_audit::audit_calls;
 pub use github::sync_github;
 mod input;
 pub(crate) use graph::{

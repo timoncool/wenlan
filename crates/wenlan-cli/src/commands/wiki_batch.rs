@@ -34,6 +34,18 @@ enum Action {
         #[arg(long)]
         projection: Option<String>,
     },
+    /// Check Rust call citations against active directed relations. No writes or sends.
+    AuditCalls {
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        target_space: String,
+        #[arg(long, default_value = "okf-knowledge")]
+        source_id: String,
+        /// Optional local checkout for hash-verified module declarations only.
+        #[arg(long)]
+        checkout: Option<PathBuf>,
+    },
     /// Reconcile original chat sessions against a planned generation without uploading.
     AuditChats {
         #[arg(long)]
@@ -213,6 +225,9 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::AuditRepairs { pass, save_review } => project_batch::audit_repairs(&root, pass, save_review)?,
         Action::AuditHolds { projection } => {
             project_batch::audit_holds(&root, projection.as_deref()).await?
+        }
+        Action::AuditCalls { database, target_space, source_id, checkout } => {
+            project_batch::audit_calls(&root, &database, &target_space, &source_id, checkout.as_deref()).await?
         }
         Action::AuditChats {
             projection,
@@ -885,5 +900,39 @@ async fn follow_packet_until_done(
             }
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+#[cfg(test)]
+mod audit_calls_cli {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Local {
+        #[command(flatten)]
+        batch: Batch,
+    }
+
+    #[test]
+    fn checkout_must_be_explicit_and_scope_is_required() {
+        let mut argv = vec!["batch", "--workspace", "workspace", "audit-calls", "--database", "db"];
+        assert!(Local::try_parse_from(&argv).is_err());
+        argv.extend(["--target-space", "project"]);
+        let action = Local::try_parse_from(&argv).unwrap().batch.action;
+        assert!(matches!(action, Action::AuditCalls { checkout: None, source_id, .. } if source_id == "okf-knowledge"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an existing project and its local read-only index"]
+    async fn live_audit_calls_cli() -> Result<()> {
+        let args = Local::try_parse_from([
+            "batch", "--workspace", &std::env::var("WENLAN_AUDIT_PROJECT")?,
+            "audit-calls", "--database", &std::env::var("WENLAN_AUDIT_DB")?,
+            "--target-space", &std::env::var("WENLAN_AUDIT_SPACE")?,
+            "--source-id", &std::env::var("WENLAN_AUDIT_SOURCE")?,
+            "--checkout", &std::env::var("WENLAN_AUDIT_CHECKOUT")?,
+        ])?;
+        run(args.batch).await
     }
 }

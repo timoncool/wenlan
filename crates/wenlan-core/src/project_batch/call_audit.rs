@@ -164,8 +164,41 @@ fn same_method_in_different_impls_is_not_a_proven_owner() {
 #[ignore = "requires a real local project and its read-only index"]
 async fn live_calls() -> Result<()> {
     let root = PathBuf::from(std::env::var("WENLAN_AUDIT_PROJECT")?);
-    let (manifest, ledger) = active(&root)?;
-    let db = libsql::Builder::new_local(std::env::var("WENLAN_AUDIT_DB")?)
+    let checkout = std::env::var_os("WENLAN_AUDIT_CHECKOUT").map(PathBuf::from);
+    let report = audit_calls(
+        &root,
+        &PathBuf::from(std::env::var("WENLAN_AUDIT_DB")?),
+        &std::env::var("WENLAN_AUDIT_SPACE")?,
+        &std::env::var("WENLAN_AUDIT_SOURCE")?,
+        checkout.as_deref(),
+    )
+    .await?;
+    ensure!(
+        report["live_pairs"].as_u64().is_some_and(|n| n > 0)
+            && report["citations"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty()),
+        "no comparable graph"
+    );
+    eprintln!("call evidence: {report}");
+    Ok(())
+}
+
+/// Local diagnostics only. Counts refer to citations, not semantic resolution.
+/// No code, paths, quotes or sensitive values are included in this report.
+pub async fn audit_calls(
+    root: &Path,
+    database: &Path,
+    space: &str,
+    source: &str,
+    checkout: Option<&Path>,
+) -> Result<V> {
+    ensure!(
+        database.is_file() && !space.trim().is_empty() && !source.trim().is_empty(),
+        "missing local database, space or source"
+    );
+    let (manifest, ledger) = active(root)?;
+    let db = libsql::Builder::new_local(database)
         .flags(libsql::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .build()
         .await?;
@@ -178,15 +211,15 @@ async fn live_calls() -> Result<()> {
         JOIN entity_page_map x ON x.entity_id=e.src_id JOIN pages a ON a.id=x.page_id
         JOIN entity_page_map y ON y.entity_id=e.dst_id JOIN pages b ON b.id=y.page_id
         WHERE e.edge_type='relates' AND e.semantic_type='calls'
-        AND e.valid_until IS NULL AND e.space=?1",
-            [std::env::var("WENLAN_AUDIT_SPACE")?],
+        AND e.valid_until IS NULL AND e.space=?1 AND a.space=?1 AND b.space=?1 AND a.status='active' AND b.status='active'",
+            [space],
         )
         .await?;
     while let Some(r) = rows.next().await? {
         live.insert((r.get::<String>(0)?, r.get::<String>(1)?));
     }
     drop(rows);
-    ensure!(!live.is_empty(), "no live call pairs in requested space");
+
     let mut sources = HashMap::<String, Vec<_>>::new();
     let mut changing = 0usize;
     let directory = root.join("knowledge").canonicalize()?;
@@ -200,7 +233,7 @@ async fn live_calls() -> Result<()> {
         LEFT JOIN source_sync_state s ON s.source_id=q.source_id AND s.file_path=q.file_path
         WHERE o.source_id=?1 AND p.status='active'
         AND p.space=?2 AND json_array_length(o.frontmatter_json,'$.wenlan_batch.edges')>0",
-            [std::env::var("WENLAN_AUDIT_SOURCE")?, std::env::var("WENLAN_AUDIT_SPACE")?,prefix],
+            [source, space,prefix.as_str()],
         )
         .await?;
     let cite = Regex::new(r" · ([0-9a-f]{16}):([0-9]+)–([0-9]+) «")?;
@@ -284,8 +317,8 @@ async fn live_calls() -> Result<()> {
     if !wanted.is_empty() {
         let profile = frozen_profile(&root, &manifest)?;
         if let Some(file) = &profile.snapshot {
-            if let Some(base) = std::env::var_os("WENLAN_AUDIT_CHECKOUT") {
-                originals = originals::originals(file, &entries, Path::new(&base)).await?;
+            if let Some(base) = checkout {
+                originals = originals::originals(file, &entries, base).await?;
             }
             let remaining: HashSet<_> = entries
                 .iter()
@@ -307,18 +340,10 @@ async fn live_calls() -> Result<()> {
             }
         }
     }
-    eprintln!(
-        "original paths verified {}; fallback snapshot texts {}; held digests {}",
-        originals.len(),
-        held.len(),
-        wanted.len()
-    );
     let modules = modules::Modules::with_local(&entries, &docs, &held, &originals);
+    let (files, reachable, broken, leading) = modules.stats();
+    let inputs = json!({"verified_original_paths":originals.len(),"fallback_snapshot_texts":held.len(),"held_digests":wanted.len(),"source_paths":files,"reachable":reachable,"broken":broken,"leading_declarations":leading});
     drop(originals);
-    eprintln!(
-        "modules (files, reachable, broken, leading declarations): {:?}",
-        modules.stats()
-    );
     drop(held);
     let mut origins = HashMap::new();
     let mut code = HashMap::new();
@@ -394,16 +419,15 @@ async fn live_calls() -> Result<()> {
         }
     }
     ensure!(
-        !live.is_empty() && !counts.is_empty(),
-        "no comparable graph"
+        active(root)?.0.ledger == manifest.ledger,
+        "project generation changed during audit"
     );
-    eprintln!(
-        "qualified routes={routes:?} distinct scoped pairs={}",
-        scoped.len()
-    );
-    eprintln!(
-        "live pairs={} changing={changing} citation counts={counts:?}",
-        live.len()
-    );
-    Ok(())
+    let citations = counts
+        .into_iter()
+        .map(|((scope, category), n)| json!({"scope":scope,"category":category,"count":n}))
+        .collect::<Vec<_>>();
+    Ok(
+        json!({"ledger":manifest.ledger,"live_pairs":live.len(),"changing":changing,"citations":citations,
+        "qualified_routes":routes,"distinct_scoped_pairs":scoped.len(),"modules":inputs}),
+    )
 }

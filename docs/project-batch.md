@@ -512,6 +512,13 @@ digest, not a second checked claim. Located topics from partial answers
 remain partial. The request and part locator refers to the planned input;
 it is not an assertion that a Batch job was submitted.
 
+Use `duplicates_by_original_state` to identify how many copies refer to an
+unresolved original. This is a breakdown of duplicate reservations, **not**
+additional paid gaps. A lookup follows the checked reference chain and
+shows `original_state` and `original_gap_reason`. `unresolved_routes` counts
+the original gap once by reason and available source neighbourhood. A
+neighbour can restore context, but does not establish evidence for the gap.
+
 Unique bytes plus exact reuse must equal reconstructed bytes. This equality
 only covers ready documents. Held and local records have separate counts.
 An API completion is not a checked response. Even a checked response
@@ -521,7 +528,25 @@ not a claim that an article is already applied, correct, or retrievable.
 
 ### Checking call evidence without another provider request
 
-Set WENLAN_AUDIT_PROJECT to the directory containing the active projection,
+```text
+wenlan repo batch --workspace <project> audit-calls --database <sqlite-file> --target-space <space> --source-id <okf-source> [--checkout <absolute-local-checkout>]
+```
+
+The CLI opens the index read-only and binds active call citations to the
+reconstructed source in the current ledger. It returns counts and the ledger
+digest, not paths or code. A live title pair is not a resolved Rust symbol.
+`changing` counts pending page replacements; rerun after sync. For qualified
+calls the report distinguishes syntax inside the cited input range, module
+declarations in the same checkout, incomplete prefixes, ambiguous owners,
+and unresolved external names. This is not a compiler or a graph write.
+
+The optional checkout supplies module declarations for locally held files.
+The recorded path, snapshot metadata and pre-redaction SHA-256 must match.
+A changed file cannot supersede the snapshot. The verifier can instead use
+the archived text when available; a partial parse is reported separately.
+Neither path releases the hold, changes coverage or sends data to an API.
+
+For the corresponding integration test, set WENLAN_AUDIT_PROJECT to the directory containing the active projection,
 WENLAN_AUDIT_DB to the SQLite file, WENLAN_AUDIT_SPACE to the exact graph
 space (not the descriptive project title), and WENLAN_AUDIT_SOURCE to the
 matching OKF source ID. Run
@@ -615,6 +640,15 @@ This trades more prompt space for recall, not a change to ingestion.
 Set `WENLAN_QA_SPECIFICITY=1` and `WENLAN_QA_DEPTH=4` in the diagnostic
 below to compare baseline at two versus expanded at four. Evaluate facts
 without trailing Wenlan locators: their generated IDs can match numbers.
+
+For Russian text, opt in with `WENLAN_PROJECT_INFLECTIONS=1` on that server.
+Focused FTS adds proximity matches for adjacent distinct Russian stems
+(Snowball), not standalone prefix alternatives. The statement score takes
+the larger of exact overlap and distinct normalized overlap, never their
+sum. A claim still needs an exact match outside quotations. This may add
+latency; test both retrieval and false positives on each dataset. For a
+paired run use `WENLAN_QA_INFLECTIONS=1` with the specificity settings
+above and the same candidate limit as the server.
 
 To compare both orders, set `WENLAN_QA_DB` to a WAL database,
 `WENLAN_QA_SPACE` to the project, and `WENLAN_QA_SUITES` to a

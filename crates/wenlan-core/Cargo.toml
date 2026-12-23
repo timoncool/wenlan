@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Core business logic for Wenlan — memory storage, retrieval, and processing"
 
 [features]
+project-call-audit = ["dep:syn", "dep:proc-macro2"]
 default = []
 eval-harness = []
 # Redirect config reads/writes to a disposable per-process directory so a test
@@ -20,6 +21,9 @@ scratch-config = []
 test-query-observer = []
 
 [dependencies]
+# Native offline project audit only. Keep the server free of compiler dependencies.
+syn = { version = "=2.0.117", features = ["full", "visit"], optional = true }
+proc-macro2 = { version = "=1.0.106", features = ["span-locations"], optional = true }
 wenlan-types = { workspace = true }
 
 serde = { workspace = true }
