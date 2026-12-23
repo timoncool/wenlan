@@ -1,12 +1,43 @@
 //! A reservation owns a source interval, not a place in a completion queue.
 //! Never infer payment, acceptance or publication from the largest offset.
 use super::*;
-use futures::{stream::FuturesUnordered, StreamExt};
 use std::time::Instant;
 use tokio::sync::mpsc;
 pub mod repair;
+#[derive(Clone)]
+pub struct Sliding {
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+    ready: mpsc::UnboundedSender<usize>,
+    tasks: std::sync::Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<Result<V>>>>>,
+}
+impl Sliding {
+    pub fn new(width: usize, ready: mpsc::UnboundedSender<usize>) -> Self {
+        Self {
+            slots: std::sync::Arc::new(tokio::sync::Semaphore::new(width)),
+            ready,
+            tasks: Default::default(),
+        }
+    }
+    pub async fn finish(self) -> Result<Vec<V>> {
+        let mut reports = vec![];
+        let mut error = None;
+        for handle in std::mem::take(&mut *self.tasks.lock().await) {
+            match handle.await.map_err(anyhow::Error::from).and_then(|v| v) {
+                Ok(value) => reports.push(value),
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(e) = error {
+            return Err(e);
+        }
+        Ok(reports)
+    }
+}
 
 pub struct StreamWindow {
+    sliding: Option<Sliding>,
     pub(in crate::project_batch) digest: String,
     pub(super) requests: usize,
     pub(super) repair_reviewed: bool,
@@ -14,6 +45,10 @@ pub struct StreamWindow {
 }
 pub struct Verified(pub(in crate::project_batch) V);
 impl StreamWindow {
+    pub fn sliding(mut self, s: Sliding) -> Self {
+        self.sliding = Some(s);
+        self
+    }
     pub fn new(
         digest: String,
         requests: usize,
@@ -21,6 +56,7 @@ impl StreamWindow {
         repair_reviewed: bool,
     ) -> Self {
         Self {
+            sliding: None,
             digest,
             requests,
             repair_reviewed,
@@ -315,6 +351,7 @@ async fn one(
     client: &reqwest::Client,
     src: std::sync::Arc<Vec<V>>,
     tx: &mpsc::Sender<Verified>,
+    reserved: mpsc::UnboundedSender<()>,
 ) -> Result<bool> {
     ensure!(!tx.is_closed(), "local writer stopped");
     let m = &r["metadata"];
@@ -356,7 +393,23 @@ async fn one(
     }
     fs::create_dir(&lane).context("interval reserved; never resend")?;
     save(&lane.join("input"), r)?;
-    wave::fetch(client, &lane, r).await?;
+    drop(reserved);
+    if let Err(e) = wave::fetch(client, &lane, r).await {
+        if e.downcast_ref::<reqwest::Error>()
+            .is_some_and(|v| v.is_timeout())
+            && lane.join("attempt").is_file()
+            && !lane.join("receipt").exists()
+        {
+            // No proof of non-payment. Preserve this reservation; don't
+            // block other packets or manufacture a review for this one.
+            let attempt: V = read(&lane.join("attempt"))?;
+            let hold = json!({"status":"payment_unknown","work_id":r["work_id"],"attempt":hash_id(&attempt["id"])?,"first":first+1,"end":end,"packet":m["packet"]});
+            save(&lane.join("transport-hold"), &hold)?;
+            eprintln!("{hold}");
+            return Ok(false);
+        }
+        return Err(e);
+    }
     let now = Instant::now();
     let digest = hash_id(&m["digest"])?.to_owned();
     let result =
@@ -399,34 +452,77 @@ pub(super) async fn pump(
     let src = std::sync::Arc::new(src);
     let client = provider::connect(key)?;
     let started = Instant::now();
-    let mut jobs = rows.iter();
-    let mut running = FuturesUnordered::new();
-    let mut held = 0;
-    let mut accepted = 0;
-    let mut failure = None;
-    loop {
-        while failure.is_none() && running.len() < width {
-            let Some(r) = jobs.next() else { break };
-            running.push(one(dir, r, &client, src.clone(), &window.ready));
-        }
-        let Some(done) = running.next().await else {
+    let planned = rows.len();
+    let packet = rows[0]["metadata"]["packet"].as_u64().context("packet")? as usize;
+    let mut running = tokio::task::JoinSet::new();
+    let limit = window
+        .sliding
+        .as_ref()
+        .map(|x| x.slots.clone())
+        .unwrap_or_else(|| std::sync::Arc::new(tokio::sync::Semaphore::new(width)));
+    let (reserved, mut barrier) = mpsc::unbounded_channel::<()>();
+    // Do not release the allocation lock until each interval has a durable
+    // owner. A slow response owns one network permit, not a packet barrier.
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for r in rows {
+        let slot = limit.clone().acquire_owned().await?;
+        if failed.load(std::sync::atomic::Ordering::Acquire) {
             break;
-        };
-        match done {
-            Ok(true) => accepted += 1,
-            Ok(false) => held += 1,
-            Err(e) => {
-                eprintln!("stream stopped; draining in-flight requests: {e}");
-                failure.get_or_insert(e);
+        }
+        let (src, tx, dir, client, flag, ready) = (
+            src.clone(),
+            window.ready.clone(),
+            dir.to_owned(),
+            client.clone(),
+            failed.clone(),
+            reserved.clone(),
+        );
+        running.spawn(async move {
+            let _slot = slot;
+            let out = one(&dir, &r, &client, src, &tx, ready).await;
+            if out.is_err() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            out
+        });
+    }
+    drop(reserved);
+    while barrier.recv().await.is_some() {}
+    let drain = async move {
+        let (mut accepted, mut held, mut unknown) = (0, 0, 0);
+        let mut failure = None;
+        while let Some(done) = running.join_next().await {
+            match done.map_err(anyhow::Error::from).and_then(|s| s) {
+                Ok(true) => accepted += 1,
+                Ok(false) => held += 1,
+                Err(e) => {
+                    eprintln!("packet {packet} reserved: {e}");
+                    unknown += 1;
+                    failure.get_or_insert(e);
+                }
             }
         }
+        let stats = json!({"packet":packet,"parallel":width,"planned":planned,"elapsed_ms":started.elapsed().as_millis(),"accepted_requests":accepted,"held_requests":held,"failed":failure.is_some(),"unresolved":unknown});
+        eprintln!("{stats}");
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        ensure!(accepted + held == planned, "unfinished stream packet");
+        Ok(stats)
+    };
+    if let Some(ref pipeline) = window.sliding {
+        if !failed.load(std::sync::atomic::Ordering::Acquire) {
+            let ready = pipeline.ready.clone();
+            let task = tokio::spawn(async move {
+                let result = drain.await;
+                ready.send(packet).context("repair worker closed")?;
+                result
+            });
+            pipeline.tasks.lock().await.push(task);
+            return Ok(json!({"packet":packet,"reserved":planned,"deferred":true}));
+        }
     }
-    let stats = json!({"parallel":width,"planned":rows.len(),"elapsed_ms":started.elapsed().as_millis(),"accepted_requests":accepted,"held_requests":held,"failed":failure.is_some()});
-    eprintln!("{stats}");
-    if let Some(e) = failure {
-        return Err(e);
-    }
-    Ok(stats)
+    drain.await
 }
 #[test]
 fn refused_prompt_is_traceable_not_a_retry_or_a_generic_error_bypass() -> Result<()> {

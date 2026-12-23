@@ -470,10 +470,14 @@ pub struct ProjectWriter {
     digest: String,
     manifest: String,
     seen: HashSet<(String, usize)>,
+    replayed: HashSet<String>,
     stats: V,
     generation: V,
 }
 impl ProjectWriter {
+    pub fn producer(root: &Path) -> Result<fs::File> {
+        lock(&root.join("direct").join("producer"))
+    }
     pub fn exclusive(root: &Path) -> Result<fs::File> {
         let dir = root.join("direct").join("publication");
         fs::create_dir_all(&dir)?;
@@ -555,13 +559,28 @@ impl ProjectWriter {
         self.digest = digest.to_owned();
         Ok(())
     }
-    pub fn publish(&mut self, updates: Vec<Verified>) -> Result<V> {
+    pub fn publish(&mut self, mut updates: Vec<Verified>) -> Result<V> {
+        // Repairs for an earlier packet interleave with fresh receipts.
+        // Load each source map once per flush, never once per alternating item.
+        updates.sort_by(|a, b| {
+            a.0["digest"]
+                .as_str()
+                .cmp(&b.0["digest"].as_str())
+                .then_with(|| a.0["start"].as_u64().cmp(&b.0["start"].as_u64()))
+        });
         let _guard = writer_lock(&self.root)?;
         ensure!(
             self.generation == queue_snapshot(&self.root)?["projection"]
                 && self.manifest == sha(fs::read(self.root.join("knowledge-map.json"))?),
             "project changed during sync"
         );
+        // A writer may take over while requests are already in flight.
+        // Discard only a byte-identical verified row present at open,
+        // once. Every other overlap must still fail the normal proof.
+        updates.retain(|Verified(row)| !self.replayed.remove(&sha(row.to_string())));
+        if updates.is_empty() {
+            return Ok(self.stats());
+        }
         let mut claims = 0;
         let mut parts = 0;
         for Verified(row) in &updates {
@@ -671,6 +690,7 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
     drop(bytes);
     let mut cache = None;
     let mut seen = HashSet::new();
+    let mut replayed = HashSet::new();
     let mut pages = Pages::default();
     let mut n = 0;
     let mut packets = 0;
@@ -748,6 +768,7 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
                 direct_parts += end - start;
                 direct_intervals += 1;
                 if live.is_some() {
+                    replayed.insert(sha(x.to_string()));
                     seen.extend((start..end).map(|k| (p.digest.clone(), k)));
                 }
                 previous = end;
@@ -814,6 +835,7 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
         digest,
         manifest,
         seen,
+        replayed,
         stats: stats.clone(),
         generation: queue["projection"].clone(),
     });

@@ -287,22 +287,28 @@ pub async fn run(args: Batch) -> Result<()> {
                 let (tx, rx) = tokio::sync::mpsc::channel(capacity);
                 let (complete_tx, mut complete_rx) =
                     tokio::sync::mpsc::unbounded_channel::<usize>();
-                let project = root.clone();
-                let _exclusive = tokio::task::spawn_blocking(move || {
-                    project_batch::ProjectWriter::exclusive(&project)
-                })
-                .await??;
-                let project = root.clone();
-                let writer = tokio::task::spawn_blocking(move || {
-                    project_batch::ProjectWriter::open(&project, packet)
-                })
-                .await??;
-                let pinned = writer.route(packet, through_packet.unwrap_or(packet))?;
-                anyhow::ensure!(pinned == route, "route changed before start");
+                let _producer = project_batch::ProjectWriter::producer(&root)?;
+                let original_route = route.clone();
+                let local_queue = async {
+                    let project = root.clone();
+                    let (_exclusive, writer) = tokio::task::spawn_blocking(move || -> Result<_> {
+                        let guard = project_batch::ProjectWriter::exclusive(&project)?;
+                        let writer = project_batch::ProjectWriter::open(&project, packet)?;
+                        Ok((guard, writer))
+                    })
+                    .await??;
+                    anyhow::ensure!(
+                        writer.route(packet, through_packet.unwrap_or(packet))? == original_route,
+                        "route changed during takeover"
+                    );
+                    publish_ready(&root, space, writer, rx).await
+                };
                 let fix_tx = tx.clone();
                 let network = async {
                     let tx = tx;
                     let complete_tx = complete_tx;
+                    let sliding = project_batch::Sliding::new(width, complete_tx.clone());
+                    let mut failure = None;
                     let mut stats = Vec::new();
                     for (n, digest, count) in route {
                         eprintln!(
@@ -315,7 +321,12 @@ pub async fn run(args: Batch) -> Result<()> {
                             tx.clone(),
                             repair_reviewed,
                         );
-                        let result = project_batch::run_direct(
+                        let flow = if through_packet.is_some() {
+                            flow.sliding(sliding.clone())
+                        } else {
+                            flow
+                        };
+                        let launch = project_batch::run_direct(
                             &root,
                             n,
                             &key_file,
@@ -324,11 +335,28 @@ pub async fn run(args: Batch) -> Result<()> {
                             width,
                             Some(flow),
                         )
-                        .await?;
+                        .await;
+                        let result = match launch {
+                            Ok(v) => v,
+                            Err(e) => {
+                                failure = Some(e);
+                                break;
+                            }
+                        };
+                        if result["deferred"] == true {
+                            continue;
+                        }
                         complete_tx
                             .send(n)
                             .map_err(|_| anyhow::anyhow!("validation worker closed"))?;
                         stats.push(serde_json::json!({"packet":n,"result":result}));
+                    }
+                    let finished = sliding.finish().await?;
+                    if let Some(e) = failure {
+                        return Err(e);
+                    }
+                    for result in finished {
+                        stats.push(serde_json::json!({"packet":result["packet"],"result":result}));
                     }
                     Ok::<_, anyhow::Error>(stats)
                 };
@@ -361,8 +389,7 @@ pub async fn run(args: Batch) -> Result<()> {
                     }
                     Ok::<_, anyhow::Error>(stats)
                 };
-                let (api, repaired, local) =
-                    tokio::join!(network, fixes, publish_ready(&root, space, writer, rx));
+                let (api, repaired, local) = tokio::join!(network, fixes, local_queue);
                 let api = api?;
                 let repaired = repaired?;
                 let api = Ok::<_, anyhow::Error>(if through_packet.is_some() {

@@ -1,6 +1,7 @@
 //! Bounded, evidence-driven correction of individual failed source slots.
 //! A receipt is immutable. A child never borrows its neighbour's text or trust.
 use super::*;
+use futures::{stream::FuturesUnordered, StreamExt};
 mod legacy;
 mod pack;
 pub(in crate::project_batch) fn legacy_rows(
