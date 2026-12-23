@@ -309,6 +309,9 @@ async fn send(task: Task, client: &reqwest::Client, src: &[V], tx: &Ready) -> Re
     fs::create_dir(&dir).context("already reserved; refusing duplicate correction")?;
     save(&dir.join("input"), &input)?;
     wave::fetch(client, &dir, &input).await?;
+    if dir.join("transport-hold").is_file() {
+        return Ok(false);
+    }
     let rows = inspect(&dir, hash_id(&input["metadata"]["digest"])?, pos, src)?;
     let ok = !rows.is_empty();
     if let Some(tx) = tx {

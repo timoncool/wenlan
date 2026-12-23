@@ -401,21 +401,9 @@ async fn one(
     fs::create_dir(&lane).context("interval reserved; never resend")?;
     save(&lane.join("input"), r)?;
     drop(reserved);
-    if let Err(e) = wave::fetch(client, &lane, r).await {
-        if e.downcast_ref::<reqwest::Error>()
-            .is_some_and(|v| v.is_timeout())
-            && lane.join("attempt").is_file()
-            && !lane.join("receipt").exists()
-        {
-            // No proof of non-payment. Preserve this reservation; don't
-            // block other packets or manufacture a review for this one.
-            let attempt: V = read(&lane.join("attempt"))?;
-            let hold = json!({"status":"payment_unknown","work_id":r["work_id"],"attempt":hash_id(&attempt["id"])?,"first":first+1,"end":end,"packet":m["packet"]});
-            save(&lane.join("transport-hold"), &hold)?;
-            eprintln!("{hold}");
-            return Ok(false);
-        }
-        return Err(e);
+    wave::fetch(client, &lane, r).await?;
+    if lane.join("transport-hold").is_file() {
+        return Ok(false);
     }
     let now = Instant::now();
     let digest = hash_id(&m["digest"])?.to_owned();

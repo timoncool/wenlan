@@ -162,6 +162,55 @@ pub(super) fn quarantine(lane: &Path, req: &V, proof: &V) -> Result<bool> {
     Ok(true)
 }
 pub(super) async fn fetch(client: &reqwest::Client, lane: &Path, r: &V) -> Result<()> {
+    match fetch_once(client, lane, r).await {
+        Err(e)
+            if r.get("work_id").is_some()
+                && e.downcast_ref::<reqwest::Error>().is_some()
+                && lane.join("attempt").is_file()
+                && !lane.join("receipt").try_exists()?
+                && !lane.join("response").try_exists()? =>
+        {
+            // A lost connection and a lost response body are both ambiguous.
+            // The durable attempt owns its position, never post it again.
+            mark_lost(lane, r)
+        }
+        result => result,
+    }
+}
+fn mark_lost(lane: &Path, r: &V) -> Result<()> {
+    let attempt: V = read(&lane.join("attempt"))?;
+    ensure!(read::<V>(&lane.join("input"))? == *r, "reservation changed");
+    let m = &r["metadata"];
+    let hold = json!({"status":"payment_unknown","work_id":hash_id(&r["work_id"])?,
+        "attempt":hash_id(&attempt["id"])?,"first":m["first"],"end":m["end"],"packet":m["packet"]});
+    let path = lane.join("transport-hold");
+    if path.try_exists()? {
+        ensure!(read::<V>(&path)? == hold, "conflicting transport status");
+    } else {
+        save(&path, &hold)?;
+        eprintln!("{hold}");
+    }
+    Ok(())
+}
+#[test]
+fn lost_attempt_keeps_its_identity_and_never_invents_a_receipt() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let lane = d.path();
+    let req = json!({"work_id":sha("item"),"metadata":{"first":3,"end":9,"packet":14}});
+    save(&lane.join("input"), &req)?;
+    save(&lane.join("attempt"), &json!({"id":sha("attempt")}))?;
+    mark_lost(lane, &req)?;
+    mark_lost(lane, &req)?;
+    assert_eq!(
+        read::<V>(&lane.join("transport-hold"))?["attempt"],
+        sha("attempt")
+    );
+    assert!(!lane.join("receipt").exists());
+    save(&lane.join("attempt"), &json!({"id":sha("changed")}))?;
+    assert!(mark_lost(lane, &req).is_err());
+    Ok(())
+}
+async fn fetch_once(client: &reqwest::Client, lane: &Path, r: &V) -> Result<()> {
     let m = &r["metadata"];
     let attempt = sha(format!("{}:{:?}", m, std::time::SystemTime::now()));
     let request = client
