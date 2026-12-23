@@ -222,6 +222,13 @@ data URIs require the attachment recognizer; ordinary text encoded as base64
 does not qualify. Unknown credential hits and private files stay local.
 Use a staged projection to compare changes before adopting it.
 
+`research_evidence` is an optional regex on normalized paths under declared
+project roots. It only promotes a whole, recognized comparison or GPU
+measurement record from review-scoped research data. Unrecognized payloads
+(including additional stdout/stderr fields) do not qualify. The usual
+topic, privacy and credential checks still apply. Raw results must not be
+confused with a verified claim about the current release.
+
 `trace [--projection <id>] [--document <digest-prefix>]` is read-only.
 It validates the ledger and the materialized request bodies, including
 reserved packets carried into a staged projection. Use at least 16 hex

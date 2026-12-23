@@ -3,6 +3,8 @@ use std::collections::BTreeSet;
 #[path = "holds.rs"]
 mod holds;
 pub use holds::audit_holds;
+#[path = "evidence.rs"]
+mod evidence;
 #[path = "source_symbols.rs"]
 mod source_symbols;
 #[allow(dead_code)]
@@ -467,6 +469,7 @@ pub(super) fn unsafe_text(t: &str) -> bool {
     source_symbols::suspect(t) || NOISE.is_match(t)
 }
 pub(super) struct Policy {
+    research: Option<Regex>,
     symbols: bool,
     roots: Regex,
     anchors: Regex,
@@ -484,6 +487,7 @@ impl Policy {
             }
         };
         let me = Self {
+            research: optional(&p.research_evidence)?,
             symbols: p.source_symbols,
             roots: Regex::new(&p.roots)?,
             anchors: Regex::new(&p.anchors)?,
@@ -495,6 +499,7 @@ impl Policy {
             !me.roots.is_match("")
                 && !me.anchors.is_match("")
                 && !me.other.is_match("")
+                && !me.research.as_ref().is_some_and(|r| r.is_match(""))
                 && !me.allow.as_ref().is_some_and(|r| r.is_match("")),
             "empty project matcher"
         );
@@ -559,8 +564,15 @@ impl Policy {
                 && !target.contains(['\r', '\n', '\0'])
                 && self.roots.is_match(&target)
                 && !self.other.is_match(&target);
-            let trusted = owned_edit || self.allow.as_ref().is_some_and(|r| r.is_match(&key));
             let project = self.roots.is_match(&path);
+            let structured = project
+                && o.kind == "data"
+                && o.reason == "research"
+                && o.scope == "review"
+                && self.research.as_ref().is_some_and(|r| r.is_match(&path))
+                && evidence::recognized(&d.text);
+            let trusted =
+                owned_edit || structured || self.allow.as_ref().is_some_and(|r| r.is_match(&key));
             related |= project || trusted;
             if !self.other.is_match(&path)
                 && (trusted || o.scope == "direct" || (project && o.scope != "review"))
@@ -642,7 +654,23 @@ impl Policy {
         } else {
             SECRET.is_match(&d.text)
         };
-        if flagged || crate::quality_gate::check_credentials(&d.text).is_some() {
+        if flagged
+            || source_symbols::credential_gate(
+                &d.text,
+                self.symbols
+                    && d.origins.iter().any(|o| {
+                        matches!(
+                            o.kind.as_str(),
+                            "pinned-source"
+                                | "module-source"
+                                | "code"
+                                | "files"
+                                | "git-linked"
+                                | "git-primary"
+                        )
+                    }),
+            )
+        {
             return "hold:secrets".into();
         }
         if attributed.is_none() && d.origins.iter().any(|o| self.other.is_match(&path(o))) {

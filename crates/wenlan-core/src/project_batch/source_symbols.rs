@@ -71,6 +71,23 @@ pub(super) fn suspect(s: &str) -> bool {
     })
 }
 
+// The second, generic prose gate sees an API key in the RHS of this
+// conditional. Mask only the exact C++ expression in the gate's view, not
+// the source; run the full gate again so another hit cannot hide behind it.
+pub(super) fn credential_gate(s: &str, code: bool) -> bool {
+    match crate::quality_gate::check_credentials(s).as_deref() {
+        None => false,
+        Some("api_key_assignment") if code => {
+            static TEST: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"const char \*password\s*=\s*private_key_password\.empty\(\)\s*\?")
+                    .unwrap()
+            });
+            let scanned = TEST.replace_all(s, "const char *password = (condition) ?");
+            crate::quality_gate::check_credentials(&scanned).is_some()
+        }
+        _ => true,
+    }
+}
 pub(super) fn project_source(s: &mut String) {
     // Never substitute the CI secret; keep the target field and the reference
     // type. Only an exact reference is eligible, not a string value or script.
@@ -94,6 +111,17 @@ pub(super) fn project_source(s: &mut String) {
 
 #[test]
 fn public_names_are_not_values() {
+    let test = "const char *password =\n    private_key_password.empty() ? nullptr : ptr;";
+    assert!(!credential_gate(test, true));
+    assert!(credential_gate(test, false));
+    assert!(credential_gate(
+        &format!("{test}\npassword=another_protected_value"),
+        true
+    ));
+    assert!(credential_gate(
+        "const char *password = private_key_password.empty;",
+        true
+    ));
     assert!(!suspect(
         "from huggingface_hub import hf_hub_download\nhf_hub_download(repo_id)"
     ));

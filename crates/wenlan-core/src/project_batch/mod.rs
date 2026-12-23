@@ -82,6 +82,9 @@ struct Project {
     /// Distinguish public source identifiers from values. Legacy profiles keep their original ledger.
     #[serde(default)]
     source_symbols: bool,
+    /// Explicit paths for structured measurements and comparison results, not raw logs.
+    #[serde(default)]
+    research_evidence: String,
     #[serde(default)]
     snapshot: Option<PathBuf>,
     #[serde(default)]
