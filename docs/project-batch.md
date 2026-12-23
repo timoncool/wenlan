@@ -255,6 +255,13 @@ the positions of U+FFFD already in the original. Its marker is not a guess
 at the missing character. Unreleased sections are drafts. Check section
 coverage against the original headings: unsupported layouts and residual
 foreign markers are not automatically approved.
+The same visible U+FFFD marker is used for direct UTF-8 files in this
+mode. Invalid UTF-8 is not decoded lossily. For example, a parser's own
+test of the replacement character must not hide the whole source file.
+With source_symbols enabled, a quoted credential assignment repeated as
+one exact quoted value in a direct file has both values redacted. A third
+occurrence, a partial echo or an unpaired assignment still triggers a hold.
+The source and its hash stay local; the normal two gates still run.
 
 Component labels on earlier jobs which did not include them can be
 recovered locally when rendering, using the adopted profile and the

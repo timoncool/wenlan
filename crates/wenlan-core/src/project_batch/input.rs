@@ -478,6 +478,7 @@ pub(super) fn unsafe_text(t: &str) -> bool {
     source_symbols::suspect(t) || NOISE.is_match(t)
 }
 pub(super) struct Policy {
+    structured_files: bool,
     research: Option<Regex>,
     symbols: bool,
     roots: Regex,
@@ -496,6 +497,7 @@ impl Policy {
             }
         };
         let me = Self {
+            structured_files: p.structured_documents,
             research: optional(&p.research_evidence)?,
             symbols: p.source_symbols,
             roots: Regex::new(&p.roots)?,
@@ -551,6 +553,18 @@ impl Policy {
         }
         if d.text.trim().is_empty() {
             return "local:empty".into();
+        }
+        // Direct file intake uses String::from_utf8 (never lossy). U+FFFD
+        // here is an actual character in the file, e.g. in a parser test.
+        // Mark it explicitly, retaining the original SHA. This does not
+        // permit unknown decodings, damaged transcripts or terminal noise.
+        if self.structured_files
+            && d.text.contains('\u{fffd}')
+            && d.origins
+                .iter()
+                .all(|o| o.kind == "files" && o.reason == "source" && o.scope == "direct")
+        {
+            d.text = d.text.replace('\u{fffd}', "[U+FFFD in source]");
         }
         if NOISE.is_match(&d.text) {
             return "hold:noise".into();
@@ -658,6 +672,12 @@ impl Policy {
                         | "archive-version"
                 )
             }) {
+            if d.origins
+                .iter()
+                .all(|o| o.kind == "files" && o.scope == "direct")
+            {
+                source_symbols::mask_literal_pairs(&mut d.text);
+            }
             source_symbols::project_source(&mut d.text);
             source_symbols::suspect(&d.text)
         } else {

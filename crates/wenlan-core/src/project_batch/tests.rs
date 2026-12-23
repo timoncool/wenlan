@@ -1,6 +1,34 @@
 //! Local-only regression tests. No model, credentials or network required.
 use super::*;
 #[tokio::test]
+async fn physical_utf8_literal_is_not_a_failed_decode() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path().join("job");
+    let files = t.path().join("files");
+    fs::create_dir(&root)?;
+    fs::create_dir(&files)?;
+    let body = include_str!("../../../../tools/studio-ingest/src/main.rs");
+    assert!(body.contains('\u{fffd}'));
+    fs::write(files.join("main.rs"), body)?;
+    fs::write(files.join("opaque"), [255u8, 254, 0, 1])?;
+    fs::write(
+        files.join("noise.txt"),
+        "Process exited with code 1\n\u{fffd}",
+    )?;
+    save(
+        &root.join("project.json"),
+        &json!({"name":"File source","structured_documents":true,"source_symbols":true,"sources":[{"path":files,"kind":"files"}],
+        "roots":"files","anchors":"Wenlan","other_topics":"^never$","request_tokens":2048,"packet_tokens":8192}),
+    )?;
+    prepare(&root, false).await?;
+    let info = trace(&root, None, Some(&sha(body)))?;
+    assert_eq!(info["document"]["decision"], "ready");
+    assert_eq!(info["documents"]["local:private"], 1);
+    assert_eq!(info["documents"]["hold:noise"], 1);
+    assert_eq!(fs::read_to_string(files.join("main.rs"))?, body);
+    Ok(())
+}
+#[tokio::test]
 async fn roundtrip_and_tamper() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("job");

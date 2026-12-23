@@ -88,6 +88,51 @@ pub(super) fn credential_gate(s: &str, code: bool) -> bool {
         _ => true,
     }
 }
+// An example in a redactor test may contain a credential twice: once
+// as a quoted assignment, then as a bare string in the expected value.
+// Do not assume it's fake. Only project complete quoted pairs and only
+// when every occurrence is accounted for. Leave all other hits for both
+// credential gates. Never rewrite the original file.
+pub(super) fn mask_literal_pairs(s: &mut String) {
+    static PAIR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)"(?:api[_-]?key|access[_-]?token|auth_token|password|secret)=([a-z0-9_./+~=-]{8,})""#).unwrap()
+    });
+    let mut spans = vec![];
+    for cap in PAIR.captures_iter(s) {
+        let value = cap.get(1).unwrap();
+        let mut hits = s.match_indices(value.as_str());
+        let Some((a, _)) = hits.next() else { continue };
+        let Some((b, _)) = hits.next() else { continue };
+        if a != value.start()
+            || hits.next().is_some()
+            || !s[..b].ends_with('"')
+            || !s[b + value.len()..].starts_with('"')
+        {
+            continue;
+        }
+        spans.extend([(a, a + value.len()), (b, b + value.len())]);
+    }
+    spans.sort_unstable();
+    if spans.windows(2).any(|w| w[0].1 > w[1].0) {
+        return;
+    }
+    for (a, b) in spans.into_iter().rev() {
+        s.replace_range(a..b, "[redacted]");
+    }
+}
+#[test]
+fn both_literal_and_echo_must_be_redacted() {
+    let mut v =
+        String::from(r#"input("auth_token=example_protected").contains("example_protected")"#);
+    let mut more = format!("{v} // example_protected");
+    mask_literal_pairs(&mut v);
+    assert!(!v.contains("example_protected") && v.matches("[redacted]").count() == 2);
+    mask_literal_pairs(&mut more);
+    assert!(suspect(&more));
+    let mut unpaired = String::from(r#"input("secret=example_protected").contains("other")"#);
+    mask_literal_pairs(&mut unpaired);
+    assert!(suspect(&unpaired));
+}
 pub(super) fn project_source(s: &mut String) {
     // Never substitute the CI secret; keep the target field and the reference
     // type. Only an exact reference is eligible, not a string value or script.
