@@ -706,13 +706,19 @@ mod tests {
                         ("WENLAN_BATCH_ONLY",Some("1")), ("WENLAN_PROJECT_FUSION",Some("1")),
                         ("WENLAN_PROJECT_FOCUS",Some("1")),
                         ("WENLAN_PROJECT_EVIDENCE",Some(if std::env::var_os("WENLAN_QA_SPECIFICITY").is_some() { "1" } else { flag })),
-                        ("WENLAN_PROJECT_SPECIFICITY",Some(if std::env::var_os("WENLAN_QA_SPECIFICITY").is_some() { flag } else { "0" })),
+                        ("WENLAN_PROJECT_SPECIFICITY",Some(if std::env::var_os("WENLAN_QA_INFLECTIONS").is_some() { "1" } else if std::env::var_os("WENLAN_QA_SPECIFICITY").is_some() { flag } else { "0" })),
+                        ("WENLAN_PROJECT_INFLECTIONS",Some(if std::env::var_os("WENLAN_QA_INFLECTIONS").is_some() { flag } else { "0" })),
                     ], db.with_project_reader(async {
                         assert!(db.reading_project_snapshot());
                         chat_check::fact_context(&db, prompt, &scope, &Default::default(),
                             chat_check::FACT_FLOOR, depth).await
                     })).await?;
                     let ms = start.elapsed().as_millis();
+                    if std::env::var_os("WENLAN_QA_TITLES").is_some() {
+                        let titles: Vec<_> = facts.iter().filter_map(|f| f.source.page.as_ref()
+                            .map(|p| p.title.as_str())).collect();
+                        println!("titles {} {flag} {titles:?}", case["id"]);
+                    }
                     let want = case["expect"].as_array().map_or(0, Vec::len);
                     let score = |key: &str, answer: &str| case[key].as_array().into_iter().flatten()
                         .filter(|s| regex::Regex::new(s.as_str().unwrap()).unwrap().is_match(answer)).count();
