@@ -488,7 +488,14 @@ pub fn materialize(root: &Path) -> Result<V> {
                     x["start"] == start
                         && start < end
                         && end <= src.len()
-                        && x["knowledge"]["skipped"] == json!([]),
+                        && x["knowledge"]["skipped"]
+                            .as_array()
+                            .is_some_and(|v| v.iter().all(|s| s["reason"]
+                                == "structural:markdown-heading"
+                                && contract::index(s, end - start)
+                                    .is_ok_and(|k| s["document"] == src[start + k]["id"]
+                                        && s["start"] == src[start + k]["start"]
+                                        && s["text"] == src[start + k]["text"]))),
                     "invalid interval"
                 );
                 n += pages.accept(

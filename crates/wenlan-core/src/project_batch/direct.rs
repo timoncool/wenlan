@@ -163,12 +163,49 @@ fn evaluate(src: &[V], raw: &V) -> Result<V> {
 
 // Only citation-supported candidates. Keep every rejected edge in the
 // original result + report, never auto-repair endpoints from similarity.
-fn supported(check: &V) -> Result<V> {
+// Only an isolated Markdown heading is structural here. A model cannot
+// drop prose by describing it as a heading. Preserve its text and position.
+fn structure(v: &V) -> bool {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let Some(t) = v["text"].as_str().map(str::trim) else {
+        return false;
+    };
+    if !v["file"]
+        .as_str()
+        .is_some_and(|s| s.to_ascii_lowercase().ends_with(".md"))
+        || t.contains(['\r', '\n'])
+    {
+        return false;
+    }
+    let mut iter = Parser::new(t);
+    matches!(iter.next(), Some(Event::Start(Tag::Heading { .. })))
+        && matches!(iter.next(), Some(Event::Text(_)))
+        && matches!(iter.next(), Some(Event::End(TagEnd::Heading(_))))
+        && iter.next().is_none()
+}
+#[test]
+fn heading_is_metadata_not_a_general_skip() {
+    let mut v = json!({"file":"notes.md","text":"## План проекта\n"});
+    assert!(structure(&v));
+    v["text"] = json!("## План\nСохранить исключения.");
+    assert!(!structure(&v));
+    v["text"] = json!("# Title");
+    v["file"] = json!("a.py");
+    assert!(!structure(&v));
+}
+fn supported(check: &V, src: &[V]) -> Result<V> {
     let report = &check["report"];
-    ensure!(
-        check["invalid"] == json!([]) && report["gaps"] == json!([]),
-        "source or line gaps require review"
-    );
+    ensure!(check["invalid"] == json!([]), "invalid source or line");
+    let mut headings = vec![];
+    for skip in report["gaps"].as_array().context("gaps")? {
+        let i = contract::index(skip, src.len())?;
+        ensure!(
+            skip["reason"] == "skipped" && structure(&src[i]),
+            "unaccounted source part {}",
+            i + 1
+        );
+        headings.push(json!({"part":i+1,"reason":"structural:markdown-heading","text":src[i]["text"],"document":src[i]["id"],"start":src[i]["start"]}));
+    }
     let errors = report["issues"].as_array().context("issues")?;
     ensure!(
         errors
@@ -178,7 +215,7 @@ fn supported(check: &V) -> Result<V> {
     );
     let facts = report["facts"].as_array().context("checked claims")?;
     ensure!(
-        !facts.is_empty()
+        (!facts.is_empty() || headings.len() == src.len())
             && facts.len()
                 == check["knowledge"]["items"]
                     .as_array()
@@ -195,7 +232,7 @@ fn supported(check: &V) -> Result<V> {
         );
         accepted.push(c);
     }
-    Ok(json!({"items":accepted,"skipped":[]}))
+    Ok(json!({"items":accepted,"skipped":headings}))
 }
 fn hash_id(x: &V) -> Result<&str> {
     x.as_str()
@@ -297,7 +334,7 @@ pub fn accept_direct(root: &Path, tip: &str) -> Result<V> {
             "changed provider response"
         );
         let new = evaluate(source, &raw)?;
-        let answer = supported(&new)?;
+        let answer = supported(&new, source)?;
         contract::validate(source, &answer)?;
         ensure!(new["knowledge"] == old["knowledge"], "replay differs");
         let rejected = new["report"]["issues"].as_array().unwrap();
@@ -307,7 +344,11 @@ pub fn accept_direct(root: &Path, tip: &str) -> Result<V> {
         accepted.push(json!({"digest":digest,"id":id,"start":*first,"end":end,"knowledge":answer,"held_edges":rejected}));
         *first = end;
     }
-    let summary = json!({"plan":plan,"through":tip,"claims":claims,"parts":parts,"held_edges":held,"requests_including_retries":cursor["history"].as_array().unwrap().len(),"all_input_tokens":totals[0],"all_output_tokens":totals[1],"all_cached_tokens":totals[2]});
+    let headings = accepted
+        .iter()
+        .map(|r| r["knowledge"]["skipped"].as_array().unwrap().len())
+        .sum::<usize>();
+    let summary = json!({"plan":plan,"through":tip,"claims":claims,"parts":parts,"structural_headings":headings,"parts_with_claims":parts-headings,"held_edges":held,"requests_including_retries":cursor["history"].as_array().unwrap().len(),"all_input_tokens":totals[0],"all_output_tokens":totals[1],"all_cached_tokens":totals[2]});
     let payload = json!({"summary":summary,"accepted":accepted});
     let digest = sha(payload.to_string());
     save(&dir.join(format!("{digest}.accepted")), &payload)?;
