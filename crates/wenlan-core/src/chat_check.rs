@@ -747,32 +747,6 @@ fn project_statement(
     score_statement(body, title, query, floor, false, &mut None).map(|(_, text)| text)
 }
 
-// Inflection evidence breaks ties between already qualified candidates.
-// Never stem identifiers, acronyms, numbers or short words. Never use
-// these forms to lower the original minimum number of exact matches.
-fn project_stems(words: &HashSet<String>) -> HashSet<String> {
-    use waken_snowball::{stem, Algorithm};
-    words.iter().map(|word| {
-        let language = if word.chars().count() < 5 {
-            return word.clone();
-        } else if word.chars().all(|c| matches!(c, 'а'..='я' | 'ё')) {
-            Algorithm::Russian
-        } else if word.bytes().all(|b| b.is_ascii_lowercase()) {
-            Algorithm::English
-        } else {
-            return word.clone();
-        };
-        let canonical = stem(language, word);
-        if canonical.chars().count() >= 3 { canonical.into_owned() } else { word.clone() }
-    }).collect()
-}
-
-#[test]
-fn project_stems_group_inflections_but_not_versions() {
-    let forms = project_stems(&tokens("серверов серверами servers server cuda12 cuda13"));
-    assert_eq!(forms, tokens("сервер server cuda12 cuda13"));
-}
-
 fn score_statement(
     body: &str,
     title: &str,
@@ -782,8 +756,6 @@ fn score_statement(
     coverage: &mut Option<usize>,
 ) -> Option<(usize, String)> {
     let subject = tokens(title);
-    let stems = (priority && std::env::var("WENLAN_PROJECT_MORPH").as_deref() == Ok("1"))
-        .then(|| project_stems(query));
     body.lines()
         .filter_map(|line| {
             let (kind, rest) = line.strip_prefix("- **")?.split_once("** · ")?;
@@ -820,12 +792,7 @@ fn score_statement(
                     matches!(field.split_whitespace().next(),
                         Some("code" | "docs" | "memory" | "skill" | "release"))
                 });
-                let base = 2 * shared + 3 * usize::from(primary);
-                if let Some(stems) = &stems {
-                    base * (query.len() + 1) + project_stems(&terms).intersection(stems).count()
-                } else {
-                    base
-                }
+                2 * shared + 3 * usize::from(primary)
             } else {
                 shared
             };

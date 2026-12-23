@@ -9985,12 +9985,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "waken_snowball"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16a3e068c98d5736c4b5d2dfc0ab9f3b1dcb8f9dbc5a22bde166550c5d3788c0"
-
-[[package]]
 name = "walkdir"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10541,7 +10535,6 @@ dependencies = [
  "toml_edit 0.22.27",
  "unicode-normalization",
  "uuid",
- "waken_snowball",
  "walkdir",
  "wenlan-types",
  "windows-sys 0.61.2",

@@ -671,7 +671,6 @@ mod tests {
         db.conn = Arc::new(tokio::sync::Mutex::new(db._db.connect()?));
         let scope = ReadScope::Space(std::env::var("WENLAN_QA_SPACE")?);
         let suites = std::env::var("WENLAN_QA_SUITES")?;
-        let morph = std::env::var("WENLAN_QA_MORPH").as_deref() == Ok("1");
         let depth = std::env::var("WENLAN_QA_DEPTH").ok()
             .map(|value| value.parse::<usize>()).transpose()?
             .unwrap_or(chat_check::FACTS_PER_PROMPT);
@@ -685,9 +684,7 @@ mod tests {
                     let start = std::time::Instant::now();
                     let facts = temp_env::async_with_vars([
                         ("WENLAN_BATCH_ONLY",Some("1")), ("WENLAN_PROJECT_FUSION",Some("1")),
-                        ("WENLAN_PROJECT_FOCUS",Some("1")),
-                        ("WENLAN_PROJECT_EVIDENCE",Some(if morph { "1" } else { flag })),
-                        ("WENLAN_PROJECT_MORPH",Some(if morph { flag } else { "0" })),
+                        ("WENLAN_PROJECT_FOCUS",Some("1")), ("WENLAN_PROJECT_EVIDENCE",Some(flag)),
                     ], db.with_project_reader(async {
                         assert!(db.reading_project_snapshot());
                         chat_check::fact_context(&db, prompt, &scope, &Default::default(),
