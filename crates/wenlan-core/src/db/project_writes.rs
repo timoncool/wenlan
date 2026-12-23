@@ -671,6 +671,10 @@ mod tests {
         db.conn = Arc::new(tokio::sync::Mutex::new(db._db.connect()?));
         let scope = ReadScope::Space(std::env::var("WENLAN_QA_SPACE")?);
         let suites = std::env::var("WENLAN_QA_SUITES")?;
+        let depth = std::env::var("WENLAN_QA_DEPTH").ok()
+            .map(|value| value.parse::<usize>()).transpose()?
+            .unwrap_or(chat_check::FACTS_PER_PROMPT);
+        anyhow::ensure!(depth > 0 && depth <= crate::retrieval::fact_channel::fact_channel_limit());
         for path in std::env::split_paths(&suites) {
             let data = std::fs::read_to_string(path)?;
             let cases: Vec<serde_json::Value> = serde_json::from_str(data.trim_start_matches('\u{feff}'))?;
@@ -684,15 +688,19 @@ mod tests {
                     ], db.with_project_reader(async {
                         assert!(db.reading_project_snapshot());
                         chat_check::fact_context(&db, prompt, &scope, &Default::default(),
-                            chat_check::FACT_FLOOR, chat_check::FACTS_PER_PROMPT).await
+                            chat_check::FACT_FLOOR, depth).await
                     })).await?;
                     let ms = start.elapsed().as_millis();
-                    let answer = facts.iter().map(|f| f.fact.as_str()).collect::<Vec<_>>().join("\n");
-                    let score = |k: &str| case[k].as_array().into_iter().flatten()
-                        .filter(|s| regex::Regex::new(s.as_str().unwrap()).unwrap().is_match(&answer)).count();
                     let want = case["expect"].as_array().map_or(0, Vec::len);
-                    println!("qa {} channel={flag} {ms}ms facts={} hits={}/{want} forbidden={}",
-                        case["id"], facts.len(), score("expect"), score("forbidden"));
+                    let score = |key: &str, answer: &str| case[key].as_array().into_iter().flatten()
+                        .filter(|s| regex::Regex::new(s.as_str().unwrap()).unwrap().is_match(answer)).count();
+                    let first = if depth == chat_check::FACTS_PER_PROMPT { facts.len() }
+                        else { facts.len().min(1) };
+                    for k in first..=facts.len() {
+                        let answer = facts[..k].iter().map(|f| f.fact.as_str()).collect::<Vec<_>>().join("\n");
+                        println!("qa {} channel={flag} {ms}ms facts={k} hits={}/{want} forbidden={} chars={}",
+                            case["id"], score("expect", &answer), score("forbidden", &answer), answer.chars().count());
+                    }
                 }
             }
         }
