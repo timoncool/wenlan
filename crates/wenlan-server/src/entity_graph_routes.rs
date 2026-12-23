@@ -23,6 +23,23 @@ use wenlan_types::responses::{
 };
 use wenlan_types::{WriteOutcome, WriteSpaceSource, WriteSpaceTarget};
 
+type Meter = Arc<std::sync::Mutex<(u32, usize)>>;
+static METERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Meter>>> =
+    std::sync::LazyLock::new(Default::default);
+struct Ticket(Option<String>);
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if let Some(id) = &self.0 {
+            if let Ok(mut active) = METERS.lock() { active.remove(id); }
+        }
+    }
+}
+async fn graph_progress(Path(id): Path<String>, headers: HeaderMap) -> Json<Option<(u32, usize)>> {
+    if !crate::team_actor::can_read_private_memories(&headers) { return Json(None); }
+    let meter = METERS.lock().ok().and_then(|m| m.get(&id).cloned());
+    Json(meter.and_then(|m| m.lock().ok().map(|v| *v)))
+}
+
 // ===== Knowledge Graph Types =====
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +62,7 @@ pub(crate) fn register_writes(router: TrackedRouter<SharedState>) -> TrackedRout
 
 pub(crate) fn register_reads(router: TrackedRouter<SharedState>) -> TrackedRouter<SharedState> {
     router
+        .route("/api/memory/graph/progress/{id}", get(graph_progress))
         .route("/api/memory/entities/list", post(handle_list_entities))
         .route("/api/memory/entities/query", post(handle_query_entities))
         .route("/api/memory/entities/search", post(handle_search_entities))
@@ -444,7 +462,20 @@ pub async fn handle_get_knowledge_graph(
     };
     let scope = crate::read_scope::effective_read_scope(&db, None, header_space.as_deref()).await?;
     let local = crate::team_actor::can_read_private_memories(&headers);
-    let mut graph = if local {
+    let meter: Meter = Default::default();
+    let mut ticket = Ticket(None);
+    if local {
+        if let Some(id) = headers.get("x-wenlan-graph-request").and_then(|v| v.to_str().ok())
+            .filter(|s| s.len() == 36 && s.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')) {
+            if let Ok(mut active) = METERS.lock() {
+                if !active.contains_key(id) {
+                    active.insert(id.to_owned(), meter.clone());
+                    ticket.0 = Some(id.to_owned());
+                }
+            }
+        }
+    }
+    let mut graph = wenlan_core::db::GRAPH_METER.scope(meter.clone(), async { if local {
         let topics = headers.get("x-wenlan-graph-layers").is_some_and(|v| v == "entity");
         if headers.get("x-wenlan-graph-layers").is_some_and(|v| v == "knowledge") {
             db.documented_graph_scoped(&scope).await
@@ -453,9 +484,10 @@ pub async fn handle_get_knowledge_graph(
         }
     } else {
         db.get_page_graph_scoped(&scope).await
-    }
+    }}).await
     .map_err(|e| ServerError::SearchFailed(e.to_string()))?;
 
+    if let Ok(mut status) = meter.lock() { *status = (9, graph.pages.len()); }
     graph.pages = wenlan_core::truth_adapter::filter_page_refs(
         &db,
         &view.grant,

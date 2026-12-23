@@ -3011,12 +3011,16 @@ pub async fn get_knowledge_graph_cmd(
     state: tauri::State<'_, State>,
     topics_only: Option<bool>,
     documented: Option<bool>,
+    graph_request: Option<String>,
 ) -> Result<KnowledgeGraphResponse, String> {
     let client = daemon_client(&state).await;
-    if topics_only == Some(true) || documented == Some(true) {
-        return client.get_topics_graph(documented == Some(true)).await;
-    }
-    client.get_json("/api/memory/graph").await
+    client.get_topics_graph(documented == Some(true), topics_only == Some(true), graph_request).await
+}
+
+#[tauri::command]
+pub async fn graph_progress_cmd(state: tauri::State<'_, State>, id: String) -> Result<Option<(u32, usize)>, String> {
+    if id.len() != 36 || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') { return Ok(None); }
+    daemon_client(&state).await.get_json(&format!("/api/memory/graph/progress/{id}")).await
 }
 
 #[tauri::command]

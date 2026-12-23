@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import React from "react";
 import ReactDOM from "react-dom/client";
+import { WorkProgress } from "./WorkProgress";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "./App";
 import ToastOverlay from "./components/ToastOverlay";
@@ -63,6 +64,7 @@ async function bootstrap() {
     ReactDOM.createRoot(document.getElementById("root")!).render(
       <React.StrictMode>
         <QueryClientProvider client={queryClient}>
+          <WorkProgress />
           <App />
         </QueryClientProvider>
       </React.StrictMode>,

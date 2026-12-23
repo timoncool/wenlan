@@ -632,9 +632,11 @@ impl WenlanClient {
         self.read_json_request(path, self.client.get(self.url(path))).await
     }
 
-    pub async fn get_topics_graph<T: DeserializeOwned>(&self, knowledge: bool) -> Result<T, String> {
+    pub async fn get_topics_graph<T: DeserializeOwned>(&self, knowledge: bool, topics: bool, request: Option<String>) -> Result<T, String> {
         let path = "/api/memory/graph";
-        let req = self.client.get(self.url(path)).header("x-wenlan-graph-layers", if knowledge { "knowledge" } else { "entity" });
+        let mut req = self.client.get(self.url(path));
+        if knowledge || topics { req = req.header("x-wenlan-graph-layers", if knowledge { "knowledge" } else { "entity" }); }
+        if let Some(id) = request { req = req.header("x-wenlan-graph-request", id); }
         self.read_json_request(path, req).await
     }
 

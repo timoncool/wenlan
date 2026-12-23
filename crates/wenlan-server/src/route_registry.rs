@@ -457,6 +457,8 @@ where
 
 #[rustfmt::skip]
 const NON_SENSITIVE_PATHS: &[&str] = &[
+    // Local request-scoped numeric stage and count only; never graph content.
+    "/api/memory/graph/progress/{id}",
     "/api/repairs/runtime", "/api/repairs/runtime/resume",
     "/api/repairs/status", "/api/repairs/cancel",
     "/api/repairs/prepare-operation", "/api/repairs/prepare-operation/status", "/api/repairs/prepare-operation/cancel",

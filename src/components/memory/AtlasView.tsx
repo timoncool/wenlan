@@ -40,7 +40,7 @@ import AtlasInspector from "./AtlasInspector";
 import AtlasSelect from "./AtlasSelect";
 import AtlasTooltip from "./AtlasTooltip";
 import { entityTypeHidden, filterGraphEntityTypes } from "../../lib/graph/typeFilter";
-import { getKnowledgeGraph, getTopicsGraph, getOldMemoryPass, listSpaces, listThingNightPoints, undoNights, undoOldMemoryPass } from "../../lib/tauri";
+import { getTrackedGraph, getTopicsGraph, getOldMemoryPass, listSpaces, listThingNightPoints, undoNights, undoOldMemoryPass } from "../../lib/tauri";
 import { SteepMoon } from "./things/ThingSteeped";
 import {
   growMs,
@@ -348,7 +348,10 @@ function targetForNode(nodeId: string): AtlasNodeTarget {
   return { kind: "entity", id: nodeId };
 }
 
+import { GraphProgress } from "./GraphProgress";
 interface AtlasViewProps {
+  documented?: KnowledgeGraph;
+  onPickKnowledge?: (id: string) => void;
   onNodeClick?: (target: AtlasNodeTarget) => void;
   /** Open a page with its mind map showing. */
   onOpenMindMap?: (pageId: string) => void;
@@ -418,8 +421,11 @@ const measureLabel = (text: string): number => {
 };
 const GHOST_FALLBACK_RADIUS = 5;
 
-export default function AtlasView({ topicsFirst, onNodeClick, onOpenMindMap, focusEntityId, focusPageId, focusThingId, focusSpace, replay: replayPress, onBack, onOpenTopics }: AtlasViewProps) {
+export default function AtlasView({ documented, onPickKnowledge, topicsFirst, onNodeClick, onOpenMindMap, focusEntityId, focusPageId, focusThingId, focusSpace, replay: replayPress, onBack, onOpenTopics }: AtlasViewProps) {
   const { t } = useTranslation();
+  const [request] = useState(() => crypto.randomUUID());
+  const pick = useRef(onPickKnowledge);
+  pick.current = onPickKnowledge;
   const effectiveFocusId = focusPageId ? pageNodeId(focusPageId) : focusEntityId;
   const palette = useGraphPalette();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -533,20 +539,23 @@ export default function AtlasView({ topicsFirst, onNodeClick, onOpenMindMap, foc
   // then a detail fetch per entity capped at the first 20 — which drew every
   // connected entity outside that top 20 as an isolate.
   const {
-    data: graph = EMPTY_GRAPH,
+    data: fetchedGraph = EMPTY_GRAPH,
     isLoading: graphLoading,
     isError: graphError,
     refetch: refetchGraph,
   } = useQuery({
     queryKey: topicsOnly ? ["knowledge-graph", "topics"] : ["knowledge-graph"],
-    queryFn: () => topicsOnly ? getTopicsGraph() : getKnowledgeGraph(),
+    enabled: !documented,
+    queryFn: () => topicsOnly ? getTopicsGraph(request) : getTrackedGraph(request),
     refetchInterval: layingOut ? false : 120_000,
   });
+  const graph = documented ?? fetchedGraph;
   const entities = graph.entities;
   // Each thing with the points its nights wrote (UX-CHAT-5). Those points have
   // no entity or page link of their own, so this is the only way they reach
   // the map. An older daemon without the route leaves the map as it was.
-  const { data: thingPoints = EMPTY_THING_POINTS, isPending: thingPointsPending } = useQuery({
+  const { data: allPoints = EMPTY_THING_POINTS, isPending: waitingPoints } = useQuery({
+    enabled: !documented,
     queryKey: ["thing-night-points"],
     queryFn: async (): Promise<ThingNightPoints[]> => {
       try {
@@ -558,6 +567,8 @@ export default function AtlasView({ topicsFirst, onNodeClick, onOpenMindMap, foc
     refetchInterval: 120_000,
   });
 
+  const thingPoints = documented ? EMPTY_THING_POINTS : allPoints;
+  const thingPointsPending = !documented && waitingPoints;
   // Same field precedence as the entity page (EntityDetail's space-then-domain
   // rule), through model.ts's entitySpace so the list, the filter, and the
   // graph nodes cannot disagree about which space an entity belongs to.
@@ -2524,6 +2535,7 @@ export default function AtlasView({ topicsFirst, onNodeClick, onOpenMindMap, foc
         renderer.refresh();
         return;
       }
+      if (pick.current) { pick.current(node); return; }
       focusNodeRef.current(node);
     });
     renderer.on("clickStage", ({ event }) => {
@@ -2843,6 +2855,7 @@ export default function AtlasView({ topicsFirst, onNodeClick, onOpenMindMap, foc
     return (
       <div data-testid="atlas-view" style={statusStyle}>
         <span className="entity-empty">{t("constellationMap.loading")}</span>
+        <GraphProgress id={request} compact={topicsOnly} waitingPoints={!graphLoading} />
         {!topicsOnly && !focusPageId && !focusThingId && (
           <button className="atlas-content-toggle" type="button"
             onClick={() => { setFastTopics(true); setLayers({ entity: true, memory: false, page: false }); }}>
@@ -3211,7 +3224,7 @@ export default function AtlasView({ topicsFirst, onNodeClick, onOpenMindMap, foc
         </AtlasTooltip>
       </div>
       {layingOut && (
-        <div className="atlas-laying-out" role="status">{t("atlas.layingOut")}</div>
+        <div className="atlas-laying-out" role="status">{t("atlas.layingOut")} · {filteredModel.nodes.length} узлов <progress aria-label="Раскладка графа" /></div>
       )}
       {rebalanced && (
         <div className="atlas-rearrange-note" role="status" aria-label={t("atlas.rebalancedShort")}>

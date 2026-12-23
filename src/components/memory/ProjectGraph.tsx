@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getDocumentedGraph } from "../../lib/tauri";
 import "./ProjectGraph.css";
+import AtlasView from "./AtlasView";
+import { GraphProgress } from "./GraphProgress";
 
 const labels: Record<string, string> = {
   integrates: "интегрирует", supports: "поддерживает", offers: "предлагает",
@@ -16,13 +18,16 @@ const labels: Record<string, string> = {
 export default function ProjectGraph({enabled, scope, openPage, children}: {
   enabled: boolean; scope?: string; openPage: (id: string) => void; children: ReactNode;
 }) {
+  const [request] = useState(() => crypto.randomUUID());
+  const [cloud, showCloud] = useState(true);
   const [atlas, setAtlas] = useState(false);
   const [focus, select] = useState("");
   const [filter, search] = useState("");
   const { data, error, refetch, isFetching } = useQuery({
-    queryKey: ["knowledge-graph", "documented", scope], queryFn: getDocumentedGraph,
+    queryKey: ["knowledge-graph", "documented", scope], queryFn: () => getDocumentedGraph(request),
     enabled: enabled && !atlas, refetchInterval: 120000,
   });
+  const documented = useMemo(() => data && ({ ...data, pages: [], page_links: [] }), [data]);
   if (!enabled) return <>{children}</>;
   if (atlas) return <div className="kg-atlas"><button onClick={() => setAtlas(false)}>← Граф знаний</button><div>{children}</div></div>;
   const pages = new Map(data?.pages.map(p => [p.id, p.title]));
@@ -41,13 +46,18 @@ export default function ProjectGraph({enabled, scope, openPage, children}: {
   const connected = links.filter(r => r.from_entity === root?.id || r.to_entity === root?.id);
   const choose = (id: string) => { select(id); search(""); };
   return <section className="project-kg">
-    <header><strong>Граф знаний</strong><span>{scope} · {nodes.length} сущностей · {links.length} связей</span>
+    <header><strong>Граф знаний</strong><span>{scope && scope + " · "}{data ? nodes.length + " сущностей · " + links.length + " связей" : "Запрос графа"}</span>
+      <button onClick={() => showCloud(!cloud)}>{cloud ? "Связи и источники" : "Облако"}</button>
       <button disabled={isFetching} onClick={() => void refetch()}>{isFetching ? "Загрузка…" : "Обновить"}</button>
       <button onClick={() => setAtlas(true)}>Все слои Atlas</button>
     </header>
-    {!data ? <p>{error ? String(error) : "Загрузка подтверждённых связей…"}</p> :
+    {isFetching && <GraphProgress id={request} compact />}
+    {error && !isFetching && <p role="alert">Не удалось обновить граф: {String(error)}. Нажмите «Обновить».</p>}
+    {!data ? null :
     !nodes.length ? <p>Нет связей с доступными документальными источниками. В Atlas доступны остальные слои.</p> :
-    <main>
+    cloud && documented ? <div style={{position:"relative",flex:1,minHeight:0}}>
+      <AtlasView documented={documented} topicsFirst onPickKnowledge={id => { choose(id); showCloud(false); }} />
+    </div> : <main>
       <aside>
         <input aria-label="Поиск сущностей" placeholder="Найти сущность…" value={filter} onChange={e => search(e.target.value)} />
         {matches.map(n => <button key={n.id} aria-pressed={root?.id === n.id} onClick={() => choose(n.id)}>{n.name}</button>)}

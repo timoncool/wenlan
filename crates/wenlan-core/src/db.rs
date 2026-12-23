@@ -116,6 +116,7 @@ mod linked_pages;
 pub mod night_links;
 pub mod revision_cards;
 mod scoped_entities;
+pub use scoped_entities::GRAPH_METER;
 mod scoped_pages;
 pub mod sentence_history;
 pub use citation_sources::{CitationSource, CitationSourceSnapshot};
@@ -6008,6 +6009,8 @@ impl MemoryDB {
                    ON edges(json_extract(payload,'$.source_memory_id'),edge_id)
                    WHERE edge_type='relates' AND src_kind='entity' AND dst_kind='entity'
                      AND valid_until IS NULL;
+                 CREATE INDEX IF NOT EXISTS idx_project_entity_map_pair
+                   ON entity_page_map(entity_id, page_id);
                  CREATE INDEX IF NOT EXISTS idx_project_recent_pages
                    ON pages(status, last_modified DESC);
                  CREATE INDEX IF NOT EXISTS idx_project_recent_workspace_pages

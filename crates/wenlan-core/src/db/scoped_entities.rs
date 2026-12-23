@@ -8,6 +8,16 @@ use crate::read_scope::ReadScope;
 use crate::WenlanError;
 use std::collections::{HashMap, HashSet};
 
+tokio::task_local! {
+    pub static GRAPH_METER: std::sync::Arc<std::sync::Mutex<(u32, usize)>>;
+}
+
+fn meter(stage: u32, count: usize) {
+    let _ = GRAPH_METER.try_with(|m| {
+        if let Ok(mut state) = m.lock() { *state = (stage, count); }
+    });
+}
+
 impl MemoryDB {
     /// Correct an entity's type after confirming it is live and visible in
     /// `scope`. Only canonical types already present in the entity vocabulary
@@ -84,10 +94,6 @@ impl MemoryDB {
         entity_type: Option<&str>,
         scope: &ReadScope,
     ) -> Result<Vec<Entity>, WenlanError> {
-        if matches!(scope, ReadScope::Global) {
-            return self.list_entities(entity_type, None).await;
-        }
-
         let conn = self.context_read().await;
         // G6 Stage 1.5b Part 3: unconditional hard cutover onto the
         // `kind='entity'` shadow page (same program contract as 1.5a; spec
@@ -104,12 +110,13 @@ impl MemoryDB {
         // G6 Stage 1.5b: `entities.space` is folded (never NULL; unfiled rows
         // carry `UNFILED_SPACE_ID`), so `Uncategorized` must match either.
         super::push_read_scope_filter_folded(scope, "p.space", &mut conditions, &mut values);
+        if conditions.is_empty() { conditions.push("1".to_owned()); }
         let sql = format!(
             "SELECT epm.entity_id, p.title, p.entity_type, p.space, p.source_agent, \
                     p.confidence, p.entity_confirmed, p.entity_created_at, p.entity_updated_at, \
                     p.aliases, {} \
              FROM entity_page_map epm \
-             JOIN pages p ON p.id = epm.page_id \
+             CROSS JOIN pages p ON p.id = epm.page_id \
              WHERE p.kind = 'entity' AND p.status = 'active' AND {} \
              ORDER BY p.entity_updated_at DESC, epm.entity_id ASC",
             super::ENTITY_LIFECYCLE_COLUMNS,
@@ -882,7 +889,11 @@ impl MemoryDB {
         topics_only: bool,
         documented: bool,
     ) -> Result<wenlan_types::KnowledgeGraphResponse, WenlanError> {
+        meter(1, 0);
+        let started = std::time::Instant::now();
         let entities = self.list_entities_scoped(None, scope).await?;
+        meter(2, entities.len());
+        if documented { log::info!("documented graph: {} entities in {:?}", entities.len(), started.elapsed()); }
         // No early return on an empty entity set: wiki pages exist
         // independently of entities, and a scope with pages but no entities
         // still has a graph to draw.
@@ -899,19 +910,25 @@ impl MemoryDB {
         // `entity_page_map`/`pages` twice more here.
         let (clause, value) = super::scoped_pages::page_scope_clause(scope, "p.workspace", 1);
         let names: HashMap<_, _> = entities.iter().map(|e| (e.id.as_str(), e.name.as_str())).collect();
+        let mut checked = 0;
         let mut evidence = std::collections::BTreeMap::new();
         let sql = if documented {
+            // This partial index exists only in project mode. Avoid sweeping
+            // links or sorting full citation bodies in the daemon.
+            let hint = if std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1") {
+                "INDEXED BY idx_project_relation_source"
+            } else { "" };
             format!("SELECT e.edge_id,e.src_id,e.dst_id,e.semantic_type,
                 json_extract(e.payload,'$.source_agent'),
                 COALESCE(json_extract(e.payload,'$.asserted_at'),e.created_at),
                 p.id,p.title,p.content,p.space,p.last_modified
-                FROM edges e CROSS JOIN okf_concepts c ON c.source_id='okf-knowledge'
+                FROM edges e {hint} CROSS JOIN okf_concepts c INDEXED BY idx_okf_concepts_source_concept ON c.source_id='okf-knowledge'
                 AND c.concept_id=substr(json_extract(e.payload,'$.source_memory_id'),-41,38)
                 CROSS JOIN pages p ON p.id=c.page_id AND p.space IS e.space
-                WHERE e.edge_type='relates' AND e.valid_until IS NULL AND p.status='active'
+                WHERE e.edge_type='relates' AND e.src_kind='entity' AND e.dst_kind='entity' AND e.valid_until IS NULL AND p.status='active'
                 AND e.semantic_type IS NOT NULL AND e.semantic_type!='calls'
                 AND json_extract(e.payload,'$.source_agent')='wenlan-catalog-exact'
-                {clause} ORDER BY e.edge_id")
+                {clause}")
         } else {
             "SELECT edge_id, src_id, dst_id, semantic_type, \
                         json_extract(payload, '$.source_agent'), \
@@ -947,6 +964,8 @@ impl MemoryDB {
             {
                 continue;
             }
+            checked += 1;
+            if checked % 64 == 0 { meter(3, checked); }
             let evidence_page_id = if documented {
                 let get = |n| row.get::<String>(n).map_err(|e| WenlanError::VectorDb(e.to_string()));
                 if !crate::project_batch::documented_relation(&get(8)?, names[from_entity.as_str()], &get(3)?, names[to_entity.as_str()]) {
@@ -986,6 +1005,11 @@ impl MemoryDB {
             });
         }
         drop(relation_rows);
+        meter(4, checked);
+        if documented {
+            relations.sort_unstable_by(|a,b| a.id.cmp(&b.id));
+            log::info!("documented graph: {} relations in {:?}", relations.len(), started.elapsed());
+        }
         if topics_only {
             let mut entities = entities;
             if documented {
@@ -1090,6 +1114,7 @@ impl MemoryDB {
             });
         }
         drop(memory_rows);
+        meter(5, memories.len());
 
         let (pages, mut page_links) = page_graph_rows(&conn, scope, &entity_ids, true).await?;
         let page_ids: HashSet<&str> = pages.iter().map(|page| page.id.as_str()).collect();
@@ -1149,6 +1174,7 @@ impl MemoryDB {
             page_links.push(page_link(&page_id, PAGE, &source_id, MEMORY, "cites"));
         }
         drop(cites_rows);
+        meter(8, pages.len());
         drop(conn);
 
         let mut memories: Vec<wenlan_types::GraphMemoryNode> = memories.into_values().collect();
@@ -1246,6 +1272,7 @@ async fn page_graph_rows(
         {
             page_links.push(page_link(&id, PAGE, entity_id, ENTITY, "about"));
         }
+        if pages.len() % 512 == 0 { meter(6, pages.len()); }
         pages.push(wenlan_types::GraphPageNode {
             id,
             title: row
@@ -1269,6 +1296,7 @@ async fn page_graph_rows(
         });
     }
     drop(page_rows);
+    meter(7, pages.len());
     let page_ids: HashSet<&str> = pages.iter().map(|page| page.id.as_str()).collect();
 
     // ---- resolved wikilinks ----------------------------------------
@@ -1343,6 +1371,7 @@ async fn page_graph_rows(
         }
     }
     drop(wikilink_rows);
+    meter(8, page_links.len());
 
     Ok((pages, page_links))
 }

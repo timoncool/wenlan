@@ -4858,11 +4858,13 @@ export async function searchEntities(
   }));
 }
 
-export const getDocumentedGraph = () => invoke<KnowledgeGraph>("get_knowledge_graph_cmd", { documented: true });
-export const getTopicsGraph = () => fetchGraphLayers(true);
+export const getGraphProgress = (id: string) => invoke<[number, number] | null>("graph_progress_cmd", {id});
+export const getDocumentedGraph = (graphRequest: string) => invoke<KnowledgeGraph>("get_knowledge_graph_cmd", { documented: true, graphRequest });
+export const getTopicsGraph = (id?: string) => fetchGraphLayers(true, id);
 export const getKnowledgeGraph = () => fetchGraphLayers(false);
-async function fetchGraphLayers(topicsOnly: boolean): Promise<KnowledgeGraph> {
-  const graph = topicsOnly
+export const getTrackedGraph = (id: string) => fetchGraphLayers(false, id);
+async function fetchGraphLayers(topicsOnly: boolean, graphRequest?: string): Promise<KnowledgeGraph> {
+  const graph = graphRequest ? await invoke<KnowledgeGraph>("get_knowledge_graph_cmd", { topicsOnly, graphRequest }) : topicsOnly
     ? await invoke<KnowledgeGraph>("get_knowledge_graph_cmd", { topicsOnly: true })
     : await invoke<KnowledgeGraph>("get_knowledge_graph_cmd");
   return { ...graph, entities: withDomainArray(graph.entities) };

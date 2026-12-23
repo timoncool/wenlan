@@ -1393,8 +1393,11 @@ export const HANDLERS: Record<string, (a: any) => Promise<unknown>> = {
   query_entities_cmd: (a) => post("/api/memory/entities/query", a.filter),
   archive_entities_cmd: (a) => post("/api/memory/entities/archive", a.req),
   restore_entities_cmd: (a) => post("/api/memory/entities/restore", a.req),
-  get_knowledge_graph_cmd: (a) => get("/api/memory/graph",
-    (a?.topicsOnly || a?.documented) && !isTeamMemberMode() ? { "x-wenlan-graph-layers": a?.documented ? "knowledge" : "entity" } : undefined),
+  graph_progress_cmd: (a) => get("/api/memory/graph/progress/" + encodeURIComponent(a.id)),
+  get_knowledge_graph_cmd: (a) => get("/api/memory/graph", isTeamMemberMode() ? undefined : {
+    ...(a?.topicsOnly || a?.documented ? { "x-wenlan-graph-layers": a?.documented ? "knowledge" : "entity" } : {}),
+    ...(a?.graphRequest ? { "x-wenlan-graph-request": a.graphRequest } : {}),
+  }),
   get_knowledge_path: () => get("/api/knowledge/path").then((r) => r.path),
   get_knowledge_path_info: () => get("/api/knowledge/path"),
   set_knowledge_path: (a) => post("/api/knowledge/path", { path: a?.path }),
