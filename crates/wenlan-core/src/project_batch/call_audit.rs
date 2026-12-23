@@ -2,6 +2,7 @@
 //! missing match is not a disproof (macros, aliases and dispatch exist).
 use super::*;
 use syn::visit::{self, Visit};
+mod modules;
 
 #[derive(Default)]
 struct Bodies {
@@ -9,6 +10,8 @@ struct Bodies {
     calls: HashMap<String, HashSet<String>>,
     paths: HashMap<String, HashSet<String>>,
     ambiguous: HashSet<String>,
+    inline_depth: usize,
+    offsets: HashMap<(String, String), Vec<std::ops::Range<usize>>>,
 }
 
 impl Bodies {
@@ -38,7 +41,11 @@ impl Bodies {
         let Some(calls) = self.calls.get(owner) else {
             return "no_exact_owner";
         };
-        if self.paths.get(owner).is_some_and(|paths| paths.contains(callee)) {
+        if self
+            .paths
+            .get(owner)
+            .is_some_and(|paths| paths.contains(callee))
+        {
             "qualified_match"
         } else if calls.contains(callee) {
             "syntactic_match"
@@ -49,6 +56,13 @@ impl Bodies {
 }
 
 impl<'a> Visit<'a> for Bodies {
+    fn visit_item_mod(&mut self, n: &'a syn::ItemMod) {
+        self.inline_depth += 1;
+        let old = self.owner.take();
+        visit::visit_item_mod(self, n);
+        self.owner = old;
+        self.inline_depth -= 1;
+    }
     fn visit_item_fn(&mut self, n: &'a syn::ItemFn) {
         self.body(&n.sig, &n.block);
     }
@@ -62,10 +76,47 @@ impl<'a> Visit<'a> for Bodies {
             }
             if p.qself.is_none() && p.path.segments.len() > 1 {
                 if let Some(owner) = &self.owner {
-                    let name = p.path.segments.iter().map(|s| s.ident.to_string())
-                        .collect::<Vec<_>>().join("::");
-                    let prefix = if p.path.leading_colon.is_some() { "::" } else { "" };
-                    self.paths.entry(owner.clone()).or_default().insert(format!("{prefix}{name}"));
+                    let name = p
+                        .path
+                        .segments
+                        .iter()
+                        .map(|s| s.ident.to_string())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    let prefix = if p.path.leading_colon.is_some() {
+                        "::"
+                    } else {
+                        ""
+                    };
+                    let key = format!("{prefix}{name}");
+                    self.paths
+                        .entry(owner.clone())
+                        .or_default()
+                        .insert(key.clone());
+                    if self.inline_depth == 0 {
+                        let a = p
+                            .path
+                            .segments
+                            .first()
+                            .unwrap()
+                            .ident
+                            .span()
+                            .byte_range()
+                            .start;
+                        let b = p
+                            .path
+                            .segments
+                            .last()
+                            .unwrap()
+                            .ident
+                            .span()
+                            .byte_range()
+                            .end;
+                        self.offsets
+                            .entry((owner.clone(), key))
+                            .or_default()
+                            .push(a..b);
+                    }
                 }
             }
         }
@@ -101,9 +152,10 @@ fn siblings_are_not_callers() {
 #[test]
 fn same_method_in_different_impls_is_not_a_proven_owner() {
     let mut b = Bodies::default();
-    b.visit_file(&syn::parse_file(
-        "impl A { fn run(){ abc::parse::<u8>(); } } impl B { fn run(){} }"
-    ).unwrap());
+    b.visit_file(
+        &syn::parse_file("impl A { fn run(){ abc::parse::<u8>(); } } impl B { fn run(){} }")
+            .unwrap(),
+    );
     assert_eq!(b.classify("run", "abc::parse"), "ambiguous_owner");
 }
 
@@ -150,7 +202,7 @@ async fn live_calls() -> Result<()> {
             [std::env::var("WENLAN_AUDIT_SOURCE")?, std::env::var("WENLAN_AUDIT_SPACE")?,prefix],
         )
         .await?;
-    let cite = Regex::new(r" · ([0-9a-f]{16}):[0-9]+–[0-9]+ «")?;
+    let cite = Regex::new(r" · ([0-9a-f]{16}):([0-9]+)–([0-9]+) «")?;
     let mut counts = BTreeMap::new();
     while let Some(r) = rows.next().await? {
         let text: String = r.get(0)?;
@@ -196,10 +248,14 @@ async fn live_calls() -> Result<()> {
             if ids.len() != 1 {
                 *counts.entry((scope, "ambiguous_source")).or_insert(0usize) += 1;
             } else {
+                let spans = cite
+                    .captures_iter(line)
+                    .map(|m| Ok(m[2].parse::<usize>()?..m[3].parse::<usize>()?))
+                    .collect::<Result<Vec<_>>>()?;
                 sources
                     .entry(ids.drain().next().unwrap())
                     .or_default()
-                    .push((scope, pair));
+                    .push((scope, pair, spans));
             }
         }
     }
@@ -217,6 +273,35 @@ async fn live_calls() -> Result<()> {
         .collect::<Result<_, _>>()?;
     drop(bytes);
     let docs = coverage::rebuild(&root, &manifest, &entries)?;
+    let wanted: HashSet<_> = entries
+        .iter()
+        .filter(|e| e.decision != "ready" && e.origins.iter().any(modules::local_origin))
+        .map(|e| e.hash.clone())
+        .collect();
+    let mut held = HashMap::new();
+    if !wanted.is_empty() {
+        let profile = frozen_profile(&root, &manifest)?;
+        if let Some(file) = &profile.snapshot {
+            held = input::snapshot(file, profile.edit_targets)
+                .await?
+                .into_iter()
+                .filter(|d| wanted.contains(&d.digest))
+                .map(|d| (d.digest, d.text))
+                .collect();
+        }
+    }
+    eprintln!(
+        "private syntax inputs verified {}/{}",
+        held.len(),
+        wanted.len()
+    );
+    let modules = modules::Modules::with_local(&entries, &docs, &held);
+    eprintln!(
+        "modules (files, reachable, broken, leading declarations): {:?}",
+        modules.stats()
+    );
+    drop(held);
+    let mut origins = HashMap::new();
     let mut code = HashMap::new();
     let mut seen = HashSet::new();
     for (e, body) in entries.iter().zip(docs) {
@@ -232,33 +317,70 @@ async fn live_calls() -> Result<()> {
             &origin.target
         };
         if path.ends_with(".rs") && e.decision == "ready" {
+            origins.insert(id.to_string(), e);
             code.insert(id.to_string(), String::from_utf8(body)?);
         }
     }
     let parsed: HashMap<_, _> = code
-        .into_par_iter()
+        .par_iter()
         .map(|(id, text)| {
             let bodies = syn::parse_file(&text).ok().map(|f| {
                 let mut b = Bodies::default();
                 b.visit_file(&f);
                 b
             });
-            (id, bodies)
+            (id.clone(), bodies)
         })
         .collect();
+    let mut routes = BTreeMap::new();
+    let mut scoped = HashSet::new();
     for (id, pairs) in sources {
-        for (scope, (a, b)) in pairs {
+        for (scope, (a, b), spans) in pairs {
             let category = match parsed.get(&id) {
                 None => "outside_rust",
                 Some(None) => "fragment_or_parse_error",
                 Some(Some(f)) => f.classify(&a, &b),
             };
+            if category == "qualified_match" {
+                let origin = &origins[&id].origins[0];
+                let ast = parsed[&id].as_ref().unwrap();
+                let route = match ast.offsets.get(&(a.clone(), b.clone())) {
+                    None => "inline_module",
+                    Some(ranges)
+                        if !ranges.iter().any(|r| {
+                            spans.iter().any(|s| s.start <= r.start && r.end <= s.end)
+                                && code[&id].get(r.clone()) == Some(b.as_str())
+                        }) =>
+                    {
+                        "outside_cited_span_or_nonliteral"
+                    }
+                    Some(_) => match modules.destination(origin, &b) {
+                        Ok(target) if modules.prefix_route(origin, target) => "prefix_only_route",
+                        Ok(target) => {
+                            scoped.insert((
+                                origins[&id].hash.clone(),
+                                origin.path.clone(),
+                                a,
+                                target,
+                                b,
+                            ));
+                            "declared_same_snapshot"
+                        }
+                        Err(why) => why,
+                    },
+                };
+                *routes.entry(route).or_insert(0usize) += 1;
+            }
             *counts.entry((scope, category)).or_default() += 1;
         }
     }
     ensure!(
         !live.is_empty() && !counts.is_empty(),
         "no comparable graph"
+    );
+    eprintln!(
+        "qualified routes={routes:?} distinct scoped pairs={}",
+        scoped.len()
     );
     eprintln!(
         "live pairs={} changing={changing} citation counts={counts:?}",
