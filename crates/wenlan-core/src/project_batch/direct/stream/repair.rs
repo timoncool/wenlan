@@ -511,39 +511,12 @@ pub async fn correct_limited(
         while !legacy && follow && !closed(&dir, p)? {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
-        let _single = lock(&dir.join("corrections").join(&p.digest))?;
-        if manual_retry && !legacy {
-            ensure!(closed(&dir, p)?, "primary transport not settled");
-            // Do not race an automatic pass, even if an operator supplied a
-            // range covering not-yet-ready packets. This guard is checked
-            // while we hold the same per-digest lock as the automatic stage.
-            for (_, lane) in lanes(&dir, &p.digest, 0)? {
-                let repair = lane.join("repair");
-                if !repair.is_dir() {
-                    continue;
-                }
-                for pos in fs::read_dir(repair)? {
-                    let unit = pos?.path();
-                    for pass in 2..=LAST {
-                        let child = unit.join(pass.to_string());
-                        if !child.try_exists()? {
-                            continue;
-                        }
-                        let group = child.join("group");
-                        let physical = if group.try_exists()? {
-                            let meta: V = read(&group)?;
-                            dir.join("corrections/groups").join(hash_id(&meta["id"])?)
-                        } else {
-                            child
-                        };
-                        ensure!(
-                            physical.join("receipt").is_file(),
-                            "automatic correction still awaiting receipt"
-                        );
-                    }
-                }
-            }
-        }
+        let _single = packet_owner(dir.join("corrections").join(&p.digest), manual_retry).await?;
+        // Per-packet ownership excludes concurrent automatic corrections.
+        // A transport ambiguity belongs to its source, not to every sibling:
+        // tasks() requires a primary receipt or local hold; chain() walks
+        // every ancestor, validates its binding, and stops before any
+        // missing receipt, accepted result, or unresolved grouped attempt.
         ensure!(
             queue_snapshot(root)?["projection"] == q["projection"],
             "projection changed"
@@ -568,12 +541,9 @@ pub async fn correct_limited(
             } else {
                 tasks(&dir, p, &src)?
             };
-            if manual_retry {
-                ensure!(
-                    todo.iter().all(|t| t.round == OPERATOR_PASS),
-                    "automatic rounds not complete"
-                );
-            }
+            let deferred = if manual_retry {
+                todo.iter().filter(|t| t.round < OPERATOR_PASS).count()
+            } else { 0 };
             let jobs = todo
                 .into_iter()
                 .filter(|t| t.round == pass)
@@ -604,7 +574,7 @@ pub async fn correct_limited(
                     }
                 }
             }
-            let stat = json!({"repair_packet":n,"round":pass,"sent":sent,"parts":parts,"corrected":fixed,"exhausted_before":exhausted});
+            let stat = json!({"repair_packet":n,"round":pass,"sent":sent,"parts":parts,"corrected":fixed,"exhausted_before":exhausted,"awaiting_automatic":deferred});
             eprintln!("{stat}");
             report.push(stat);
             if let Some(e) = error {
@@ -613,6 +583,72 @@ pub async fn correct_limited(
         }
     }
     Ok(json!({"rounds":report}))
+}
+
+// Explicit repair can overlap the tail of extraction. Queue only behind
+// this digest's current owner. Do not hold a provider permit while waiting.
+// Reconstruct the chain after acquisition (a sibling may have fixed it).
+async fn packet_owner(path: PathBuf, operator: bool) -> Result<fs::File> {
+    if !operator {
+        return lock(&path);
+    }
+    tokio::task::spawn_blocking(move || {
+        fs::create_dir_all(&path)?;
+        crate::project_batch::knowledge::writer_lock(&path)
+    }).await?
+}
+
+#[tokio::test]
+async fn retry_waits_only_for_its_owner_without_blocking_another_packet() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let same = dir.path().join("busy");
+    let owner = packet_owner(same.clone(), false).await?;
+    assert!(packet_owner(same.clone(), false).await.is_err());
+    let waiting = tokio::spawn(packet_owner(same.clone(), true));
+    let second = packet_owner(dir.path().join("other"), true).await?;
+    assert!(!waiting.is_finished());
+    drop(owner);
+    let manual = tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await???;
+    assert!(lock(&same).is_err());
+    drop((manual, second));
+    assert!(lock(&same).is_ok());
+    Ok(())
+}
+
+#[test]
+fn unsettled_and_accepted_sources_never_join_an_exhausted_siblings_retry() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let lane = tmp.path();
+    let src: Vec<V> = (0..4).map(|i| json!({"id":format!("doc-{i}"),"start":0,"kind":"code","text":"fn f() {}"})).collect();
+    let body = request("test", &src)?;
+    let digest = sha("packet");
+    let meta = json!({"digest":digest,"first":1,"end":4,"packet_parts":4,
+        "source_positions":[[1,1],[1,2],[1,3],[1,4]],"body_sha":sha(body.to_string())});
+    let parent = json!({"metadata":meta,"work_id":work_id(&meta),"body":body});
+    let reply = json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}});
+    save(&lane.join("input"), &parent)?;
+    save(&lane.join("response"), &reply)?;
+    let passed = vec![json!({"start":3,"end":4})];
+    for pass in 2..=3 {
+        let (_, todo, _) = chain(lane, &digest, 0, &src, passed.clone(), true)?;
+        for t in todo.into_iter().filter(|t| t.round==pass && t.pos <= 1) {
+            fs::create_dir_all(&t.dir)?;
+            save(&t.dir.join("input"), &t.input)?;
+            if t.pos == 1 { continue; } // money may have moved: no receipt
+            save(&t.dir.join("response"), &reply)?;
+            let attempt = sha("attempt");
+            save(&t.dir.join("attempt"), &json!({"id":attempt}))?;
+            save(&t.dir.join("receipt"), &json!({"http":200,"attempt":attempt,
+                "request":sha(t.input.to_string()),"reply":sha(fs::read(t.dir.join("response"))?)}))?;
+        }
+    }
+    let (rows, todo, exhausted) = chain(lane, &digest, 0, &src, passed.clone(), true)?;
+    assert_eq!(rows, passed);
+    assert_eq!(exhausted, 1);
+    assert_eq!(todo.iter().map(|t| (t.pos,t.round)).collect::<Vec<_>>(), [(0,OPERATOR_PASS),(2,2)]);
+    let selected: Vec<_> = todo.iter().filter(|t| passes(true).contains(&t.round)).map(|t| t.pos).collect();
+    assert_eq!(selected, [0]);
+    Ok(())
 }
 
 #[test]
