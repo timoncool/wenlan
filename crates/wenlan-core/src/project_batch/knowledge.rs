@@ -48,6 +48,7 @@ impl Pages {
                 current_source &= matches!(o.scope.as_str(), "current" | "direct")
                     && src[i]["role"] == "source"
                     && o.kind != "memory"
+                    && o.kind != "test"
                     && !o.kind.contains("draft");
                 let quote = plain(q["quote"].as_str().context("no quotation")?);
                 let names = src[i]["components"]
@@ -436,8 +437,72 @@ pub fn materialize(root: &Path) -> Result<V> {
     let mut pages = Pages::default();
     let mut n = 0;
     let mut packets = 0;
+    let mut direct_parts = 0;
+    let mut direct_intervals = 0;
+    let mut direct = HashMap::<String, Vec<V>>::new();
+    for result in super::direct::accepted(root)? {
+        direct
+            .entry(
+                result["digest"]
+                    .as_str()
+                    .context("direct digest")?
+                    .to_owned(),
+            )
+            .or_default()
+            .push(result);
+    }
     for p in &m.packets {
         let job = &queue["jobs"][&p.digest];
+        if let Some(intervals) = direct.remove(&p.digest) {
+            ensure!(
+                job["phase"] != "verified",
+                "duplicate verified and direct receipts"
+            );
+            let mut src = vec![];
+            let mut refs = vec![];
+            provider::visit_inputs(root, p, |r, mut items| {
+                for (wire, part) in items.iter_mut().zip(&r.parts) {
+                    let e = entries.get(part.doc).context("orphan direct evidence")?;
+                    ensure!(
+                        e.decision == "ready"
+                            && e.hash.get(..16).is_some_and(|s| wire["id"] == s)
+                            && wire["start"] == part.start,
+                        "changed direct evidence"
+                    );
+                    let o = e.origins.first().context("missing direct source")?;
+                    let path = if o.target.is_empty() {
+                        &o.path
+                    } else {
+                        &o.target
+                    };
+                    plan::annotate(&labels, &path.replace('\\', "/"), wire);
+                    refs.push(part.clone());
+                }
+                src.extend(items);
+                Ok(())
+            })?;
+            let mut start = 0;
+            for x in intervals {
+                let end = x["end"].as_u64().context("missing end")? as usize;
+                ensure!(
+                    x["start"] == start
+                        && start < end
+                        && end <= src.len()
+                        && x["knowledge"]["skipped"] == json!([]),
+                    "invalid interval"
+                );
+                n += pages.accept(
+                    &src[start..end],
+                    &x["knowledge"],
+                    &refs[start..end],
+                    &entries,
+                )?;
+                direct_parts += end - start;
+                direct_intervals += 1;
+                start = end;
+            }
+            continue;
+        }
         if job["phase"] != "verified" {
             continue;
         }
@@ -479,9 +544,10 @@ pub fn materialize(root: &Path) -> Result<V> {
         })?;
         packets += 1;
     }
+    ensure!(direct.is_empty(), "direct receipts outside manifest");
     ensure!(n > 0, "no validated knowledge");
     let count = pages.write(root, &m.project)?;
     Ok(
-        json!({"claims":n,"okf_pages":count,"verified_packets":packets,"total_packets":m.packets.len()}),
+        json!({"claims":n,"okf_pages":count,"verified_packets":packets,"total_packets":m.packets.len(),"direct_parts":direct_parts,"direct_intervals":direct_intervals}),
     )
 }
