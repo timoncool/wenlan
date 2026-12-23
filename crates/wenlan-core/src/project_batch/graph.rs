@@ -14,6 +14,17 @@ use wenlan_types::{
     WriteSpaceTarget,
 };
 const EXACT: &str = "wenlan-catalog-exact";
+pub(crate) fn compatible_access(a: &str, b: &str) -> bool {
+    let access = |verb: &str| matches!(verb, "reads" | "writes" | "updates");
+    a != b && access(a) && access(b)
+}
+#[test]
+fn compatible_does_not_mean_interchangeable() {
+    assert!(compatible_access("reads", "updates"));
+    assert!(compatible_access("writes", "reads"));
+    assert!(!compatible_access("writes", "writes"));
+    assert!(!compatible_access("updates", "contradicts"));
+}
 tokio::task_local! { static RECHECKED_SOURCE: String; }
 pub(crate) fn is_rechecked_project_source(source: Option<&str>) -> bool {
     RECHECKED_SOURCE
@@ -383,7 +394,8 @@ pub(crate) async fn import_project_page(
             .await
         {
             if e.downcast_ref::<crate::error::WenlanError>()
-                .is_some_and(|e| !matches!(e, crate::error::WenlanError::Validation(_)))
+                .is_some_and(|e| !matches!(e, crate::error::WenlanError::Validation(_))
+                    && !matches!(e,crate::error::WenlanError::Conflict(s) if s.starts_with("relation_changed:")))
             {
                 return Err(e);
             }

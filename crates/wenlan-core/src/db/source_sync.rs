@@ -4,6 +4,49 @@ use super::{FileSyncState, MemoryDB};
 use crate::error::WenlanError;
 
 impl MemoryDB {
+    /// Same mtime fast path as directory sync, but without a DB round trip and
+    /// a blocking task per file. Never treats a missing or unreadable file as
+    /// unchanged. The caller still reconciles aliases and disappeared paths.
+    pub async fn unchanged_project_paths(
+        &self,
+        source: &str,
+    ) -> Result<std::collections::HashSet<String>, WenlanError> {
+        use rayon::prelude::*;
+        let err = |e| WenlanError::VectorDb(format!("project sync inventory: {e}"));
+        let mut tracked = Vec::new();
+        {
+            let conn = self.conn.lock().await;
+            let mut rows = conn
+                .query(
+                    "SELECT file_path,mtime_ns FROM source_sync_state WHERE source_id=?1",
+                    libsql::params![source.to_owned()],
+                )
+                .await
+                .map_err(err)?;
+            while let Some(row) = rows.next().await.map_err(err)? {
+                tracked.push((
+                    row.get::<String>(0).map_err(err)?,
+                    row.get::<i64>(1).map_err(err)?,
+                ));
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            tracked
+                .into_par_iter()
+                .filter_map(|(file, mtime)| {
+                    let ts = std::fs::metadata(&file)
+                        .ok()?
+                        .modified()
+                        .ok()?
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?;
+                    (ts.as_nanos() as i64 == mtime).then_some(file)
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| WenlanError::VectorDb(format!("project stat: {e}")))
+    }
     /// Insert or update sync state for a file tracked by a knowledge source.
     pub async fn upsert_sync_state(
         &self,

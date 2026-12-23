@@ -40959,7 +40959,8 @@ impl MemoryDB {
 
             let mut rows = match conn
                 .query(
-                    "SELECT edge_id, semantic_type FROM edges \
+                    "SELECT edge_id, semantic_type, \
+                     CASE WHEN json_valid(payload) THEN json_extract(payload,'$.source_agent') END FROM edges \
                      WHERE edge_type = 'relates' AND src_kind = 'entity' AND dst_kind = 'entity' \
                        AND src_id = ?1 AND dst_id = ?2 AND valid_until IS NULL",
                     libsql::params![from_entity.to_string(), to_entity.to_string()],
@@ -40992,6 +40993,13 @@ impl MemoryDB {
                 let edge_type = row.get::<String>(1).unwrap_or_default();
                 if edge_type == canonical {
                     matching.get_or_insert(edge_id);
+                } else if source_agent == Some("wenlan-catalog-exact")
+                    && crate::project_batch::is_rechecked_project_source(source_memory_id)
+                    && row.get::<String>(2).ok().as_deref() == Some("wenlan-catalog-exact")
+                    && crate::project_batch::compatible_access(&canonical, &edge_type) {
+                    // An independently cited read is not a replacement of a
+                    // write. The triple-specific retirement guard still runs.
+                    continue;
                 } else {
                     differing.get_or_insert(edge_type);
                 }
@@ -64999,11 +65007,16 @@ impl MemoryDB {
                 "UPDATE document_enrichment_queue
                  SET status = 'in_progress', updated_at = ?3
                  WHERE source_id = ?1 AND file_path = ?2
-                   AND status = 'pending' AND last_completed_chunk = -1",
+                   AND last_completed_chunk = -1
+                   AND (status = 'pending' OR
+                     (?4 = 1 AND status='paused' AND error_detail='project graph verification failed'
+                      AND attempt_count < ?5 AND (next_retry_at IS NULL OR next_retry_at<=?3)))",
                 libsql::params![
                     source_id.to_string(),
                     file_path.to_string(),
-                    chrono::Utc::now().timestamp()
+                    chrono::Utc::now().timestamp(),
+                    i64::from(std::env::var("WENLAN_BATCH_ONLY").as_deref()==Ok("1")),
+                    Self::DOC_ENRICHMENT_MAX_ATTEMPTS
                 ],
             )
             .await

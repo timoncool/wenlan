@@ -853,6 +853,9 @@ pub(crate) async fn sync_directory_source(
         }
 
         let mut aliases_by_registered_path = std::collections::HashMap::new();
+        if aliases_by_physical_path.is_empty() {
+            return aliases_by_registered_path;
+        }
         for file_path in files_for_alias_lookup {
             if let Ok(physical_path) = std::fs::canonicalize(&file_path) {
                 if let Some(aliases) = aliases_by_physical_path.get(&physical_path) {
@@ -915,12 +918,23 @@ pub(crate) async fn sync_directory_source(
     let mut renamed_files: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut queued_paths: Vec<String> = Vec::new();
 
+    let unchanged = if source.source_type == SourceType::Okf
+        && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
+    {
+        db.unchanged_project_paths(&id).await?
+    } else {
+        Default::default()
+    };
     for file_path in &files {
         let file_key = file_path.to_string_lossy().to_string();
         let legacy_aliases = legacy_aliases_by_file
             .get(&file_key)
             .map(Vec::as_slice)
             .unwrap_or_default();
+        if legacy_aliases.is_empty() && unchanged.contains(&file_key) {
+            skipped += 1;
+            continue;
+        }
         let is_gdrive = is_google_drive_path(file_path);
 
         let metadata_path = file_path.clone();
