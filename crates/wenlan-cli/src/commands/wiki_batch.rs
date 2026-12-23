@@ -42,6 +42,15 @@ enum Action {
     Review,
     /// Last persisted counts and reservations (local, never polls or submits).
     Status,
+    /// Evaluate the actual prompt route and Space with private, held-out checks.
+    Probe {
+        #[arg(long)]
+        target_space: String,
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+        #[arg(long)]
+        cases: PathBuf,
+    },
     /// Codex UserPromptSubmit: read one hook event from stdin and return local context.
     Context {
         #[arg(long)]
@@ -97,6 +106,15 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::Verify => project_batch::verify(&root).await?,
         Action::Review => project_batch::review(&root)?,
         Action::Status => project_batch::status(&root)?,
+        Action::Probe {
+            target_space,
+            port,
+            cases,
+        } => project_batch::probe(&root, &cases, move |prompt| {
+            let space = target_space.clone();
+            async move { crate::client::WenlanClient::project_context(&space, port, prompt).await }
+        })
+        .await?,
         Action::Context { target_space, port } => {
             let event: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
             if event["hook_event_name"] != "UserPromptSubmit" {

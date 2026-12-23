@@ -13,7 +13,9 @@ use std::{
     sync::LazyLock,
 };
 use tempfile::NamedTempFile;
+mod acceptance;
 mod contract;
+pub use acceptance::probe;
 mod coverage;
 mod source_audit;
 pub use source_audit::audit_chats;
