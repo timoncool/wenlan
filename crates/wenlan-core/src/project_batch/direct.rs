@@ -362,16 +362,38 @@ pub fn accept_direct(root: &Path, tip: &str, cite: &[String], supplement: &[Stri
     let mut records = vec![];
     let mut reserved = BTreeMap::new();
     let mut totals = [0u64; 3];
-    for receipt in cursor["history"].as_array().context("direct history")? {
+    let history = cursor["history"].as_array().context("direct history")?;
+    let inspected = history
+        .par_iter()
+        .map(|receipt| -> Result<(V, [u64; 3])> {
+            let id = hash_id(&receipt["id"])?;
+            let bytes = fs::read(dir.join(format!("{id}.checked")))?;
+            ensure!(sha(&bytes) == receipt["receipt"], "changed direct receipt");
+            let old: V = serde_json::from_slice(&bytes)?;
+            let meta = &old["metadata"];
+            ensure!(id == sha(meta.to_string()), "incorrect receipt id");
+            let raw = fs::read(dir.join(format!("{id}.response")))?;
+            ensure!(
+                sha(&raw) == old["response_sha"],
+                "changed provider response"
+            );
+            let response: V = serde_json::from_slice(&raw)?;
+            let u = &response["usage"];
+            Ok((
+                meta.clone(),
+                [
+                    u["input_tokens"].as_u64().context("input usage")?,
+                    u["output_tokens"].as_u64().context("output usage")?,
+                    u["input_tokens_details"]["cached_tokens"]
+                        .as_u64()
+                        .context("cache usage")?,
+                ],
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (receipt, (meta, usage)) in history.iter().zip(inspected) {
         let id = hash_id(&receipt["id"])?;
-        let bytes = fs::read(dir.join(format!("{id}.checked")))?;
-        ensure!(sha(&bytes) == receipt["receipt"], "changed direct receipt");
-        let old: V = serde_json::from_slice(&bytes)?;
-        let meta = &old["metadata"];
-        ensure!(
-            id == sha(meta.to_string()) && meta["after"] == last,
-            "receipt out of order"
-        );
+        ensure!(meta["after"] == last, "receipt out of order");
         if let Some(replaces) = meta["replaces"].as_str() {
             let prev: V = records.pop().context("missing prior interval")?;
             ensure!(
@@ -383,18 +405,9 @@ pub fn accept_direct(root: &Path, tip: &str, cite: &[String], supplement: &[Stri
                 "replacement changed range"
             );
         }
-        let raw = fs::read(dir.join(format!("{id}.response")))?;
-        ensure!(
-            sha(&raw) == old["response_sha"],
-            "changed provider response"
-        );
-        let response: V = serde_json::from_slice(&raw)?;
-        let u = &response["usage"];
-        totals[0] += u["input_tokens"].as_u64().context("input usage")?;
-        totals[1] += u["output_tokens"].as_u64().context("output usage")?;
-        totals[2] += u["input_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .context("cache usage")?;
+        for (sum, value) in totals.iter_mut().zip(usage) {
+            *sum += value;
+        }
         records.push(json!({"id":id,"receipt":receipt["receipt"],"metadata":meta}));
         last = json!(id);
     }
@@ -405,8 +418,7 @@ pub fn accept_direct(root: &Path, tip: &str, cite: &[String], supplement: &[Stri
     let mut claims = 0;
     let mut held = 0;
     let mut parts = 0;
-    for record in records {
-        let id = hash_id(&record["id"])?;
+    for record in &records {
         let meta = &record["metadata"];
         let digest = hash_id(&meta["digest"])?;
         let packet = m
@@ -428,32 +440,55 @@ pub fn accept_direct(root: &Path, tip: &str, cite: &[String], supplement: &[Stri
             meta["first"] == *first + 1 && end > *first && end <= sources.len(),
             "overlapping or missing input"
         );
-        let source = &sources[*first..end];
-        let prepared: V = read(&dir.join(format!("{id}.request")))?;
+        *first = end;
+    }
+    // Keep the ordered chain and supplement assignment serial. Recheck
+    // independent request/response pairs in parallel in their source order.
+    let reviewed=records.par_iter().map(|record| -> Result<V> {
+        let id=hash_id(&record["id"])?;
+        let meta=&record["metadata"];
+        let digest=hash_id(&meta["digest"])?;
+        let first=meta["first"].as_u64().context("start")? as usize-1;
+        let end=meta["end"].as_u64().context("end")? as usize;
+        let source=&reserved[digest].1[first..end];
+        let prepared: V = serde_json::from_slice(&fs::read(dir.join(format!("{id}.request")))?)?;
         ensure!(
             prepared["metadata"] == *meta && meta["body_sha"] == sha(prepared["body"].to_string()),
             "corrupt request"
         );
         preflight(source, &prepared["body"])?;
-        let old: V = read(&dir.join(format!("{id}.checked")))?;
-        let raw: V = read(&dir.join(format!("{id}.response")))?;
+        let check_bytes=fs::read(dir.join(format!("{id}.checked")))?;
+        ensure!(sha(&check_bytes)==record["receipt"],"receipt changed while checking");
+        let old: V = serde_json::from_slice(&check_bytes)?;
+        let bytes=fs::read(dir.join(format!("{id}.response")))?;
+        let raw: V = serde_json::from_slice(&bytes)?;
         ensure!(
-            old["response_sha"] == sha(fs::read(dir.join(format!("{id}.response")))?),
+            old["response_sha"] == sha(&bytes),
             "changed provider response"
         );
         let mut new = evaluate(source, &raw)?;
         ensure!(new["knowledge"] == old["knowledge"], "replay differs");
-        let extra = additions.remove(id).unwrap_or_default();
+        let extra = additions.get(id).cloned().unwrap_or_default();
         citations::apply(&mut new, source, &extra)?;
-        let mut answer = supported(&new, source)?;
+        let answer = supported(&new, source)?;
+        Ok(json!({"digest":digest,"id":id,"start":first,"end":end,"knowledge":answer,"held_edges":new["report"]["issues"],"reviewed_lines":extra}))
+    }).collect::<Result<Vec<_>>>()?;
+    for (record, mut row) in records.into_iter().zip(reviewed) {
+        let id = hash_id(&record["id"])?;
+        additions.remove(id);
+        let digest = hash_id(&record["metadata"]["digest"])?;
+        let source = &reserved[digest].1
+            [row["start"].as_u64().unwrap() as usize..row["end"].as_u64().unwrap() as usize];
+        let mut answer = row["knowledge"].take();
         let reused = reuse::apply(&dir, &record, source, &mut selected, &mut answer)?;
         contract::validate(source, &answer)?;
-        let rejected = new["report"]["issues"].as_array().unwrap();
+        let rejected = row["held_edges"].as_array().unwrap();
         held += rejected.len();
         parts += source.len();
         claims += answer["items"].as_array().unwrap().len();
-        accepted.push(json!({"digest":digest,"id":id,"start":*first,"end":end,"knowledge":answer,"held_edges":rejected,"reviewed_lines":extra,"supplements":reused}));
-        *first = end;
+        row["supplements"] = json!(reused);
+        row["knowledge"] = answer;
+        accepted.push(row);
     }
     ensure!(
         additions.is_empty(),
