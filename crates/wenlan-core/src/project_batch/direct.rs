@@ -276,12 +276,22 @@ fn error_evidence_is_not_a_generic_discard_filter() {
     s["text"] = json!(r#"{"error":"failed to import"}"#);
     assert!(!diagnostic(&s));
 }
+mod pipeline;
+pub use pipeline::run_direct;
 fn supported(check: &V, src: &[V]) -> Result<V> {
     let report = &check["report"];
     ensure!(check["invalid"] == json!([]), "invalid source or line");
     let mut headings = vec![];
+    let mut recovered = vec![];
     for skip in report["gaps"].as_array().context("gaps")? {
         let i = contract::index(skip, src.len())?;
+        if skip["reason"] == "skipped" {
+            if let Some(fact) = pipeline::literal_import(&src[i], i) {
+                contract::check_item(src, &fact)?;
+                recovered.push(fact);
+                continue;
+            }
+        }
         if skip["reason"] == "skipped" && diagnostic(&src[i]) {
             headings.push(json!({"part":i+1,"reason":"diagnostic:no-json-object","text":src[i]["text"],"document":src[i]["id"],"start":src[i]["start"],"provider_reason":skip["provider_reason"]}));
             continue;
@@ -302,7 +312,7 @@ fn supported(check: &V, src: &[V]) -> Result<V> {
     );
     let facts = report["facts"].as_array().context("checked claims")?;
     ensure!(
-        (!facts.is_empty() || headings.len() == src.len())
+        (!facts.is_empty() || headings.len() + recovered.len() == src.len())
             && facts.len()
                 == check["knowledge"]["items"]
                     .as_array()
@@ -323,6 +333,10 @@ fn supported(check: &V, src: &[V]) -> Result<V> {
             corrections.push(json!({"item":fact["index"],"reason":"preserve inclusive bound","before":c["claim"],"after":derived["claim"]}));
         }
         accepted.push(derived);
+    }
+    for fact in recovered {
+        corrections.push(json!({"item":accepted.len(),"reason":"verbatim source import","part":fact["evidence"][0]["part"]}));
+        accepted.push(fact);
     }
     Ok(json!({"items":accepted,"skipped":headings,"corrections":corrections}))
 }
@@ -626,9 +640,7 @@ pub async fn respond(
     let mut used = 0;
     for part in &parts[first..] {
         let count = plan::tokens(&part.to_string());
-        if end > first
-            && (used + count > budget || end - first >= 1000 || ids[end][0] != ids[first][0])
-        {
+        if end > first && (used + count > budget || end - first >= 1000) {
             break;
         }
         used += count;
@@ -651,6 +663,7 @@ pub async fn respond(
     if retry {
         body["instructions"]=json!(format!("{}\nПовторная проверка: учитывай также короткие участки и вспомогательные функции. Перечисли самостоятельные действия во всех подразделах. Не вычисляй числа: сохраняй исходные отдельные шаги таймера, единицы, версии и границы как записано в источнике, не суммируй и не округляй. Все литералы должны быть в указанных lines. Не цитируй один лишь заголовок.",body["instructions"].as_str().unwrap()));
     }
+    pipeline::outbound(source)?;
     preflight(source, &body)?;
     let token_count = plan::tokens(&body.to_string());
     let meta = json!({"packet":ordinal,"digest":p.digest,"source_positions":ids[first..end],"first":first+1,"end":end,

@@ -62,6 +62,17 @@ enum Action {
         #[arg(long)]
         supplement: Vec<String>,
     },
+    /// Sequential regular Responses; validate each reply before the next POST. Never submit Batch jobs.
+    RunDirect {
+        #[arg(long)]
+        packet: usize,
+        #[arg(long)]
+        key_file: PathBuf,
+        #[arg(long)]
+        through: String,
+        #[arg(long, default_value_t = 6500)]
+        group_tokens: usize,
+    },
     /// Inspect or execute ONE synchronous Responses call. Never fills a queue.
     Direct {
         #[arg(long)]
@@ -169,6 +180,12 @@ pub async fn run(args: Batch) -> Result<()> {
             cite,
             supplement,
         } => project_batch::accept_direct(&root, &through, &cite, &supplement)?,
+        Action::RunDirect {
+            packet,
+            key_file,
+            through,
+            group_tokens,
+        } => project_batch::run_direct(&root, packet, &key_file, &through, group_tokens).await?,
         Action::Direct {
             packet,
             key_file,
