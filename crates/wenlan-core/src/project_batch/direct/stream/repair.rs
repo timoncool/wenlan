@@ -17,6 +17,71 @@ pub(in crate::project_batch) fn legacy_rows(
 }
 const LAST: usize = 3;
 const OPERATOR_PASS: usize = LAST + 1;
+
+// Diagnostics only, after replay. A missing receipt is not permission to
+// resend. Never echo an arbitrary provider error into the trace.
+pub(in crate::project_batch) fn unresolved_reason(
+    lane: &Path, pos: usize, source: &V,
+) -> Result<&'static str> {
+    let base = lane.join("repair").join((pos + 1).to_string());
+    for pass in (2..=OPERATOR_PASS).rev() {
+        let unit = base.join(pass.to_string());
+        if !unit.try_exists()? { continue; }
+        let grouped = unit.join("group").try_exists()?;
+        let physical = if grouped {
+            let input = read::<V>(&unit.join("input"))?;
+            pack::bound_member(&unit, &input)?.0
+        } else {
+            unit.clone()
+        };
+        if physical.join("transport-hold").try_exists()? { return Ok("payment_unknown"); }
+        if unit.join("provider-hold").try_exists()? { return Ok("provider_refused"); }
+        if unit.join("incomplete").try_exists()? { return Ok("incomplete"); }
+        if unit.join("format-hold").try_exists()? { return Ok("format_hold"); }
+        let path = unit.join(if grouped { "group-review" } else { "review.v3" });
+        if !path.try_exists()? { return Ok("repair_without_verdict"); }
+        let verdict: V = read(&path)?;
+        return Ok(match verdict["status"].as_str() {
+            Some("provider_refused") => "provider_refused",
+            Some("held") => match verdict["reason"].as_str().unwrap_or_default() {
+                "unaccounted source part 1" => "unaccounted",
+                "invalid source or line" => "invalid_evidence",
+                "incomplete response" => "incomplete",
+                "missing or contradictory section account" => "section_error",
+                "test presented as product" => "test_as_product",
+                _ => "other_held",
+            },
+            Some("accepted") => "accepted_missing_in_replay",
+            _ => "unknown_verdict",
+        });
+    }
+    if lane.join("transport-hold").try_exists()? { return Ok("payment_unknown"); }
+    if lane.join("provider-hold").try_exists()? { return Ok("provider_refused"); }
+    if lane.join("local-hold").try_exists()? {
+        let marker: V = read(&lane.join("local-hold"))?;
+        if marker["status"] == "privacy" { return Ok("privacy_hold"); }
+    }
+    if pipeline::outbound(std::slice::from_ref(source)).is_err() { return Ok("outbound_hold"); }
+    if lane.join("incomplete").try_exists()? { return Ok("incomplete"); }
+    if lane.join("format-hold").try_exists()? { return Ok("format_hold"); }
+    Ok("no_repair_record")
+}
+
+#[test]
+fn diagnostic_uses_last_attempt_and_never_discloses_raw_errors() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let lane = root.path();
+    let b = lane.join("repair/2");
+    fs::create_dir_all(b.join("2"))?;
+    save(&b.join("2/review.v3"), &json!({"status":"held","reason":"private details"}))?;
+    let reason = || unresolved_reason(lane, 1, &V::Null);
+    assert_eq!(reason()?, "other_held");
+    fs::create_dir_all(b.join("3"))?;
+    assert_eq!(reason()?, "repair_without_verdict");
+    save(&b.join("3/transport-hold"), &V::Null)?;
+    assert_eq!(reason()?, "payment_unknown");
+    Ok(())
+}
 fn passes(extra: bool) -> std::ops::RangeInclusive<usize> {
     if extra {
         OPERATOR_PASS..=OPERATOR_PASS

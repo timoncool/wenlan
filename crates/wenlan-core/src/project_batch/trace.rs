@@ -157,6 +157,22 @@ fn nested_trace_cannot_create_verdicts() -> Result<()> {
 pub fn trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<V> {
     audit_pool()?.install(|| inspect_trace(root, id, prefix))
 }
+
+#[test]
+#[ignore = "requires a complete local direct project; reads receipts without sending"]
+fn reconcile_live_direct_failures() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("WENLAN_TRACE_ROOT").context("WENLAN_TRACE_ROOT")?);
+    let summary = trace(&root, None, None)?;
+    let reasons = &summary["direct_unresolved_by_reason"];
+    let mut total = 0;
+    for n in reasons.as_object().context("missing reasons")?.values() {
+        total += n.as_u64().context("invalid count")?;
+    }
+    eprintln!("direct failure diagnostics: {reasons}");
+    assert_eq!(total, summary["parts_by_state"]["unresolved"].as_u64().unwrap_or(0));
+    assert!(reasons.get("accepted_missing_in_replay").is_none());
+    Ok(())
+}
 fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<V> {
     let now = std::time::Instant::now();
     let qpath = root.join("queue.json");
@@ -199,6 +215,7 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
     let mut hashes = HashMap::new();
     let mut duplicates = HashMap::new();
     let mut parts_by_state = Counts::new();
+    let mut unresolved_by_reason = Counts::new();
     for (ordinal, p) in plan.packets.iter().enumerate() {
         let job = &queue["jobs"][&p.digest];
         let state = if job.is_null() {
@@ -234,7 +251,9 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
                     sha(unit["text"].as_str().context("part text")?),
                 );
             }
-            for (pos, lane) in direct::stream::lanes(&root.join("direct"), &p.digest, 0)? {
+            let dir = root.join("direct");
+            let lanes = direct::stream::lanes(&dir, &p.digest, 0)?;
+            for (pos, lane) in lanes.iter().map(|(pos, lane)| (*pos, lane)) {
                 if !lane.join("local-hold").try_exists()? {
                     continue;
                 }
@@ -258,6 +277,28 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
                 rows[pos].state = "duplicate";
                 duplicates.insert(receipts.len() + pos, target.clone());
             }
+            let legacy = dir.join("legacy").join(&p.digest);
+            let is_legacy = legacy.join("ready").try_exists()?;
+            let reasons = rows.par_iter().enumerate()
+                .filter(|(_, row)| row.state == "unresolved")
+                .map(|(pos, _)| {
+                    let lane = if is_legacy {
+                        legacy.join((pos + 1).to_string())
+                    } else {
+                        let n = lanes.partition_point(|(start, _)| *start <= pos);
+                        if n == 0 { return Ok("no_lane"); }
+                        let (start, path) = &lanes[n - 1];
+                        if !path.join("input").try_exists()? { return Ok("no_input"); }
+                        let req = read::<V>(&path.join("input"))?;
+                        if req.get("work_id").is_none() { return Ok("ordered_prefix"); }
+                        if pos >= direct::stream::bounds(&req, &p.digest, *start, rows.len())? {
+                            return Ok("outside_reservation");
+                        }
+                        path.clone()
+                    };
+                    direct::stream::repair::unresolved_reason(&lane, pos, &data.src[pos])
+                }).collect::<Result<Vec<_>>>()?;
+            for reason in reasons { count(&mut unresolved_by_reason, reason, 1); }
             rows
         } else if state == "verified" {
             grounded(root, p, job)?
@@ -394,7 +435,8 @@ fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<
     );
     Ok(
         json!({"ledger":plan.ledger,"jobs":accounted,"documents":inventory,"origins":occurrence,
-        "parts_by_state":parts_by_state,"unique_bytes_by_state":paid,"reconstructed_bytes_by_state":states,"exact_reuse_bytes":reused,
+        "parts_by_state":parts_by_state,"direct_unresolved_by_reason":unresolved_by_reason,
+        "unique_bytes_by_state":paid,"reconstructed_bytes_by_state":states,"exact_reuse_bytes":reused,
         "unique_bytes_by_kind_and_state":by_kind,"documents_all_parts_checked":checked,
         "documents_containing_located_quote":attested,"document":selected,
         "workers":rayon::current_num_threads(),"elapsed_ms":now.elapsed().as_millis()}),
