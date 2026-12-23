@@ -180,7 +180,14 @@ impl Pages {
 fn verified_pages_have_native_links_provenance_and_stable_identity() -> Result<()> {
     let root = tempfile::tempdir()?;
     let text = include_str!("exact.rs");
-    let source = json!([{"role":"source","text":text}]);
+    let mut source = json!([{"role":"source","text":text}]);
+    let name = String::from("Local origin");
+    let rules = [(&name, Regex::new(r"private/exact\.rs$")?)];
+    plan::annotate(&rules, "private/exact.rs", &mut source[0]);
+    assert_eq!(source[0]["components"], json!(["Local origin"]));
+    let mut labeled = json!({"components":["Already labeled"]});
+    plan::annotate(&rules, "private/exact.rs", &mut labeled);
+    assert_eq!(labeled["components"], json!(["Already labeled"]));
     let v = json!({"items":[{"topic":"FastCDC","state":"observed",
       "claim":"MIN: 96","evidence":[{"part":1,"quote":"const MIN: usize = 96;"}],
       "edges":[{"from":"MIN","relation":"type","to":"usize"}]}],"skipped":[]});
@@ -218,6 +225,7 @@ fn verified_pages_have_native_links_provenance_and_stable_identity() -> Result<(
     assert!(topic.links.contains(&page_id("entity", "MIN")));
     assert!(topic.links.contains(&page_id("entity", "usize")));
     assert!(body.contains(&sha(text)[..16]) && body.contains("2026-12-23"));
+    assert!(body.contains("Local origin") && !body.contains("private/exact.rs"));
     fs::write(&p, format!("{body}\nAn independent local edit."))?;
     assert!(pages.write(root.path(), "Wenlan").is_err());
     Ok(())
@@ -390,6 +398,8 @@ async fn real_rust_calls_reach_the_native_directed_graph_without_a_model() -> Re
 pub fn materialize(root: &Path) -> Result<V> {
     let _guard = lock(root)?;
     let (m, ledger) = active(root)?;
+    let profile = frozen_profile(root, &m)?;
+    let labels = plan::label_rules(&profile)?;
     let queue: V = read(&root.join("queue.json"))?;
     ensure!(
         queue["plan"] == sha(fs::read(root.join("plan.json"))?),
@@ -412,18 +422,37 @@ pub fn materialize(root: &Path) -> Result<V> {
         let checked: V = serde_json::from_slice(&data)?;
         let rows = checked["accepted"].as_array().context("no result list")?;
         ensure!(p.requests.len() == rows.len(), "unchecked requests");
-        let input = provider::read_inputs(root, p)?;
-        for ((r, res), line) in p
-            .requests
-            .iter()
-            .zip(rows)
-            .zip(input.split(|b| *b == b'\n'))
-        {
+        let mut rows = rows.iter();
+        provider::visit_inputs(root, p, |r, mut src| {
+            let res = rows.next().context("missing receipt row")?;
             ensure!(res["id"] == r.key, "receipt mismatch");
-            let v: V = serde_json::from_slice(line)?;
-            let src: Vec<V> = serde_json::from_str(v["body"]["input"].as_str().context("input")?)?;
+            ensure!(
+                res["knowledge"]["skipped"] == json!([]),
+                "skipped parts in verified receipt"
+            );
+            for (wire, part) in src.iter_mut().zip(&r.parts) {
+                let e = entries.get(part.doc).context("missing source")?;
+                ensure!(
+                    e.decision == "ready"
+                        && e.hash.get(..16).is_some_and(|h| wire["id"] == h)
+                        && wire["start"] == part.start,
+                    "citation source changed"
+                );
+                // Legacy paid packets predate component labels. Enrich only
+                // the local note: never amend a paid request or its quotes.
+                if wire["components"].is_null() {
+                    let o = e.origins.first().context("missing source origin")?;
+                    let path = if o.target.is_empty() {
+                        &o.path
+                    } else {
+                        &o.target
+                    };
+                    plan::annotate(&labels, &path.replace('\\', "/"), wire);
+                }
+            }
             n += pages.accept(&src, &res["knowledge"], &r.parts, &entries)?;
-        }
+            Ok(())
+        })?;
         packets += 1;
     }
     ensure!(n > 0, "no validated knowledge");

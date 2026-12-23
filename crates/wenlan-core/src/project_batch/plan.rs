@@ -117,6 +117,36 @@ fn split(
     split(t, doc, start, pivot, budget, out);
     split(t, doc, pivot, end, budget, out)
 }
+pub(super) fn label_rules(p: &Project) -> Result<Vec<(&String, Regex)>> {
+    p.labels
+        .iter()
+        .map(|(name, re)| -> Result<_> {
+            ensure!(
+                !name.trim().is_empty()
+                    && !input::unsafe_text(name)
+                    && !name.contains(['/', '\\', ':', '@', '\n', '\r']),
+                "invalid component name"
+            );
+            let r = Regex::new(re)?;
+            ensure!(!r.is_match(""), "empty component matcher");
+            Ok((name, r))
+        })
+        .collect()
+}
+
+pub(super) fn annotate(rules: &[(&String, Regex)], path: &str, v: &mut V) {
+    if !v["components"].is_null() {
+        return;
+    }
+    let labels: Vec<_> = rules
+        .iter()
+        .filter(|(_, r)| r.is_match(path))
+        .map(|(s, _)| s)
+        .collect();
+    if !labels.is_empty() {
+        v["components"] = json!(labels);
+    }
+}
 fn requests(
     p: &Project,
     entries: &[Entry],
@@ -171,21 +201,7 @@ fn requests(
         }
         .to_string(),
     );
-    let label_rules = p
-        .labels
-        .iter()
-        .map(|(name, re)| -> Result<_> {
-            ensure!(
-                !name.trim().is_empty()
-                    && !input::unsafe_text(name)
-                    && !name.contains(['/', '\\', ':', '@', '\n', '\r']),
-                "invalid component name"
-            );
-            let r = Regex::new(re)?;
-            ensure!(!r.is_match(""), "empty component matcher");
-            Ok((name, r))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let label_rules = label_rules(p)?;
     let rows: Vec<_> = groups
         .into_par_iter()
         .map(|parts| -> Result<_> {
@@ -202,14 +218,7 @@ fn requests(
                         &o.target
                     }
                     .replace('\\', "/");
-                    let labels: Vec<_> = label_rules
-                        .iter()
-                        .filter(|(_, r)| r.is_match(&path))
-                        .map(|(s, _)| s)
-                        .collect();
-                    if !labels.is_empty() {
-                        v["components"] = json!(labels);
-                    }
+                    annotate(&label_rules, &path, v);
                     if o.kind == "pinned-source" {
                         if let Some((_, suffix)) = path.rsplit_once('@') {
                             if let Some((rev, _)) = suffix.split_once('!') {

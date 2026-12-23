@@ -114,22 +114,7 @@ pub async fn audit_holds(root: &Path, id: Option<&str>) -> Result<V> {
         Some(x) => projection(root, x)?,
         None => (load(root)?, root.join("ledger.jsonl")),
     };
-    let frozen = root.join(format!("{}.profile", m.fingerprint));
-    let mut config = None;
-    for f in [
-        frozen,
-        root.join("delta/project.json"),
-        root.join("project.json"),
-    ] {
-        if f.exists() {
-            let bytes = fs::read(f)?;
-            if sha(&bytes) == m.fingerprint {
-                config = Some(serde_json::from_slice::<Project>(&bytes)?);
-                break;
-            }
-        }
-    }
-    let mut p = config.context("matching project settings not found")?;
+    let mut p = frozen_profile(root, &m)?;
     p.edit_targets |= id.is_some() || m.stats["wire_version"] == 2;
     let policy = Policy::new(&p)?;
     let docs = collect(&p, root).await?;

@@ -257,6 +257,25 @@ fn projection(root: &Path, digest: &str) -> Result<(Manifest, PathBuf)> {
     );
     Ok((m, ledger))
 }
+fn frozen_profile(root: &Path, m: &Manifest) -> Result<Project> {
+    ensure!(
+        m.fingerprint.len() == 64 && m.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid project fingerprint"
+    );
+    for f in [
+        root.join(format!("{}.profile", m.fingerprint)),
+        root.join("delta/project.json"),
+        root.join("project.json"),
+    ] {
+        if f.exists() {
+            let bytes = fs::read(f)?;
+            if sha(&bytes) == m.fingerprint {
+                return Ok(serde_json::from_slice(&bytes)?);
+            }
+        }
+    }
+    anyhow::bail!("matching project settings not found")
+}
 fn active(root: &Path) -> Result<(Manifest, PathBuf)> {
     let q: V = read(&root.join("queue.json"))?;
     if let Some(id) = q["projection"].as_str() {
