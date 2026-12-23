@@ -490,3 +490,22 @@ An API completion is not a checked response. Even a checked response
 does not imply that every passage became a fact: topic links require an
 unambiguous full quote inside a mapped span. These are article identifiers,
 not a claim that an article is already applied, correct, or retrievable.
+
+### Checking call evidence without another provider request
+
+Set WENLAN_AUDIT_PROJECT to the directory containing the active projection,
+WENLAN_AUDIT_DB to the SQLite file, WENLAN_AUDIT_SPACE to the exact graph
+space (not the descriptive project title), and WENLAN_AUDIT_SOURCE to the
+matching OKF source ID. Run
+`cargo test -p wenlan-core --lib project_batch::call_audit -- --include-ignored --nocapture`
+with the same local build profile as the project. This opt-in diagnostic
+uses a read-only snapshot, releases it before scanning the hash-checked
+packets in parallel, and prints counts, not source text.
+
+Counts are per citation, not unique relations. A live pair means the
+exact endpoint titles occur together on an active calls edge; it does not
+establish which citation created that edge. A syntactic match means a Rust
+function or method with that name contains a call with that terminal name.
+This is not type resolution. Overloads, aliases, callbacks, macros and
+incomplete files require separate analysis. No graph entries are accepted
+or discarded on this evidence alone.

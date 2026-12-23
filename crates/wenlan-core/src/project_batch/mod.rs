@@ -27,6 +27,8 @@ mod direct;
 pub use direct::{accept_direct, respond, run_direct, PrimaryRunner, StreamWindow};
 mod github;
 mod graph;
+#[cfg(test)]
+mod call_audit;
 pub use github::sync_github;
 mod input;
 pub(crate) use graph::{
