@@ -504,7 +504,15 @@ async fn test_db_fixture(
         page_projection_tracker: crate::page_projection_tracker::PageProjectionTracker::new(),
         derived_artifact_state: crate::derived_artifact_state::DerivedArtifactState::new(),
         recovery_pool: tokio::sync::OnceCell::new(),
-        embedder: std::sync::OnceLock::from(shared_embedder()),
+        // Exercise the same unloaded model state as a project-only server.
+        // Default model-backed tests still require the real shared embedder.
+        embedder: if std::env::var("WENLAN_TEST_DEFER_EMBEDDING").as_deref() == Ok("1")
+            && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
+        {
+            std::sync::OnceLock::new()
+        } else {
+            std::sync::OnceLock::from(shared_embedder())
+        },
         embedder_load_error: std::sync::Mutex::new(None),
         // Token-aware chunker matching production; falls back to char-based
         // when the BGE tokenizer isn't in the resolved cache.
