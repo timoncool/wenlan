@@ -223,6 +223,20 @@ fn available(q: &Queue) -> Result<usize> {
     Ok(SLOTS - active)
 }
 
+// Check ONCE before starting a wave, never between POSTs of that wave.
+// A slot freed by the fastest job is not a licence to mix successive
+// waves. File-only reservations from an interrupted upload still count
+// against available(), but cannot produce a result to wait for.
+fn returned_wave(q: &Queue) -> bool {
+    q.jobs.values().all(|j| {
+        if j.attempted || j.batch.is_some() {
+            j.phase == "verified" && j.attempted && j.batch.is_some()
+        } else {
+            j.phase.is_empty() && j.file.is_some()
+        }
+    })
+}
+
 /// The collector only validates response structure. A separate offline review
 /// reconciles the downloaded data, per-item evidence and reported token usage.
 /// Bind that work to immutable receipts, not to the position in a staged plan.
@@ -290,9 +304,19 @@ pub fn status(root: &Path) -> Result<V> {
     let mut output = 0u64;
     let mut requests = 0usize;
     let mut known = 0usize;
-    for p in &m.packets {
+    let mut packets = Vec::with_capacity(q.jobs.len());
+    for (index, p) in m.packets.iter().enumerate() {
         requests += p.requests.len();
         if let Some(j) = q.jobs.get(&p.digest) {
+            packets.push(json!({
+                "packet": index+1, "requests": p.requests.len(),
+                "phase": if j.attempted { j.phase.as_str() } else { "reserved" },
+                "provider_counts": j.provider_counts,
+                "created_unix": j.created, "ended_unix": j.ended,
+                "download_checked": !j.checked_hash.is_empty(),
+                "structurally_valid": j.verified, "rejected": j.failed,
+                "skipped_parts":j.skipped
+            }));
             known += 1;
             reserved += p.requests.len();
             *counts
@@ -322,6 +346,8 @@ pub fn status(root: &Path) -> Result<V> {
     };
     Ok(
         json!({"project":m.project,"active_projection":q.projection,"packet_states":counts,
+        "reserved_packets_in_plan_order":packets,
+        "all_returned_and_structurally_valid":!q.jobs.is_empty() && returned_wave(&q) && q.jobs.values().all(|j|j.attempted && !j.checked_hash.is_empty()),
         "verified_without_current_review":not_reviewed(root,&q)?,
         "live_plan":{"packets":m.packets.len(),"requests":requests,"unreserved":requests-reserved},
         "requests":{"reserved":reserved,"provider_completed":done,"provider_failed":failed,"structurally_valid":accepted,"skipped_parts_in_valid_responses":skipped},
@@ -527,7 +553,7 @@ pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
         save(&path, &q)?;
     }
     let mut submitted = 0;
-    if !collect_only && checked == 0 && !q.jobs.values().any(|j| j.phase == "review") {
+    if !collect_only && checked == 0 && returned_wave(&q) {
         ensure!(
             not_reviewed(root, &q)? == 0,
             "run review and inspect the returned wave before another upload"
@@ -581,6 +607,44 @@ pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
     )
 }
 
+#[test]
+fn empty_slots_do_not_mix_waves() -> Result<()> {
+    let mut q = Queue::default();
+    assert!(returned_wave(&q));
+    for i in 0..SLOTS {
+        q.jobs.insert(
+            i.to_string(),
+            Job {
+                attempted: true,
+                batch: Some(format!("b{i}")),
+                phase: "in_progress".into(),
+                ..Default::default()
+            },
+        );
+    }
+    for i in 0..SLOTS {
+        assert_eq!(available(&q)?, i);
+        assert!(!returned_wave(&q));
+        q.jobs.get_mut(&i.to_string()).unwrap().phase = "verified".into();
+    }
+    assert!(returned_wave(&q));
+    let mut q: Queue = serde_json::from_slice(&serde_json::to_vec(&q)?)?;
+    q.jobs.get_mut("0").unwrap().phase = "review".into();
+    assert!(!returned_wave(&q));
+    q.jobs.get_mut("0").unwrap().phase = "verified".into();
+    q.jobs.insert(
+        "uploaded".into(),
+        Job {
+            file: Some("file".into()),
+            ..Default::default()
+        },
+    );
+    assert!(returned_wave(&q));
+    assert_eq!(available(&q)?, 2);
+    q.jobs.get_mut("uploaded").unwrap().attempted = true;
+    assert!(!returned_wave(&q));
+    Ok(())
+}
 #[test]
 fn current_wave_requires_its_own_evidence_and_usage_review() -> Result<()> {
     let t = tempfile::tempdir()?;

@@ -137,6 +137,14 @@ Codex approval mirrors are not conversation sources.
    Use **advance --key-file <path> --collect-only** for status and results
    without submitting new work. **wait --key-file <path>** polls the same
    queue until the current wave has returned; it never adds another packet.
+   A free slot alone never starts the next wave. Even a separate advance
+   invocation can only submit after the entire prior wave returned, passed
+   validation and has matching review receipts. A file-only reservation
+   from an interrupted upload counts against the three slots, but does not
+   wait for a response from a Batch that was never created.
+   The offline status lists reservations in plan order. Provider counts
+   are progress within a packet, not a download or approval. Check the
+   download and structural counts separately from semantic review.
    On an ambiguous create, Wenlan looks up the
    matching input id and digest instead of charging again. Never clear a
    pending reservation based on a timeout.
