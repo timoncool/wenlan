@@ -716,21 +716,29 @@ async fn respond_ordered(
         return Ok(json!({"finished_transport":true,"packet":ordinal,"parts":first,"sent":0}));
     }
     ensure!(first < parts.len(), "cursor overflow");
-    let prepare = |first: usize, replace_end: Option<usize>| -> Result<(usize, V, V)> {
-        let mut end = first;
+    let group_end = |lo: usize, costs: &mut dyn Iterator<Item = usize>| {
+        let mut end = lo;
         let mut used = 0;
-        for part in &parts[first..] {
-            let count = plan::tokens(&part.to_string());
-            if end > first && (used + count > budget || end - first >= 1000) {
+        for count in costs {
+            if end > lo && (used + count > budget || end - lo >= 1000) {
                 break;
             }
             used += count;
             end += 1;
         }
-        if let Some(stop) = replace_end {
-            ensure!(stop > first && stop <= parts.len(), "bad retry range");
-            end = stop;
-        }
+        end
+    };
+    let streaming = stream.is_some();
+    let prepare = |first: usize, replace_end: Option<usize>| -> Result<(usize, V, V)> {
+        let end = replace_end.unwrap_or_else(|| {
+            group_end(
+                first,
+                &mut parts[first..]
+                    .iter()
+                    .map(|part| plan::tokens(&part.to_string())),
+            )
+        });
+        ensure!(end > first && end <= parts.len(), "invalid range");
         let source = &parts[first..end];
         let mut body = request(&m.project, source)?;
         if source.iter().any(|v| {
@@ -745,6 +753,9 @@ async fn respond_ordered(
             body["instructions"]=json!(format!("{}\nПовторная проверка: учитывай также короткие участки и вспомогательные функции. Перечисли самостоятельные действия во всех подразделах. Не вычисляй числа: сохраняй исходные отдельные шаги таймера, единицы, версии и границы как записано в источнике, не суммируй и не округляй. Все литералы должны быть в указанных lines. Не цитируй один лишь заголовок.",body["instructions"].as_str().unwrap()));
         }
         body["instructions"]=json!(format!("{}\nКаждый источник обязателен. Для блока импортов фиксируй в observed только указанные зависимости, для описания типов — перечисление полей, для тестового помощника — его задачу и ограничения. Не придумывай поведения на основании одних импортов. Не считай время суммарно. Для каждого числа в тексте ответа приведи в lines именно строки, где оно встречается.",body["instructions"].as_str().context("missing instructions")?));
+        if streaming {
+            body["instructions"]=json!(format!("{}\nПроверяй каждый тезис по приведённым строкам. Не пересказывай числом количество веток, полей или итераций, если его нет в строках. Если число задано константой или именем, пиши полное имя как в коде и отдельно цитируй определение с точным значением, когда оно есть. Не переводи герцы в кГц, доли в проценты и не изменяй десятичную точку. Включай все строки многострочных присваиваний и условий. Для from/to бери только точные имена в этих строках, включая определения вызывающей функции. Не приписывай вызовы модулю, чьё название известно только из пути файла.",body["instructions"].as_str().context("instructions")?));
+        }
         pipeline::outbound(source)?;
         preflight(source, &body)?;
         let token_count = plan::tokens(&body.to_string());
@@ -764,13 +775,25 @@ async fn respond_ordered(
                 && after == last,
             "stale stream or unresolved request"
         );
-        let mut rows = Vec::new();
+        // Count once, then build and proof-check independent bodies across Rayon.
+        let costs = parts[first..]
+            .par_iter()
+            .map(|s| plan::tokens(&s.to_string()))
+            .collect::<Vec<_>>();
+        let mut ranges = vec![];
         let mut offset = first;
-        while rows.len() < window.requests && offset < parts.len() {
-            let (next, meta, body) = prepare(offset, None)?;
-            rows.push(json!({"metadata":meta,"body":body}));
-            offset = next;
+        while ranges.len() < window.requests && offset < parts.len() {
+            let lo = offset;
+            offset = group_end(lo, &mut costs[lo - first..].iter().copied());
+            ranges.push((lo, offset));
         }
+        let rows = ranges
+            .par_iter()
+            .map(|&(lo, hi)| -> Result<V> {
+                let (_, meta, body) = prepare(lo, Some(hi))?;
+                Ok(json!({"metadata":meta,"body":body}))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut known = cursor.clone();
         for packet in &m.packets {
             let n = known["packets"][&packet.digest]

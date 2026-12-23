@@ -503,6 +503,20 @@ pub fn adopt(root: &Path, digest: &str) -> Result<V> {
             "projection would orphan direct work"
         );
     }
+    let waves = root.join("direct/waves");
+    if waves.try_exists()? {
+        for lane in fs::read_dir(waves)? {
+            let lane = lane?;
+            ensure!(
+                ids.contains(
+                    lane.file_name()
+                        .to_str()
+                        .context("invalid stream reservation")?
+                ),
+                "projection would orphan stream work"
+            );
+        }
+    }
     let docs = BufReader::new(fs::File::open(ledger)?)
         .lines()
         .map(|s| Ok(serde_json::from_str::<Entry>(&s?)?))
