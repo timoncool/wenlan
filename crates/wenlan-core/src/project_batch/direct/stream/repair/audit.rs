@@ -10,7 +10,7 @@ fn count(stats: &mut Stats, name: &'static str) {
 
 // Keep the original numbering and the entire source even for a one-item
 // check. A line from a neighbouring slot must never become evidence.
-fn classify(src: &[V], req: &V, item: &V) -> Result<(&'static str, usize)> {
+fn classify(src: &[V], req: &V, item: &V, accepted: &mut Vec<V>) -> Result<(&'static str, usize)> {
     let single = json!({"p0001":{"items":[item],"reason":""}});
     let checked = evaluate_slots(src, single, 0, 0)?;
     if !checked["invalid"]
@@ -42,13 +42,14 @@ fn classify(src: &[V], req: &V, item: &V) -> Result<(&'static str, usize)> {
         answer["items"].as_array().is_some_and(|a| a.len() == 1),
         "candidate count"
     );
+    accepted.push(answer["items"][0].clone());
     Ok((
         "individual_candidates",
         checked["report"]["issues"].as_array().unwrap().len(),
     ))
 }
 
-fn report(src: &[V], req: &V, result: V, stats: &mut Stats) -> Result<()> {
+fn report(src: &[V], req: &V, result: V, stats: &mut Stats, accepted: &mut Vec<V>) -> Result<()> {
     let mut output = json!({"p0001":result});
     // A provider may emit both a skip reason and items for one section.
     // This is malformed content, NOT a failed receipt check. Account for
@@ -83,8 +84,12 @@ fn report(src: &[V], req: &V, result: V, stats: &mut Stats) -> Result<()> {
         return Ok(());
     }
     let mut supported_n = 0;
-    for item in rows {
-        let (class, held_edges) = classify(src, req, item)?;
+    for (i, item) in rows.iter().enumerate() {
+        let (class, held_edges) = classify(src, req, item, accepted)?;
+        if class == "individual_candidates" {
+            let last = accepted.last_mut().context("missing candidate")?;
+            *last = json!({"checked":last,"ordinal":i+1,"withheld_edges":held_edges});
+        }
         count(stats, class);
         count(stats, "claims");
         *stats.entry("withheld_edges").or_default() += held_edges;
@@ -112,6 +117,7 @@ fn check_dir(
     pass: usize,
     src: &[V],
     stats: &mut Stats,
+    candidates: &mut Vec<V>,
 ) -> Result<()> {
     let grouped = dir.join("group").try_exists()?;
     let verdict = dir.join(if grouped { "group-review" } else { "review.v3" });
@@ -166,11 +172,20 @@ fn check_dir(
             .is_some_and(|o| o.len() == len && (0..len).all(|i| o.contains_key(&slot(i)))),
         "changed response slots"
     );
-    report(unit, &req, slots[slot(index)].clone(), stats)
+    let mut items = Vec::new();
+    report(unit, &req, slots[slot(index)].clone(), stats, &mut items)?;
+    for mut item in items {
+        item["origin"] = json!({"digest":digest,"position":pos+1,"document":unit[0]["id"],
+            "start":unit[0]["start"],"work":req["work_id"],"request":envelope["work_id"],
+            "reply":proof["reply"],"slot":slot(index)});
+        candidates.push(item);
+    }
+    Ok(())
 }
 
-fn packet(root: &Path, p: &Packet, pass: usize) -> Result<Stats> {
+fn packet(root: &Path, p: &Packet, pass: usize) -> Result<(Stats, Vec<V>)> {
     let mut stats = Stats::new();
+    let mut items = Vec::new();
     let mut held = BTreeMap::new();
     for mode in ["waves", "legacy"] {
         let path = root.join("direct").join(mode).join(&p.digest);
@@ -203,7 +218,7 @@ fn packet(root: &Path, p: &Packet, pass: usize) -> Result<Stats> {
         }
     }
     if held.is_empty() {
-        return Ok(stats);
+        return Ok((stats, items));
     }
     let mut src = vec![];
     provider::visit_inputs(root, p, |_, items| {
@@ -211,13 +226,30 @@ fn packet(root: &Path, p: &Packet, pass: usize) -> Result<Stats> {
         Ok(())
     })?;
     for (pos, dir) in held {
-        check_dir(&dir, &p.digest, pos, pass, &src, &mut stats)
+        check_dir(&dir, &p.digest, pos, pass, &src, &mut stats, &mut items)
             .with_context(|| format!("position {}", pos + 1))?;
     }
-    Ok(stats)
+    Ok((stats, items))
 }
 
-pub fn audit_repairs(root: &Path, pass: usize) -> Result<V> {
+fn group(items: impl Iterator<Item = V>) -> Result<BTreeMap<String, Vec<V>>> {
+    let mut groups = BTreeMap::<String, Vec<V>>::new();
+    for item in items {
+        let c = &item["checked"];
+        let key = [
+            c["topic"].as_str().context("topic")?,
+            c["state"].as_str().context("state")?,
+            c["claim"].as_str().context("claim")?,
+        ];
+        groups
+            .entry(sha(serde_json::to_vec(&key)?))
+            .or_default()
+            .push(item);
+    }
+    Ok(groups)
+}
+
+pub fn audit_repairs(root: &Path, pass: usize, save_review: bool) -> Result<V> {
     ensure!((2..=OPERATOR_PASS).contains(&pass), "unknown repair pass");
     let before = queue_snapshot(root)?;
     let (manifest, _) = active(root)?;
@@ -232,6 +264,7 @@ pub fn audit_repairs(root: &Path, pass: usize) -> Result<V> {
         .enumerate()
         .map(|(i, p)| packet(root, p, pass).with_context(|| format!("packet {}", i + 1)))
         .collect::<Result<Vec<_>>>()?;
+    let (packets, items): (Vec<_>, Vec<_>) = packets.into_iter().unzip();
     ensure!(
         before["projection"] == queue_snapshot(root)?["projection"],
         "projection changed"
@@ -242,9 +275,37 @@ pub fn audit_repairs(root: &Path, pass: usize) -> Result<V> {
             *total.entry(k).or_default() += v;
         }
     }
-    Ok(
-        json!({"pass":pass,"projection":before["projection"],"packets":packets,"total":total,"promoted":0}),
-    )
+    let groups = group(items.into_iter().flatten())?;
+    let n = groups.values().map(Vec::len).sum::<usize>();
+    ensure!(
+        n == total
+            .get("individual_candidates")
+            .copied()
+            .unwrap_or_default(),
+        "lost occurrence"
+    );
+    let mut summary = json!({"pass":pass,"projection":before["projection"],"packets":packets,"total":total,"promoted":0,
+        "distinct_topic_state_claim":groups.len(),"repeat_occurrences":n-groups.len()});
+    if save_review {
+        let dir = root.join("held-review");
+        fs::create_dir_all(&dir)?;
+        let mut tmp = NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer(
+            tmp.as_file_mut(),
+            &json!({"format":"held-v1","approved":false,"plan":before["plan"],
+            "pass":pass,"projection":before["projection"],"groups":groups}),
+        )?;
+        tmp.as_file().sync_all()?;
+        let id = sha(fs::read(tmp.path())?);
+        let path = dir.join(format!("{id}.json"));
+        if path.try_exists()? {
+            ensure!(sha(fs::read(&path)?) == id, "modified review file");
+        } else {
+            tmp.persist_noclobber(&path)?;
+        }
+        summary["review_sha256"] = json!(id);
+    }
+    Ok(summary)
 }
 
 #[test]
@@ -256,18 +317,21 @@ fn a_contradictory_section_is_reported_without_approving_or_halting() -> Result<
         &V::Null,
         json!({"items":[{}],"reason":"ambiguous"}),
         &mut stats,
+        &mut Vec::new(),
     )?;
     report(
         &src,
         &V::Null,
         json!({"lines_000001_000112":{"items":[{},{}],"reason":"ambiguous"}}),
         &mut stats,
+        &mut Vec::new(),
     )?;
     report(
         &src,
         &V::Null,
         json!({"items":[],"reason":"empty"}),
         &mut stats,
+        &mut Vec::new(),
     )?;
     assert_eq!(stats["malformed_slots"], 2);
     assert_eq!(stats["malformed_items"], 3);
@@ -289,7 +353,15 @@ fn separate_evidence_does_not_relax_a_held_source() -> Result<()> {
     misplaced["lines"] = json!([2]);
     let reply = json!({"items":[ok,wrong,misplaced],"reason":""});
     let mut stats = Stats::new();
-    report(&src, &req, reply.clone(), &mut stats)?;
+    let mut accepted = Vec::new();
+    report(&src, &req, reply.clone(), &mut stats, &mut accepted)?;
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0]["ordinal"], 1);
+    let mut other = accepted[0].clone();
+    other["checked"]["state"] = json!("proposed");
+    let groups = group(vec![accepted[0].clone(), other, accepted.pop().unwrap()].into_iter())?;
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups.values().map(Vec::len).sum::<usize>(), 3);
     assert_eq!(stats["individual_candidates"], 1);
     assert_eq!(stats["number_not_supported"], 1);
     assert_eq!(stats["invalid_text_or_lines"], 1);

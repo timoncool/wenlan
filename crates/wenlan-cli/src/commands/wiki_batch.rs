@@ -21,10 +21,13 @@ enum Action {
     },
     /// Reconstruct and check every document. No provider access.
     Audit,
-    /// Recheck individual claims in held repairs. No sends, writes or promotions.
+    /// Recheck individual claims in held repairs. No sends or promotions.
     AuditRepairs {
         #[arg(long, default_value_t = 4)]
         pass: usize,
+        /// Save an isolated, unapproved manifest under held-review.
+        #[arg(long)]
+        save_review: bool,
     },
     /// Re-open held originals and report local reason classes without printing data or sending.
     AuditHolds {
@@ -203,7 +206,7 @@ pub async fn run(args: Batch) -> Result<()> {
     let stats = match args.action {
         Action::SyncGithub { repo } => project_batch::sync_github(&root, &repo)?,
         Action::Audit => project_batch::prepare(&root, true).await?,
-        Action::AuditRepairs { pass } => project_batch::audit_repairs(&root, pass)?,
+        Action::AuditRepairs { pass, save_review } => project_batch::audit_repairs(&root, pass, save_review)?,
         Action::AuditHolds { projection } => {
             project_batch::audit_holds(&root, projection.as_deref()).await?
         }

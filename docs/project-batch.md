@@ -522,7 +522,18 @@ Only existing held group-review and review.v3 records are counted.
 Missing delivery, transport refusals and absent reviews are not claims.
 The command checks the immutable packet, numbered input, position, group
 membership, attempt and receipt, then replays individual items against
-the full source slot. It emits counters only. An individually valid item
+the full source slot. By default it emits counters only. An individually valid item
 is a candidate, not an accepted source or proof of semantic correctness.
 Unanchored ranges, unsupported neighbours and rejected edges stay held.
 The command does not alter the verdict, coverage, original files or pages.
+
+Add `--save-review` to retain a private local review manifest in
+`held-review/<sha256>.json`, never in the published knowledge tree.
+It contains source quotations: protect it like the input workspace.
+The key groups identical (topic, state, claim) strings within one pass,
+not semantic duplicates or matches against already published pages.
+Every occurrence retains its own evidence and checked edges, request,
+reply, packet digest, 1-based position and ordinal after section unpacking.
+Multiple origins must not be interpreted as independent corroboration.
+The file is marked unapproved; replaying the same snapshot checks an
+existing file rather than replacing it. It is not an admission receipt.
