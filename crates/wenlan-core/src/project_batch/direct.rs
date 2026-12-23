@@ -609,7 +609,18 @@ pub async fn respond(
         end = stop;
     }
     let source = &parts[first..end];
-    let body = request(&m.project, source)?;
+    let mut body = request(&m.project, source)?;
+    if source.iter().any(|v| {
+        v["kind"] == "test"
+            || v["file"]
+                .as_str()
+                .is_some_and(|s| s.contains(".test.") || s.contains(".spec."))
+    }) {
+        body["instructions"]=json!(format!("{}\nДля каждого раздела тестового файла цель — документация САМИХ ТЕСТОВ. Зафиксируй в observed тестовое окружение, моки, адреса, начальные состояния, фикстуры, действия и их ожидаемый результат, проверки параметров. Даже если раздел посвящён только вспомогательным функциям, его содержимое — отдельное знание о тестах. Не смешивай это с утверждениями о реализации продукта.",body["instructions"].as_str().unwrap()));
+    }
+    if retry {
+        body["instructions"]=json!(format!("{}\nПовторная проверка: учитывай также короткие участки и вспомогательные функции. Перечисли самостоятельные действия во всех подразделах. Не вычисляй числа: сохраняй исходные отдельные шаги таймера, единицы, версии и границы как записано в источнике, не суммируй и не округляй. Все литералы должны быть в указанных lines. Не цитируй один лишь заголовок.",body["instructions"].as_str().unwrap()));
+    }
     preflight(source, &body)?;
     let token_count = plan::tokens(&body.to_string());
     let meta = json!({"packet":ordinal,"digest":p.digest,"source_positions":ids[first..end],"first":first+1,"end":end,
