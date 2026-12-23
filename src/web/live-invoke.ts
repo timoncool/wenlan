@@ -531,14 +531,19 @@ async function listPagesVia(a: any, headers?: Record<string, string>): Promise<u
   // Docs already pages through the library. Don't reload the entire library
   // for each window. Preview drafts and the team gate have separate paging.
   if (isWebBuild() && !isTeamMemberMode() && PREVIEW_AUTHORED_PAGES.size === 0
-      && Number.isSafeInteger(a?.limit) && a.limit > 0 && a.limit <= PAGE_BATCH_SIZE
+      && Number.isSafeInteger(a?.limit) && a.limit > 0 && Number.isSafeInteger((a.offset ?? 0) + a.limit)
       && Number.isSafeInteger(a.offset ?? 0) && (a.offset ?? 0) >= 0) {
-    const wire = await get(
-      `/api/pages${qs({ status, domain, limit: a.limit, offset: a.offset ?? 0 })}`,
-      headers,
-    );
-    const batch = wire?.pages ?? wire;
-    return Array.isArray(batch) ? batch : [];
+    const window = [];
+    while (window.length < a.limit) {
+      const limit = Math.min(PAGE_BATCH_SIZE, a.limit - window.length);
+      const offset = (a.offset ?? 0) + window.length;
+      const wire = await get(`/api/pages${qs({ status, domain, limit, offset })}`, headers);
+      const batch = wire?.pages ?? wire;
+      if (!Array.isArray(batch)) throw new Error("Unexpected page inventory response");
+      window.push(...batch);
+      if (batch.length < limit) break;
+    }
+    return window;
   }
   const remote = await listAllRemotePages(status, domain, headers);
   const local = [...PREVIEW_AUTHORED_PAGES.values()].filter((page) => {

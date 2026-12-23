@@ -16,7 +16,7 @@ import { SpaceDossierHeader } from "./space-detail/SpaceDossierHeader";
 import { RepoWikiButton } from "./space-detail/RepoWikiButton";
 import { SPACE_DETAIL_KEY_COPY, type SpaceDetailCopy } from "./space-detail/copy";
 import {
-  PAGE_FETCH_LIMIT,
+  PAGE_DISPLAY_STEP,
 } from "./space-detail/model";
 import { useUnobstructedContentWidth } from "./useUnobstructedContentWidth";
 import { ShareDialog } from "./sharing/ShareDialog";
@@ -86,10 +86,12 @@ export default function SpaceDetail({
     queryFn: () => getSpace(spaceName),
     refetchInterval: 5_000,
   });
+  const [cursor, setCursor] = useState({ spaceName, offset: 0 });
+  const offset = cursor.spaceName === spaceName ? cursor.offset : 0;
   const pagesQuery = useQuery({
-    queryKey: ["space-pages", spaceName],
-    queryFn: () => listPages("active", spaceName, PAGE_FETCH_LIMIT),
-    refetchInterval: 10_000,
+    queryKey: ["space-pages", spaceName, offset],
+    queryFn: () => listPages("active", spaceName, PAGE_DISPLAY_STEP + 1, offset),
+    refetchInterval: offset === 0 ? 10_000 : false,
   });
   const reportedSpaceIdRef = useRef<string | null>(null);
   const identityFlushRef = useRef<(() => Promise<boolean>) | null>(null);
@@ -163,7 +165,8 @@ export default function SpaceDetail({
   }
 
   const space = spaceQuery.data;
-  const pages = pagesQuery.data ?? [];
+  const pages = (pagesQuery.data ?? []).slice(0, PAGE_DISPLAY_STEP);
+  const hasNext = (pagesQuery.data?.length ?? 0) > PAGE_DISPLAY_STEP;
   const mutationError = renameMutation.isError || deleteMutation.isError || confirmMutation.isError;
   const share = spaceShare(shares.data, space.name);
 
@@ -210,6 +213,25 @@ export default function SpaceDetail({
         onSelectPage={onSelectPage}
         shares={shares.data}
       />
+      {(offset > 0 || hasNext) && (
+        <nav aria-label="Страницы пространства" style={{display: "flex", gap: 16, alignItems: "center"}}>
+          <button type="button" className="page-editor-action" disabled={offset === 0}
+            onClick={() => setCursor({spaceName, offset: offset - PAGE_DISPLAY_STEP})}>← Назад</button>
+          <form onSubmit={event => {
+            event.preventDefault();
+            const index = Number(new FormData(event.currentTarget).get("index"));
+            if (Number.isSafeInteger(index) && index > 0) {
+              setCursor({ spaceName, offset: Math.floor((index - 1) / PAGE_DISPLAY_STEP) * PAGE_DISPLAY_STEP });
+            }
+          }}>
+            <input name="index" aria-label="Номер записи" placeholder="№ записи" type="number" min="1" required style={{width: "9em"}} />
+            <button type="submit" className="page-editor-action">Перейти</button>
+          </form>
+          <span role="status">{pagesQuery.isPending ? copy.loading : pages.length ? [offset + 1, offset + pages.length].join("–") : copy.noPages}</span>
+          <button type="button" className="page-editor-action" disabled={!hasNext}
+            onClick={() => setCursor({spaceName, offset: offset + PAGE_DISPLAY_STEP})}>Дальше →</button>
+        </nav>
+      )}
       {sharing && (
         <ShareDialog
           kind="space"

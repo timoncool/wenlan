@@ -524,7 +524,7 @@ impl MemoryDB {
         &self,
         page_ids: &[String],
     ) -> Result<HashMap<String, Vec<CodeBasisRef>>, WenlanError> {
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         let mut out: HashMap<String, Vec<CodeBasisRef>> = HashMap::new();
         for chunk in page_ids.chunks(400) {
             let placeholders = vec!["?"; chunk.len()].join(",");
@@ -560,7 +560,7 @@ impl MemoryDB {
         &self,
         space: Option<&str>,
     ) -> Result<Vec<CodeBasisRow>, WenlanError> {
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         let sql = format!(
             "{ROW_SELECT} \
              WHERE c.status = 'active' AND COALESCE(c.kind, 'concept') <> 'entity' \

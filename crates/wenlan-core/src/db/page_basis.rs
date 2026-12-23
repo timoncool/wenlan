@@ -1841,7 +1841,7 @@ impl MemoryDB {
         &self,
         page_ids: &[String],
     ) -> Result<HashMap<String, Vec<PageBasisEntry>>, WenlanError> {
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         let mut out: HashMap<String, Vec<PageBasisEntry>> = HashMap::new();
         let select =
             ENTRY_SELECT.replacen(" FROM page_basis b", ", b.page_id FROM page_basis b", 1);

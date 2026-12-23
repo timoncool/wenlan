@@ -882,7 +882,7 @@ impl MemoryDB {
                 ],
             ),
         };
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         let mut rows = conn
             .query(&sql, params)
             .await

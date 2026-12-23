@@ -56857,7 +56857,7 @@ impl MemoryDB {
             entity_row_browse_fence("")
         };
         let entity_id_column = page_entity_id_column("");
-        let conn = self.conn.lock().await;
+        let conn = self.context_read().await;
         let mut rows = conn
             .query(
                 &format!(

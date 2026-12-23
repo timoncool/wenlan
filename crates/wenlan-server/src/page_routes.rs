@@ -190,10 +190,9 @@ pub async fn handle_list_pages(
         )
     };
     let scope =
-        crate::read_scope::effective_read_scope(&db, space.as_deref(), header_space.as_deref())
-            .await?;
+        db.with_project_reader(crate::read_scope::effective_read_scope(&db, space.as_deref(), header_space.as_deref())).await?;
     let private = crate::team_actor::can_read_private_memories(&headers);
-    let pages = list_visible_browse_pages(
+    let pages = db.with_project_reader(list_visible_browse_pages(
         &db,
         &view.grant,
         status,
@@ -202,8 +201,7 @@ pub async fn handle_list_pages(
         &scope,
         private,
         knowledge_only,
-    )
-    .await
+    )).await
     .map_err(|e| ServerError::SearchFailed(e.to_string()))?;
     // Enrich only the final scoped, truth-filtered browse result. Entity shadow
     // pages and drafts are browse records, not Markdown projection claims.
@@ -214,14 +212,13 @@ pub async fn handle_list_pages(
         .collect();
     // A note whose basis needs a look carries those rows; the quiet majority
     // carry none, so the list stays small.
-    let mut basis_by_page = crate::page_basis_routes::non_ok_basis_by_citer(
+    let mut basis_by_page = db.with_project_reader(crate::page_basis_routes::non_ok_basis_by_citer(
         &db,
         &view.grant,
         &scope,
         &page_ids,
         private,
-    )
-    .await?;
+    )).await?;
     if !private {
         let mut locations = member_page_locations(
             &db,
@@ -247,10 +244,10 @@ pub async fn handle_list_pages(
     // The states shown are checked against the files as they read now, so a
     // list read without a Brief first does not call a changed note current.
     if !page_ids.is_empty() {
-        crate::code_basis_routes::recheck_for_list(&db, &scope).await;
+        db.with_project_reader(crate::code_basis_routes::recheck_for_list(&db, &scope)).await;
     }
     let mut code_basis_by_page =
-        crate::code_basis_routes::non_ok_code_basis_by_page(&db, &page_ids).await?;
+        db.with_project_reader(crate::code_basis_routes::non_ok_code_basis_by_page(&db, &page_ids)).await?;
     let mut folders = HashMap::new();
     for page in pages.iter().filter(|page| page.status == "draft") {
         folders.insert(
