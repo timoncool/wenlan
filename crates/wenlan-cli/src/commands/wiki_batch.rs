@@ -55,6 +55,9 @@ enum Action {
     AcceptDirect {
         #[arg(long)]
         through: String,
+        /// A reviewed missing line for an existing held edge. Receipt:claim:line, both one-based.
+        #[arg(long)]
+        cite: Vec<String>,
     },
     /// Inspect or execute ONE synchronous Responses call. Never fills a queue.
     Direct {
@@ -158,7 +161,9 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::Prepare => project_batch::prepare(&root, false).await?,
         Action::Verify => project_batch::verify(&root).await?,
         Action::Review => project_batch::review(&root)?,
-        Action::AcceptDirect { through } => project_batch::accept_direct(&root, &through)?,
+        Action::AcceptDirect { through, cite } => {
+            project_batch::accept_direct(&root, &through, &cite)?
+        }
         Action::Direct {
             packet,
             key_file,
