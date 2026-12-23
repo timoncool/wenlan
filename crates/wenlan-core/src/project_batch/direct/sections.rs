@@ -22,9 +22,15 @@ pub(super) fn ranges(text: &str) -> Vec<(usize, usize)> {
     out
 }
 fn key((a, b): (usize, usize)) -> String {
-    format!("lines_{a}_{b}")
+    format!("lines_{a:06}_{b:06}")
 }
 pub(super) fn schema(txt: &str) -> V {
+    schema_impl(txt, false)
+}
+pub(super) fn matches_schema(s: &V, txt: &str) -> bool {
+    *s == schema(txt) || *s == schema_impl(txt, true)
+}
+fn schema_impl(txt: &str, legacy: bool) -> V {
     let r = ranges(txt);
     let reference = json!({"$ref":"#/$defs/result"});
     if r.len() == 1 {
@@ -32,7 +38,12 @@ pub(super) fn schema(txt: &str) -> V {
     }
     let mut fields = json!({});
     for bounds in r {
-        fields[key(bounds)] = reference.clone();
+        let tag = if legacy {
+            format!("lines_{}_{}", bounds.0, bounds.1)
+        } else {
+            key(bounds)
+        };
+        fields[tag] = reference.clone();
     }
     object(fields)
 }
@@ -51,7 +62,8 @@ pub(super) fn unpack(src: &[V], raw: &mut V) -> Result<Vec<V>> {
         );
         let mut items = Vec::new();
         for &(start, end) in &r {
-            let section = &a[key((start, end))];
+            let old = format!("lines_{start}_{end}");
+            let section = a.get(key((start, end))).unwrap_or(&a[old]);
             let group = section["items"].as_array().context("missing section")?;
             let reason = section["reason"].as_str().context("section reason")?.trim();
             ensure!(

@@ -146,7 +146,10 @@ impl Pages {
             } else {
                 None
             };
-            let graph = json!({"version":1,"edges":edges.cloned().unwrap_or_default()});
+            let mut graph = json!({"version":1,"edges":edges.cloned().unwrap_or_default()});
+            if edges.is_some_and(|e| !e.is_empty()) {
+                graph["vocabulary"] = json!("software-v1");
+            }
             let mut text = format!(
                 "---\ntitle: {}\ntype: {kind}\ntags: [{}]\nwenlan_batch: {graph}\n---\n\n# {}\n",
                 json!(plain(name)),
@@ -272,7 +275,7 @@ async fn real_rust_calls_reach_the_native_directed_graph_without_a_model() -> Re
     let citation = &text[text.find("fn keep_lines").unwrap()..text.find(".into_values()").unwrap()];
     let src = json!([{"role":"source","revision":"current","text":text}]);
     let v = json!({"items":[{"topic":"tokf","state":"implemented","claim":"keep_lines использует collect_sections",
-        "evidence":[{"part":1,"quote":citation}],"edges":[{"from":"keep_lines","relation":"uses","to":"collect_sections"}]}],"skipped":[]});
+        "evidence":[{"part":1,"quote":citation}],"edges":[{"from":"keep_lines","relation":"calls","to":"collect_sections"}]}],"skipped":[]});
     let e = Entry {
         hash: sha(text),
         bytes: text.len(),

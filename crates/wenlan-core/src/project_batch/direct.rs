@@ -41,8 +41,11 @@ fn request(project: &str, src: &[V]) -> Result<V> {
     fields.as_object_mut().unwrap().remove("claim");
     fields["claim_ru"] = json!({"type":"string","pattern":"[А-Яа-яЁё]"});
     fields["lines"] = list(json!({"type":"integer"}));
+    fields["edges"]["items"]["properties"]["relation"] =
+        json!({"type":"string","enum":graph::SOFTWARE});
     let guidance = "Перед ответом проверь КАЖДОЕ ребро. В lines укажи и объявление функции-владельца, и строку вызова. Для документа включай строку, где буквально дано название продукта. Если объявления, имени или цели нет в ЭТОМ фрагменте, не подставляй их по памяти и не переводи узлы; сохрани сам факт без недоказанного ребра. Сохраняй включительность границ, единицы и запись чисел оригинала. Не пиши ни номер версии, ни имя компонента, если их не подтверждают строки.";
     let guidance=format!("{guidance} Если ключ pNNNN содержит в схеме подразделы lines_A_B, извлекай для КАЖДОГО все самостоятельные правила, действия, настройки и условия этого диапазона строк A–B, включительно. Номера строк сквозные внутри pNNNN. Определения из остальных строк того же pNNNN можно и нужно цитировать дополнительно. Не дублируй уже описанное; сохраняй все новые детали. Каждое утверждение снабди lines из своего диапазона. Для пустого диапазона обязательно объясни отсутствие сведений.");
+    let guidance=format!("{guidance} Если точного отношения нет в готовом словаре, не выдумывай замену. Дай факт без ребра. Просматривай ВСЕ строки, включая краткие эффекты, настройки, команды и обработчики; каждый самостоятельный блок кода должен получить описание, а не только самые большие блоки.");
     let mut schema = object(keys);
     schema["$defs"] = json!({"result": object(json!({"items":list(object(fields)), "reason":{"type":"string"}}))});
     Ok(
@@ -67,8 +70,10 @@ fn preflight(src: &[V], body: &V) -> Result<()> {
                 && a["start"] == v["start"]
                 && a["part"] == i + 1
                 && (s["properties"][&k]["$ref"] == "#/$defs/result"
-                    || s["properties"][&k]
-                        == sections::schema(v["text"].as_str().context("text")?))
+                    || sections::matches_schema(
+                        &s["properties"][&k],
+                        v["text"].as_str().context("text")?
+                    ))
                 && s["required"].as_array().unwrap().contains(&json!(k)),
             "unbound source"
         );

@@ -14,6 +14,175 @@ use wenlan_types::{
     WriteSpaceTarget,
 };
 const EXACT: &str = "wenlan-catalog-exact";
+// Controlled software vocabulary. Never promote arbitrary provider strings.
+// This exact list also bounds future direct structured outputs.
+pub(super) const SOFTWARE: &[&str] = &[
+    "uses",
+    "depends_on",
+    "part_of",
+    "created",
+    "replaced_by",
+    "blocked_by",
+    "contradicts",
+    "discussed_in",
+    "calls",
+    "integrates",
+    "supports",
+    "implements",
+    "provides",
+    "offers",
+    "requires",
+    "runs",
+    "trains",
+    "loads",
+    "reads",
+    "writes",
+    "updates",
+    "saves",
+    "stores",
+    "checks",
+    "tests",
+    "validates",
+    "invalidates",
+    "produces",
+    "generates",
+    "consumes",
+    "accepts",
+    "returns",
+    "sends",
+    "receives",
+    "downloads",
+    "uploads",
+    "imports",
+    "exports",
+    "converts",
+    "filters",
+    "maps",
+    "routes",
+    "dispatches",
+    "applies",
+    "subscribes_to",
+    "posts_to",
+    "registers",
+    "records",
+    "notifies",
+    "emits",
+    "listens_to",
+    "triggers",
+    "handles",
+    "opens",
+    "displays",
+    "renders",
+    "plays",
+    "moves",
+    "starts",
+    "stops",
+    "refreshes",
+    "enables",
+    "disables",
+    "configures",
+    "is_finetuned_version_of",
+    "determines",
+    "emphasizes",
+    "explores",
+    "selects",
+    "falls_back_to",
+    "builds",
+    "installs",
+    "exposes",
+    "wraps",
+    "connects_to",
+    "controls",
+    "sets",
+    "resets",
+    "checks_for",
+    "contains",
+    "includes",
+    "defines",
+    "initializes",
+    "creates",
+    "modifies",
+    "schedules",
+    "cancels",
+    "fixes",
+    "affects",
+    "removes",
+    "adds",
+    "changes",
+    "reports",
+    "documents",
+    "recommends",
+    "prohibits",
+];
+
+async fn predicate(db: &MemoryDB, name: &str) -> Result<String> {
+    if let Some(existing) = db.resolve_relation_type(name).await? {
+        return Ok(existing);
+    }
+    let value = name.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    ensure!(
+        SOFTWARE.contains(&value.as_str()),
+        "unreviewed project predicate"
+    );
+    // Existing aliases always win. Replay also tolerates another import
+    // having registered the same reviewed term in the meantime.
+    if let Some(existing) = db.resolve_relation_type(&value).await? {
+        return Ok(existing);
+    }
+    if let Err(e) = db
+        .promote_vocabulary_canonical("relation", &value, Some("software"))
+        .await
+    {
+        if db.resolve_relation_type(&value).await?.is_none() {
+            return Err(e.into());
+        }
+    }
+    db.resolve_relation_type(&value)
+        .await?
+        .context("missing software vocabulary entry")
+}
+
+// Model project-relative scripts and HTTP routes as resources, not bare
+// filesystem paths. Retain the path verbatim in the citation and page link.
+// Do not admit traversal, local/absolute filesystem paths, URLs, or secrets.
+fn resource<'a>(name: &'a str, relation: &str, is_target: bool) -> std::borrow::Cow<'a, str> {
+    static SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:\.github/)?scripts/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:py|sh|ps1|js|ts|mjs|cjs|cmd|bat)$").unwrap()
+    });
+    static ROUTE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^/(?:v[0-9]+|setup|api)(?:/[a-zA-Z0-9_-]+)+$").unwrap());
+    if SCRIPT.is_match(name) {
+        return format!("Project script {name}").into();
+    }
+    if is_target && relation == "posts_to" && ROUTE.is_match(name) {
+        return format!("HTTP POST {name}").into();
+    }
+    name.into()
+}
+#[test]
+fn resource_identity_is_lossless_and_restricted() {
+    assert_eq!(
+        resource("scripts/check.py", "checks", false),
+        "Project script scripts/check.py"
+    );
+    assert_eq!(
+        resource("/api/create", "posts_to", true),
+        "HTTP POST /api/create"
+    );
+    for x in [
+        "scripts/../credentials.py",
+        "/home/me/.env",
+        "/api/foo?q=secret",
+        "C:/scripts/test.py",
+        "/api/../file",
+    ] {
+        assert_eq!(resource(x, "posts_to", true), x);
+    }
+    assert_eq!(
+        SOFTWARE.iter().collect::<HashSet<_>>().len(),
+        SOFTWARE.len()
+    );
+}
 
 // A tag alone in an arbitrary Markdown file is not a receipt. Pages::write
 // atomically publishes the map after validating the entire OKF directory.
@@ -115,15 +284,9 @@ async fn insert(
             )),
         "edge not in cited line"
     );
-    static TYPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_]*$").unwrap());
-    let value = relation.trim().to_lowercase().replace(['-', ' '], "_");
-    let rt = match db.resolve_relation_type(relation).await? {
-        Some(rt) => rt,
-        None if TYPE.is_match(&value) => value,
-        None => anyhow::bail!("unmapped relationship type"),
-    };
-    let left = entity(db, space, a, ids).await?;
-    let right = entity(db, space, b, ids).await?;
+    let rt = predicate(db, relation).await?;
+    let left = entity(db, space, &resource(a, &rt, false), ids).await?;
+    let right = entity(db, space, &resource(b, &rt, true), ids).await?;
     ensure!(left != right, "alias collision");
     post_write::create_relation(
         db,
