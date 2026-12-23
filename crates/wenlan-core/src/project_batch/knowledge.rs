@@ -421,6 +421,24 @@ async fn real_rust_calls_reach_the_native_directed_graph_without_a_model() -> Re
             .is_err()
     );
     assert!(!db.embedder_ready());
+    drop(db);
+    let reopened = temp_env::async_with_vars([("WENLAN_BATCH_ONLY", Some("1"))], async {
+        MemoryDB::new_with_embedding_recovery(
+            &root.join("db"),
+            std::sync::Arc::new(crate::NoopEmitter),
+            MemoryEmbeddingRecovery::Deferred,
+        )
+        .await
+    })
+    .await?;
+    assert!(!reopened.embedder_ready());
+    assert_eq!(
+        reopened
+            .list_relations_between(&subject.id, &object.id)
+            .await?
+            .len(),
+        1
+    );
     Ok(())
 }
 pub fn materialize(root: &Path) -> Result<V> {

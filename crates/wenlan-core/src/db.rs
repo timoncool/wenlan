@@ -11538,7 +11538,13 @@ impl MemoryDB {
                 count as usize
             };
 
-            if entity_null_count > 0 {
+            // The local project-import daemon deliberately never loads an
+            // embedder. Its graph nodes keep NULL vectors between restarts;
+            // these are not an interrupted embedding job. AtOpen still
+            // performs normal crash recovery with a loaded embedder.
+            let model_free = !self.embedder_ready()
+                && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1");
+            if entity_null_count > 0 && !model_free {
                 log::warn!(
                     "[memory_db] found {} entities with NULL embeddings, re-embedding...",
                     entity_null_count
