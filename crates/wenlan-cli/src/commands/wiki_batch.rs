@@ -221,9 +221,10 @@ pub async fn run(args: Batch) -> Result<()> {
                     "use the dedicated model-free server"
                 );
                 let writer = project_batch::ProjectWriter::open(&root, packet)?;
-                let initial = sync_snapshot(&root, space, writer.stats()).await?;
-                eprintln!("{}", serde_json::json!({"initial":initial}));
-                let (tx, rx) = tokio::sync::mpsc::channel(width);
+                // A validated result can occupy at most one slot per source.
+                // Bound memory by this packet, not by the HTTP window: slow OKF
+                // persistence must not stop the network when all slots are busy.
+                let (tx, rx) = tokio::sync::mpsc::channel(writer.source_count().max(1));
                 let flow =
                     project_batch::StreamWindow::new(writer.digest(), planned, tx, repair_reviewed);
                 let (api, local) = tokio::join!(
@@ -370,6 +371,8 @@ async fn publish_ready(
     mut writer: project_batch::ProjectWriter,
     mut rx: tokio::sync::mpsc::Receiver<project_batch::Verified>,
 ) -> Result<serde_json::Value> {
+    let initial = sync_snapshot(root, space, writer.stats()).await?;
+    eprintln!("{}", serde_json::json!({"initial":initial}));
     while let Some(first) = rx.recv().await {
         let now = std::time::Instant::now();
         let mut batch = vec![first];

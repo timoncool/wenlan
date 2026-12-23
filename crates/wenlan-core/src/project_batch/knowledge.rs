@@ -485,6 +485,9 @@ impl ProjectWriter {
     pub fn digest(&self) -> String {
         self.digest.clone()
     }
+    pub fn source_count(&self) -> usize {
+        self.src.len()
+    }
     pub fn publish(&mut self, updates: Vec<Verified>) -> Result<V> {
         let _guard = writer_lock(&self.root)?;
         ensure!(

@@ -112,9 +112,36 @@ fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Option<
         }
         return Ok(None);
     }
-    let checked = evaluate(source, &parsed)?;
     let legacy = lane.join("review");
     let review = lane.join("review.v3");
+    // A model-side formatting error is not a transport or disk failure.
+    // Never downgrade a changed previously verified result to a hold.
+    let bad = lane.join("format-hold");
+    let checked = match evaluate(source, &parsed) {
+        Ok(value) => {
+            ensure!(!bad.try_exists()?, "previous format verdict changed");
+            value
+        }
+        Err(e) => {
+            ensure!(
+                !legacy.try_exists()?
+                    && !lane.join("review.v2").try_exists()?
+                    && !review.try_exists()?,
+                "previously reviewed stream record no longer decodes"
+            );
+            let hold = json!({"work_id":id,"status":"held","reply":receipt["reply"],"reason":e.to_string()});
+            if bad.try_exists()? {
+                ensure!(read::<V>(&bad)? == hold, "format hold changed");
+            } else {
+                save(&bad, &hold)?;
+            }
+            eprintln!(
+                "{}",
+                json!({"format_hold":true,"first":first+1,"end":end,"work_id":id})
+            );
+            return Ok(None);
+        }
+    };
     let valid = (|| -> Result<V> {
         pipeline::screen(&checked, &r)?;
         let answer = supported(&checked, source)?;
@@ -167,6 +194,7 @@ pub(in crate::project_batch) fn replay(
             if !path.join("receipt").try_exists()? {
                 ensure!(
                     !path.join("incomplete").try_exists()?
+                        && !path.join("format-hold").try_exists()?
                         && !path.join("review").try_exists()?
                         && !path.join("review.v2").try_exists()?
                         && !path.join("review.v3").try_exists()?,
@@ -267,6 +295,7 @@ pub(super) async fn pump(
             Ok(true) => accepted += 1,
             Ok(false) => held += 1,
             Err(e) => {
+                eprintln!("stream stopped; draining in-flight requests: {e}");
                 failure.get_or_insert(e);
             }
         }
