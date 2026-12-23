@@ -152,6 +152,31 @@ fn unicode_reference_requires_identical_escape() {
     }
 }
 
+fn grouped_integers(text: &str) -> String {
+    static GROUP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b[1-9][0-9]{0,2}(?:[_ \x{00a0}\x{202f}][0-9]{3})+\b").unwrap()
+    });
+    GROUP
+        .replace_all(text, |found: &regex::Captures<'_>| {
+            found[0]
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect::<String>()
+        })
+        .into_owned()
+}
+
+#[test]
+fn exact_thousands_grouping_is_not_a_substring() {
+    assert_eq!(grouped_integers("1 000 мс"), "1000 мс");
+    assert_eq!(grouped_integers("set(1_000)"), "set(1000)");
+    assert_eq!(grouped_integers("1\u{202f}000\u{00a0}000"), "1000000");
+    assert_eq!(
+        grouped_integers("max_1_000 / 000 / 1_00"),
+        "max_1_000 / 000 / 1_00"
+    );
+}
+
 fn separate_units(text: &str) -> String {
     // "12개월", "95か国": the Unicode word boundary does not separate
     // East Asian counters from decimal literals. Never split identifiers.
@@ -246,8 +271,11 @@ pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
     }
     let proof = quotes.join("\n").to_lowercase();
     static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d+(?:[.,]\d+)*\b").unwrap());
-    let normalized = separate_units(&unicode_scalars(&clocks(claim, &proof), &proof));
-    let numeric_proof = separate_units(&proof);
+    let normalized = grouped_integers(&separate_units(&unicode_scalars(
+        &clocks(claim, &proof),
+        &proof,
+    )));
+    let numeric_proof = grouped_integers(&separate_units(&proof));
     for n in NUM.find_iter(&normalized) {
         ensure!(
             NUM.find_iter(&numeric_proof)
