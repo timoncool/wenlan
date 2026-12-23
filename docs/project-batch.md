@@ -1,5 +1,48 @@
 # Project extraction in Wenlan
 
+## Regular Responses: live import
+
+`wenlan repo responses` uses the same Rust project planner, source ledger,
+evidence checker, OKF writer and daemon as the project commands below. During
+the migration from ordered direct work, `--through` pins the last reviewed
+legacy receipt. It is **not** a watermark for the live window. Example:
+
+```text
+wenlan repo responses --workspace <private-folder> run-direct --packet <ordinal> --fresh-wave --through <legacy-receipt> --parallel 16 --requests 32 --target-space <Space> --key-file <private-file>
+```
+
+This is a paid operation on **new** material. Do not use it to replay an
+existing run. The local daemon and CLI must both be in dedicated project
+mode (`WENLAN_BATCH_ONLY=1`, an offline enrichment setting, not an API
+transport selector). The CLI runs an initial local sync before any POST.
+All charges are from the regular Responses endpoint. For offline recovery,
+use **apply --target-space <Space>** without a key.
+
+* Immutable unit: packet digest, source interval and request body hash. A
+  stable work ID identifies this unit; per-attempt and provider IDs identify
+  transport. A changed prompt does not free an already reserved interval.
+  The input, attempt, raw reply, receipt and review live in the private
+  workspace under direct/waves/<digest>/<first>/, not in Git. An ambiguous
+  attempt stays reserved; do not infer a free retry from a missing response.
+* Independent futures share one HTTP client. A free slot admits the next
+  prepared input without waiting for a straggler. A transport or sink error
+  stops refilling but drains outstanding requests. An evidence failure
+  holds the response without blocking valid neighbors. A held interval is
+  not completion. The legacy cursor is not a count of streamed results.
+* Checks reconstruct the exact source and line ranges, validate the response,
+  coverage, citations, numbers, provenance, and supported relations.
+  Only validated results cross the bounded channel. The single OKF writer
+  merges waiting updates without a timer, accumulates shared topics, and
+  updates changed pages. The daemon owns the native graph and search index.
+  The receipt alone is not proof that a page was imported or searchable.
+* On restart, replay private receipts against the verified inputs. At the
+  end, compare all page hashes and counters with a full reconstruction.
+  The comparison includes held gaps; equality does not certify semantic
+  completeness. Review the separate graph and agent retrieval results.
+
+The legacy Batch transport below is separate. Never schedule a Batch for
+material that already belongs to a regular stream.
+
 `wenlan repo batch --workspace <private-folder> <action>` is part of the
 Wenlan CLI and core. The private workspace is not a repository, a source
 folder or the daemon data directory. Its ledgers, requests, provider

@@ -96,7 +96,8 @@ fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Option<
     preflight(source, &r["body"])?;
     let parsed: V = serde_json::from_slice(&raw)?;
     let checked = evaluate(source, &parsed)?;
-    let review = lane.join("review");
+    let legacy = lane.join("review");
+    let review = lane.join("review.v2");
     let valid = (|| -> Result<V> {
         pipeline::screen(&checked, &r)?;
         let answer = supported(&checked, source)?;
@@ -113,6 +114,15 @@ fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Option<
             json!({"work_id":id,"status":"held","reply":receipt["reply"],"reason":e.to_string(),"issues":checked["report"]["issues"],"gaps":checked["report"]["gaps"],"invalid":checked["invalid"]})
         }
     };
+    if legacy.try_exists()? {
+        let prior: V = read(&legacy)?;
+        ensure!(
+            prior["work_id"] == id
+                && prior["reply"] == receipt["reply"]
+                && (prior["status"] == "held" || prior == verdict),
+            "previously accepted stream record changed"
+        );
+    }
     if review.try_exists()? {
         ensure!(
             read::<V>(&review)? == verdict,
@@ -136,7 +146,7 @@ pub(in crate::project_batch) fn replay(
         .map(|(first, path)| -> Result<Option<V>> {
             if !path.join("receipt").try_exists()? {
                 ensure!(
-                    !path.join("review").try_exists()?,
+                    !path.join("review").try_exists()? && !path.join("review.v2").try_exists()?,
                     "missing reviewed receipt"
                 );
                 return Ok(None);

@@ -248,6 +248,27 @@ fn translated_years_require_exact_number_and_unit() {
         );
     }
 }
+// Treat only the complete spelling of a cited technical name as an alias.
+// Never turn a name in code into proof of a free-standing number.
+fn cited_name(claim: &str, proof: &str) -> String {
+    static SHA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bsha[- ]256\b").unwrap());
+    if proof
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|s| s.eq_ignore_ascii_case("sha256"))
+    {
+        return SHA.replace_all(claim, "SHA256").into_owned();
+    }
+    claim.to_owned()
+}
+#[test]
+fn full_cited_name_is_not_evidence_of_a_quantity() {
+    for proof in ["sha256", "sha256_file", "check_sha256"] {
+        assert_eq!(cited_name("SHA-256 и 256", proof), "SHA256 и 256");
+    }
+    for proof in ["sha2", "sha256x", "xsha256", "256"] {
+        assert_eq!(cited_name("SHA-256", proof), "SHA-256");
+    }
+}
 pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
     let mut cited = vec![];
     let claim = string(item, "claim")?;
@@ -272,7 +293,7 @@ pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
     let proof = quotes.join("\n").to_lowercase();
     static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d+(?:[.,]\d+)*\b").unwrap());
     let normalized = grouped_integers(&separate_units(&unicode_scalars(
-        &clocks(claim, &proof),
+        &clocks(&cited_name(claim, &proof), &proof),
         &proof,
     )));
     let numeric_proof = grouped_integers(&separate_units(&proof));
