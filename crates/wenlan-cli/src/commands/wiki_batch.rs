@@ -51,6 +51,11 @@ enum Action {
     Verify,
     /// Account for every returned claim, relation and fragment, locally. Does not authorize new charges.
     Review,
+    /// Revalidate a reviewed direct chain offline. Keeps rejected edges outside the graph.
+    AcceptDirect {
+        #[arg(long)]
+        through: String,
+    },
     /// Inspect or execute ONE synchronous Responses call. Never fills a queue.
     Direct {
         #[arg(long)]
@@ -150,6 +155,7 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::Prepare => project_batch::prepare(&root, false).await?,
         Action::Verify => project_batch::verify(&root).await?,
         Action::Review => project_batch::review(&root)?,
+        Action::AcceptDirect { through } => project_batch::accept_direct(&root, &through)?,
         Action::Direct {
             packet,
             key_file,

@@ -42,7 +42,7 @@ fn request(project: &str, src: &[V]) -> Result<V> {
     let mut schema = object(keys);
     schema["$defs"] = json!({"result": object(json!({"items":list(object(fields)), "reason":{"type":"string"}}))});
     Ok(
-        json!({"model":contract::MODEL,"store":false,"instructions":format!("{PROMPT}\nПроект: {project}\n{LANGUAGE}"),
+        json!({"model":contract::MODEL,"store":false,"instructions":format!("{PROMPT}\nПроект: {project}\n{LANGUAGE}\nВыделяй явные связи функций, компонентов, движков. Бери from и to КОПИРОВАНИЕМ точных идентификаторов из выбранных строк. Не вычисляй пути из шаблонов, не переводи названия узлов. Каждая связь должна выражать реальное действие, а не просто совместное упоминание. В lines включай определения переменных, подтверждающие утверждение."),
         "reasoning":{"effort":"none"},"input":inputs.to_string(),
         "text":{"format":{"type":"json_schema","name":"source_knowledge","strict":true,"schema":schema}}}),
     )
@@ -161,6 +161,183 @@ fn evaluate(src: &[V], raw: &V) -> Result<V> {
     )
 }
 
+// Only citation-supported candidates. Keep every rejected edge in the
+// original result + report, never auto-repair endpoints from similarity.
+fn supported(check: &V) -> Result<V> {
+    let report = &check["report"];
+    ensure!(
+        check["invalid"] == json!([]) && report["gaps"] == json!([]),
+        "source or line gaps require review"
+    );
+    let errors = report["issues"].as_array().context("issues")?;
+    ensure!(
+        errors
+            .iter()
+            .all(|v| v["edge"].is_u64() && v["reason"] == "unsubstantiated graph edge"),
+        "rejected claims require repair"
+    );
+    let facts = report["facts"].as_array().context("checked claims")?;
+    ensure!(
+        !facts.is_empty()
+            && facts.len()
+                == check["knowledge"]["items"]
+                    .as_array()
+                    .context("items")?
+                    .len(),
+        "incomplete claim review"
+    );
+    let mut accepted = vec![];
+    for fact in facts {
+        let c = &fact["candidate"];
+        ensure!(
+            c["claim"].as_str().is_some_and(russian) && fact["corrections"] == json!([]),
+            "wrong language or attribution"
+        );
+        accepted.push(c);
+    }
+    Ok(json!({"items":accepted,"skipped":[]}))
+}
+fn hash_id(x: &V) -> Result<&str> {
+    x.as_str()
+        .filter(|s| s.len() == 64 && s.bytes().all(|x| x.is_ascii_hexdigit()))
+        .context("invalid direct receipt id")
+}
+/// Accept only a chain that has been inspected through the explicit tip.
+/// Verify responses again independently of the cursor and each saved summary.
+pub fn accept_direct(root: &Path, tip: &str) -> Result<V> {
+    let dir = root.join("direct");
+    let _guard = lock(&dir)?;
+    let cursor: V = read(&dir.join("cursor.json"))?;
+    ensure!(
+        cursor["last"] == tip && !dir.join("pending.json").exists(),
+        "inspect the latest reply first"
+    );
+    let (m, _) = active(root)?;
+    let plan = sha(fs::read(root.join("plan.json"))?);
+    ensure!(plan == cursor["plan"], "direct plan mismatch");
+    let mut last = V::Null;
+    let mut records = vec![];
+    let mut reserved = BTreeMap::new();
+    let mut totals = [0u64; 3];
+    for receipt in cursor["history"].as_array().context("direct history")? {
+        let id = hash_id(&receipt["id"])?;
+        let bytes = fs::read(dir.join(format!("{id}.checked")))?;
+        ensure!(sha(&bytes) == receipt["receipt"], "changed direct receipt");
+        let old: V = serde_json::from_slice(&bytes)?;
+        let meta = &old["metadata"];
+        ensure!(
+            id == sha(meta.to_string()) && meta["after"] == last,
+            "receipt out of order"
+        );
+        if let Some(replaces) = meta["replaces"].as_str() {
+            let prev: V = records.pop().context("missing prior interval")?;
+            ensure!(
+                last == replaces
+                    && prev["metadata"]["digest"] == meta["digest"]
+                    && prev["metadata"]["source_positions"] == meta["source_positions"]
+                    && prev["metadata"]["first"] == meta["first"]
+                    && prev["metadata"]["end"] == meta["end"],
+                "replacement changed range"
+            );
+        }
+        let raw = fs::read(dir.join(format!("{id}.response")))?;
+        ensure!(
+            sha(&raw) == old["response_sha"],
+            "changed provider response"
+        );
+        let response: V = serde_json::from_slice(&raw)?;
+        let u = &response["usage"];
+        totals[0] += u["input_tokens"].as_u64().context("input usage")?;
+        totals[1] += u["output_tokens"].as_u64().context("output usage")?;
+        totals[2] += u["input_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .context("cache usage")?;
+        records.push(json!({"id":id,"receipt":receipt["receipt"],"metadata":meta}));
+        last = json!(id);
+    }
+    ensure!(last == tip, "tip mismatch");
+    let mut accepted = vec![];
+    let mut claims = 0;
+    let mut held = 0;
+    let mut parts = 0;
+    for record in records {
+        let id = hash_id(&record["id"])?;
+        let meta = &record["metadata"];
+        let digest = hash_id(&meta["digest"])?;
+        let packet = m
+            .packets
+            .iter()
+            .find(|p| p.digest == digest)
+            .context("unknown source packet")?;
+        if !reserved.contains_key(digest) {
+            let mut sources = vec![];
+            provider::visit_inputs(root, packet, |_, rows| {
+                sources.extend(rows);
+                Ok(())
+            })?;
+            reserved.insert(digest.to_owned(), (0usize, sources));
+        }
+        let (first, sources) = reserved.get_mut(digest).unwrap();
+        let end = meta["end"].as_u64().context("interval")? as usize;
+        ensure!(
+            meta["first"] == *first + 1 && end > *first && end <= sources.len(),
+            "overlapping or missing input"
+        );
+        let source = &sources[*first..end];
+        let prepared: V = read(&dir.join(format!("{id}.request")))?;
+        ensure!(
+            prepared["metadata"] == *meta && meta["body_sha"] == sha(prepared["body"].to_string()),
+            "corrupt request"
+        );
+        preflight(source, &prepared["body"])?;
+        let old: V = read(&dir.join(format!("{id}.checked")))?;
+        let raw: V = read(&dir.join(format!("{id}.response")))?;
+        ensure!(
+            old["response_sha"] == sha(fs::read(dir.join(format!("{id}.response")))?),
+            "changed provider response"
+        );
+        let new = evaluate(source, &raw)?;
+        let answer = supported(&new)?;
+        contract::validate(source, &answer)?;
+        ensure!(new["knowledge"] == old["knowledge"], "replay differs");
+        let rejected = new["report"]["issues"].as_array().unwrap();
+        held += rejected.len();
+        parts += source.len();
+        claims += answer["items"].as_array().unwrap().len();
+        accepted.push(json!({"digest":digest,"id":id,"start":*first,"end":end,"knowledge":answer,"held_edges":rejected}));
+        *first = end;
+    }
+    let summary = json!({"plan":plan,"through":tip,"claims":claims,"parts":parts,"held_edges":held,"requests_including_retries":cursor["history"].as_array().unwrap().len(),"all_input_tokens":totals[0],"all_output_tokens":totals[1],"all_cached_tokens":totals[2]});
+    let payload = json!({"summary":summary,"accepted":accepted});
+    let digest = sha(payload.to_string());
+    save(&dir.join(format!("{digest}.accepted")), &payload)?;
+    save(
+        &dir.join("accepted.json"),
+        &json!({"digest":digest,"summary":summary}),
+    )?;
+    Ok(summary)
+}
+pub(super) fn accepted(root: &Path) -> Result<Vec<V>> {
+    let dir = root.join("direct");
+    let index = dir.join("accepted.json");
+    if !index.exists() {
+        return Ok(vec![]);
+    }
+    let head: V = read(&index)?;
+    let id = hash_id(&head["digest"])?;
+    let raw = fs::read(dir.join(format!("{id}.accepted")))?;
+    ensure!(
+        sha(&raw) == id && head["summary"]["plan"] == sha(fs::read(root.join("plan.json"))?),
+        "changed direct acceptance"
+    );
+    let mut data: V = serde_json::from_slice(&raw)?;
+    ensure!(
+        data["summary"] == head["summary"],
+        "different direct generation"
+    );
+    Ok(serde_json::from_value(data["accepted"].take())?)
+}
+
 pub async fn respond(
     root: &Path,
     ordinal: usize,
@@ -248,14 +425,21 @@ pub async fn respond(
                 .and_then(|n| n.checked_sub(1))
                 .context("bad previous start")? as usize;
         } else {
+            let head: V =
+                read(&dir.join("accepted.json")).context("run accept-direct after inspection")?;
             ensure!(
-                prior["summary"]["clean"] == true
-                    && prior["knowledge"]["items"]
-                        .as_array()
-                        .is_some_and(|items| items
-                            .iter()
-                            .all(|item| item["claim"].as_str().is_some_and(russian))),
-                "unresolved findings; repair before continuing"
+                head["summary"]["through"] == h,
+                "inspect and accept the last response first"
+            );
+            // accept_direct re-evaluates the immutable result under the
+            // current validator. Old reports remain unchanged for auditing.
+            ensure!(head["summary"]["plan"] == plan, "stale plan");
+            let file = hash_id(&head["digest"])?;
+            let data = fs::read(dir.join(format!("{file}.accepted")))?;
+            ensure!(
+                sha(&data) == file
+                    && serde_json::from_slice::<V>(&data)?["summary"] == head["summary"],
+                "changed inspection record"
             );
         }
     } else {

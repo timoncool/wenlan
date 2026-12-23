@@ -78,6 +78,44 @@ fn graph_nodes_are_not_substrings() {
     assert!(names("call foo::bar(x)", "bar"));
     assert!(names("код (ggml.cpp)", "ggml.cpp"));
 }
+// A simple daily workflow schedule has a precise HH:MM representation.
+// Only mask a complete matched clock in the claim; unrelated numeric literals
+// (including versions) must still match the original evidence verbatim.
+fn clocks(claim: &str, proof: &str) -> String {
+    if !claim.contains(':') || !proof.contains("cron:") {
+        return claim.to_owned();
+    }
+    static DAILY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)^\s*-?\s*cron:\s*["']?([0-9]{1,2})\s+([0-9]{1,2})\s+\*\s+\*\s+\*["']?\s*(?:#[^\n]*)?$"#).unwrap()
+    });
+    static CLOCK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b([0-9]{1,2}):([0-9]{2})\b").unwrap());
+    let daily = DAILY
+        .captures_iter(proof)
+        .filter_map(|c| {
+            let m = c[1].parse::<u8>().ok()?;
+            let h = c[2].parse::<u8>().ok()?;
+            (h < 24 && m < 60).then_some((h, m))
+        })
+        .collect::<Vec<_>>();
+    CLOCK
+        .replace_all(claim, |c: &regex::Captures<'_>| {
+            if daily.contains(&(c[1].parse::<u8>().unwrap(), c[2].parse::<u8>().unwrap())) {
+                "[time]".to_owned()
+            } else {
+                c[0].to_owned()
+            }
+        })
+        .into_owned()
+}
+#[test]
+fn literal_daily_cron_is_an_exact_source_not_a_numeric_guess() {
+    let proof = "  - cron: \"17 3 * * *\" # once a day";
+    assert_eq!(clocks("в 03:17, 03", proof), "в [time], 03");
+    assert_eq!(clocks("03:18", proof), "03:18");
+    assert_eq!(clocks("03:17", "cron: 17 3 * * 2"), "03:17");
+    assert_eq!(clocks("03:17", "version: 17 3 * * *"), "03:17");
+}
 pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
     let mut cited = vec![];
     let claim = string(item, "claim")?;
@@ -101,7 +139,8 @@ pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
     }
     let proof = quotes.join("\n").to_lowercase();
     static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d+(?:[.,]\d+)*\b").unwrap());
-    for n in NUM.find_iter(claim) {
+    let normalized = clocks(claim, &proof);
+    for n in NUM.find_iter(&normalized) {
         ensure!(
             NUM.find_iter(&proof).any(|a| a.as_str() == n.as_str()),
             "number missing from citation"
