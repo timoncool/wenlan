@@ -113,32 +113,43 @@ pub(super) fn visit_inputs(
         sha(&bytes) == p.digest && bytes.len() == p.bytes && bytes.len() < 200_000_000,
         "input file drift"
     );
-    let mut n = 0;
-    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        let req = p.requests.get(n).context("unexpected request")?;
-        let wire: V = serde_json::from_slice(line)?;
-        let body = &wire["body"];
-        ensure!(
-            sha(body.to_string()) == req.key && wire == contract::envelope(&req.key, body.clone()),
-            "input changed"
-        );
-        let parts: Vec<V> = serde_json::from_str(body["input"].as_str().context("input")?)?;
-        ensure!(
-            req.parts.len() == parts.len()
-                && parts.iter().enumerate().all(|(i, v)| (!v
-                    .as_object()
-                    .is_some_and(|o| o.contains_key("part"))
-                    || v["part"] == i + 1)
-                    && v["text"].as_str().is_some_and(|s| !input::unsafe_text(s))),
-            "unsafe packet"
-        );
-        visit(req, parts)?;
-        n += 1;
-    }
+    let lines = bytes
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>();
     ensure!(
-        n == p.requests.len() && (1..=50000).contains(&n),
+        lines.len() == p.requests.len() && (1..=50000).contains(&lines.len()),
         "request count mismatch"
     );
+    // Decode and verify inputs in parallel; the ordered visit must keep the
+    // packet offsets stable even if one slow row finishes last.
+    let checked = lines
+        .par_iter()
+        .zip(p.requests.par_iter())
+        .map(|(line, req)| -> Result<Vec<V>> {
+            let wire: V = serde_json::from_slice(line)?;
+            let body = &wire["body"];
+            ensure!(
+                sha(body.to_string()) == req.key
+                    && wire == contract::envelope(&req.key, body.clone()),
+                "input changed"
+            );
+            let parts: Vec<V> = serde_json::from_str(body["input"].as_str().context("input")?)?;
+            ensure!(
+                req.parts.len() == parts.len()
+                    && parts.iter().enumerate().all(|(i, v)| (!v
+                        .as_object()
+                        .is_some_and(|o| o.contains_key("part"))
+                        || v["part"] == i + 1)
+                        && v["text"].as_str().is_some_and(|s| !input::unsafe_text(s))),
+                "unsafe packet"
+            );
+            Ok(parts)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (req, parts) in p.requests.iter().zip(checked) {
+        visit(req, parts)?;
+    }
     Ok(bytes)
 }
 async fn fetch(client: &Client, root: &Path, batch: &V, k: &str) -> Result<Vec<u8>> {

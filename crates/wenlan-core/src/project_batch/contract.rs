@@ -116,6 +116,42 @@ fn literal_daily_cron_is_an_exact_source_not_a_numeric_guess() {
     assert_eq!(clocks("03:17", "cron: 17 3 * * 2"), "03:17");
     assert_eq!(clocks("03:17", "version: 17 3 * * *"), "03:17");
 }
+// A JS/TS \uNNNN literal is evidence for the same Unicode scalar U+NNNN,
+// not for an arbitrary decimal quantity, prefix or different code point.
+fn unicode_scalars(text: &str, proof: &str) -> String {
+    static CP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b[Uu]\+([0-9A-Fa-f]{4})\b").unwrap());
+    static ESC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\u([0-9a-f]{4})\b").unwrap());
+    if !proof.contains(r"\u") || !(text.contains("U+") || text.contains("u+")) {
+        return text.to_owned();
+    }
+    CP.replace_all(text, |caps: &regex::Captures<'_>| {
+        let digits = caps[1].to_ascii_lowercase();
+        if u32::from_str_radix(&digits, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .is_some()
+            && ESC.captures_iter(proof).any(|p| p[1] == digits)
+        {
+            "[codepoint]".to_owned()
+        } else {
+            caps[0].to_owned()
+        }
+    })
+    .into_owned()
+}
+
+#[test]
+fn unicode_reference_requires_identical_escape() {
+    assert_eq!(
+        unicode_scalars("U+0085, 0085", r"'\u0085'"),
+        "[codepoint], 0085"
+    );
+    for p in [r"\u00850", r"\u0086", "u0085", "0085"] {
+        assert_eq!(unicode_scalars("U+0085", p), "U+0085");
+    }
+}
+
 fn separate_units(text: &str) -> String {
     // "12개월", "95か国": the Unicode word boundary does not separate
     // East Asian counters from decimal literals. Never split identifiers.
@@ -210,7 +246,7 @@ pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
     }
     let proof = quotes.join("\n").to_lowercase();
     static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d+(?:[.,]\d+)*\b").unwrap());
-    let normalized = separate_units(&clocks(claim, &proof));
+    let normalized = separate_units(&unicode_scalars(&clocks(claim, &proof), &proof));
     let numeric_proof = separate_units(&proof);
     for n in NUM.find_iter(&normalized) {
         ensure!(
