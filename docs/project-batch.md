@@ -206,6 +206,13 @@ Inspect the returned statements and sources separately.
 
 ### Verify the path from a source to an article
 
+`audit-holds [--projection <id>]` re-opens the sources against the saved
+profile, refuses a changed document inventory and groups the parked texts by
+source/mention and diagnostic flag. Counters are [documents, original bytes].
+Flags may overlap. A mention is a lead, not clearance to send a document.
+This report includes neither matched literals nor local paths and never
+changes an admission decision.
+
 `trace [--projection <id>] [--document <digest-prefix>]` is read-only.
 It validates the ledger and the materialized request bodies, including
 reserved packets carried into a staged projection. Use at least 16 hex

@@ -15,6 +15,11 @@ pub struct Batch {
 enum Action {
     /// Reconstruct and check every document. No provider access.
     Audit,
+    /// Re-open held originals and report local reason classes without printing data or sending.
+    AuditHolds {
+        #[arg(long)]
+        projection: Option<String>,
+    },
     /// Reconcile original chat sessions against a planned generation without uploading.
     AuditChats {
         #[arg(long)]
@@ -102,6 +107,9 @@ pub async fn run(args: Batch) -> Result<()> {
     let root = args.workspace.canonicalize()?;
     let stats = match args.action {
         Action::Audit => project_batch::prepare(&root, true).await?,
+        Action::AuditHolds { projection } => {
+            project_batch::audit_holds(&root, projection.as_deref()).await?
+        }
         Action::AuditChats {
             projection,
             codex_dir,

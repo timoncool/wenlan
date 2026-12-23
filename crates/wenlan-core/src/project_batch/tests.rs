@@ -20,6 +20,7 @@ async fn roundtrip_and_tamper() -> Result<()> {
         &json!({"name":"Wenlan","sources":[{"path":files,"kind":"files"}],"roots":"src","anchors":"Wenlan","other_topics":"^never$","packet_tokens":512,"request_tokens":256}),
     )?;
     let first = prepare(&root, false).await?;
+    assert_eq!(audit_holds(&root, None).await?["held"], 0);
     let chain = trace(&root, None, Some(&sha(original)))?;
     assert_eq!(chain["document"]["origins"], 2);
     assert_eq!(chain["documents_all_parts_checked"], 0);
@@ -55,6 +56,7 @@ async fn roundtrip_and_tamper() -> Result<()> {
         format!("{original}{}", include_str!("coverage.rs")),
     )?;
     let added = delta(&root).await?;
+    assert!(audit_holds(&root, None).await.is_err());
     assert_eq!(added["added_documents"], 1);
     assert_eq!(added["additional_candidates"], 1);
     assert!((1..=include_str!("coverage.rs").len())
@@ -72,6 +74,10 @@ async fn roundtrip_and_tamper() -> Result<()> {
         &json!({"plan":sha(&original_plan),"jobs":{(digest):mock}}),
     )?;
     let staged = stage(&root).await?;
+    assert_eq!(
+        audit_holds(&root, staged["projection"].as_str()).await?["held"],
+        0
+    );
     let chain = trace(&root, staged["projection"].as_str(), None)?;
     assert!(chain["unique_bytes_by_state"]["review"].as_u64().unwrap() > 0);
     assert_eq!(chain["jobs"], 1);
