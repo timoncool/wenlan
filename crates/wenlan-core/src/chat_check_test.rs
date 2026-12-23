@@ -6,9 +6,21 @@ use std::sync::Arc;
 
 async fn test_db() -> (MemoryDB, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let db = MemoryDB::new(&dir.path().join("test.db"), Arc::new(NoopEmitter))
-        .await
-        .unwrap();
+    // Exercise the same startup path as the selected daemon. Default tests
+    // still cover eager embeddings; the offline suite never starts a model.
+    use crate::db::MemoryEmbeddingRecovery;
+    let mode = if std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1") {
+        MemoryEmbeddingRecovery::Deferred
+    } else {
+        MemoryEmbeddingRecovery::AtOpen
+    };
+    let db = MemoryDB::new_with_embedding_recovery(
+        &dir.path().join("test.db"),
+        Arc::new(NoopEmitter),
+        mode,
+    )
+    .await
+    .unwrap();
     (db, dir)
 }
 
