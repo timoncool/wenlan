@@ -110,6 +110,10 @@ fn feedback(raw: &V, index: usize, part: &V) -> Result<Option<String>> {
     Ok(Some(notes.into_iter().collect::<Vec<_>>().join("\n")))
 }
 fn child(parent: &V, part: &V, pos: usize, pass: usize, reason: &str) -> Result<V> {
+    child_version(parent, part, pos, pass, reason, true)
+}
+
+fn child_version(parent: &V, part: &V, pos: usize, pass: usize, reason: &str, constrained: bool) -> Result<V> {
     ensure!((2..=OPERATOR_PASS).contains(&pass), "invalid repair pass");
     let m = &parent["metadata"];
     let first = m["first"].as_u64().context("start")? as usize - 1;
@@ -143,6 +147,9 @@ fn child(parent: &V, part: &V, pos: usize, pass: usize, reason: &str) -> Result<
         ""
     };
     body["instructions"]=json!(format!("{base}\n[WENLAN-RECHECK] Попытка {pass} из 3. Прошлый ответ отклонён автоматической проверкой. Исправь следующие ошибки:\n{reason}\nВерни полный исправленный ответ по исходному тексту p0001. Не цитируй замечания как факты; используй только пронумерованные строки входа. {extra}"));
+    if constrained {
+        constrain_evidence(std::slice::from_ref(part), &mut body)?;
+    }
     preflight(std::slice::from_ref(part), &body)?;
     if pass == OPERATOR_PASS {
         body["instructions"] = json!(body["instructions"]
@@ -229,8 +236,8 @@ fn chain(
             } else {
                 break;
             };
-            let input = child(prev, &src[pos], pos, pass, &reason)?;
             if !dir.try_exists()? {
+                let input = child(prev, &src[pos], pos, pass, &reason)?;
                 tasks.push(Task {
                     dir,
                     input,
@@ -239,8 +246,11 @@ fn chain(
                 });
                 break;
             }
+            let saved: V = read(&dir.join("input"))?;
+            let constrained = saved["body"]["text"]["format"]["schema"]["$defs"]["context_only"].is_object();
+            let input = child_version(prev, &src[pos], pos, pass, &reason, constrained)?;
             ensure!(
-                read::<V>(&dir.join("input"))? == input,
+                saved == input,
                 "changed repair request"
             );
             let mut found = if dir.join("group").try_exists()? {
@@ -603,6 +613,23 @@ pub async fn correct_limited(
         }
     }
     Ok(json!({"rounds":report}))
+}
+
+#[test]
+fn old_child_replays_unchanged_new_one_prevents_unverifiable_status() -> Result<()> {
+    let part = json!({"id":"A","start":0,"revision":"reference","kind":"code","text":"fn f() {}"});
+    let src = std::slice::from_ref(&part);
+    let parent = json!({"metadata":{"digest":sha("packet"),"first":1,"end":1,"packet_parts":1,"source_positions":[[1,1]]},"work_id":sha("a"),"body":request("test",src)?});
+    let old = child_version(&parent, &part, 0, 2, "reason", false)?;
+    let new = child(&parent, &part, 0, 2, "reason")?;
+    assert_ne!(old["work_id"], new["work_id"]);
+    assert_eq!(old["body"]["input"], new["body"]["input"]);
+    for saved in [old, new] {
+        let constrained = saved["body"]["text"]["format"]["schema"]["$defs"]["context_only"].is_object();
+        assert_eq!(child_version(&parent, &part, 0, 2, "reason", constrained)?, saved);
+        preflight(src, &saved["body"])?;
+    }
+    Ok(())
 }
 
 #[test]

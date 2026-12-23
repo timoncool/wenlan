@@ -120,6 +120,7 @@ fn make(tasks: &[Task], src: &[V]) -> Result<V> {
         prompt.push_str(&format!("\nДля {}: {note}", keys.join(", ")))
     }
     body["instructions"] = json!(prompt);
+    constrain_evidence(&parts, &mut body)?;
     preflight(&parts, &body)?;
     let meta = json!({"members":ids,"digest":tasks[0].input["metadata"]["digest"],"round":tasks[0].round,"body_sha":sha(body.to_string()),"end":tasks.last().context("empty")?.pos+1});
     Ok(json!({"metadata":meta,"work_id":sha(meta.to_string()),"body":body}))

@@ -286,6 +286,16 @@ fn full_cited_name_is_not_evidence_of_a_quantity() {
         assert_eq!(cited_name("SHA-256", proof), "SHA-256");
     }
 }
+// Shared by the evidence validator and the outbound per-source schema.
+// A reference can describe code, but not prove that it shipped here.
+pub(super) fn can_attest_implementation(source: &V) -> bool {
+    source["kind"] != "memory"
+        && source["kind"] != "test"
+        && source["revision"] != "reference"
+        && source["revision"] != "proposal"
+        && !matches!(source["role"].as_str(), Some("assistant" | "user" | "draft"))
+}
+
 pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
     let mut cited = vec![];
     let claim = string(item, "claim")?;
@@ -326,14 +336,7 @@ pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
         ensure!(
             evidence.iter().any(|q| {
                 let i = q["part"].as_u64().unwrap() as usize - 1;
-                src[i]["kind"] != "memory"
-                    && src[i]["kind"] != "test"
-                    && src[i]["revision"] != "reference"
-                    && src[i]["revision"] != "proposal"
-                    && !matches!(
-                        src[i]["role"].as_str(),
-                        Some("assistant" | "user" | "draft")
-                    )
+                can_attest_implementation(&src[i])
             }),
             "unverified implementation"
         )

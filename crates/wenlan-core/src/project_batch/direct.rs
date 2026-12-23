@@ -57,6 +57,73 @@ fn request(project: &str, src: &[V]) -> Result<V> {
         "text":{"format":{"type":"json_schema","name":"source_knowledge","strict":true,"schema":schema}}}),
     )
 }
+// Apply only when reserving a new request. Legacy request bodies are signed
+// by their digest and must replay byte-for-byte, without resending them.
+fn constrain_evidence(src: &[V], body: &mut V) -> Result<()> {
+    if src.iter().all(contract::can_attest_implementation) {
+        return Ok(());
+    }
+    let schema = &mut body["text"]["format"]["schema"];
+    let mut restricted = schema["$defs"]["result"].clone();
+    restricted["properties"]["items"]["items"]["properties"]["state"]["enum"]
+        .as_array_mut().context("missing states")?
+        .retain(|state| state != "implemented" && state != "release");
+    schema["$defs"]["context_only"] = restricted;
+    for (i, part) in src.iter().enumerate() {
+        if !contract::can_attest_implementation(part) {
+            let txt = part["text"].as_str().context("missing source text")?;
+            schema["properties"][slot(i)] = sections::context_schema(txt);
+        }
+    }
+    let guidance = "Соблюдай статус отдельно для каждого источника. Справочный код (revision=reference) описывай как наблюдение о самом образце, а не о внедрении в продукт. Тест показывает ожидаемое поведение. Предложение не является решением. Реплики, память и черновики не подтверждают реализацию или релиз. Не переноси статус с соседнего ключа.";
+    body["instructions"] = json!(format!("{}\n{guidance}", body["instructions"].as_str().context("instructions")?));
+    Ok(())
+}
+
+#[test]
+fn response_state_choices_match_validator_without_changing_replay_or_text() -> Result<()> {
+    let mut src = vec![json!({"id":"native","start":0,"kind":"code","text":"fn f() {}"})];
+    for mut part in [
+        json!({"revision":"reference","kind":"code"}), json!({"kind":"test"}),
+        json!({"role":"user"}), json!({"role":"assistant"}), json!({"role":"draft"}),
+        json!({"revision":"proposal"}), json!({"kind":"memory"}),
+    ] {
+        part["id"] = json!(format!("id-{}",src.len()));
+        part["start"] = json!(0);
+        part["text"] = json!("fn f() {}\n".repeat(160));
+        src.push(part);
+    }
+    let legacy = request("project", &src)?;
+    preflight(&src, &legacy)?;
+    let mut next = legacy.clone();
+    constrain_evidence(&src, &mut next)?;
+    preflight(&src, &next)?;
+    assert_eq!(next["input"], legacy["input"]);
+    let schema = &next["text"]["format"]["schema"];
+    for (i, s) in src.iter().enumerate() {
+        let shape = &schema["properties"][slot(i)];
+        let def = if i == 0 { "result" } else { "context_only" };
+        if i == 0 {
+            assert_eq!(shape["$ref"], "#/$defs/result");
+        } else {
+            let sections = shape["properties"].as_object().unwrap();
+            assert!(sections.len() >= 2);
+            assert!(sections.values().all(|v| v["$ref"] == "#/$defs/context_only"));
+        }
+        let allowed = schema["$defs"][def]["properties"]["items"]["items"]["properties"]["state"]["enum"].as_array().unwrap();
+        for state in ["implemented","release","observed","historical","proposal","rule"] {
+            let fact = json!({"state":state,"claim":"Код функции","topic":"Функция","edges":[],"evidence":[{"part":1,"quote":"fn f() {}"}]});
+            let valid = contract::check_item(std::slice::from_ref(s), &fact).is_ok();
+            assert_eq!(valid, allowed.contains(&json!(state)));
+            assert_eq!(valid, i == 0 || !matches!(state, "implemented" | "release"));
+        }
+    }
+    next["text"]["format"]["schema"]["properties"]["p0002"] =
+        legacy["text"]["format"]["schema"]["properties"]["p0002"].clone();
+    assert!(preflight(&src, &next).is_err());
+    Ok(())
+}
+
 fn preflight(src: &[V], body: &V) -> Result<()> {
     let inputs: V = serde_json::from_str(body["input"].as_str().context("input")?)?;
     let s = &body["text"]["format"]["schema"];
@@ -68,15 +135,20 @@ fn preflight(src: &[V], body: &V) -> Result<()> {
     for (i, v) in src.iter().enumerate() {
         let k = slot(i);
         let a = &inputs[&k];
+        let constrained = s["$defs"]["context_only"].is_object()
+            && !contract::can_attest_implementation(v);
+        let text = v["text"].as_str().context("text")?;
+        let shape_ok = if constrained {
+            s["properties"][&k] == sections::context_schema(text)
+        } else {
+            s["properties"][&k]["$ref"] == "#/$defs/result"
+                || sections::matches_schema(&s["properties"][&k], text)
+        };
         ensure!(
             a["id"] == v["id"]
                 && a["start"] == v["start"]
                 && a["part"] == i + 1
-                && (s["properties"][&k]["$ref"] == "#/$defs/result"
-                    || sections::matches_schema(
-                        &s["properties"][&k],
-                        v["text"].as_str().context("text")?
-                    ))
+                && shape_ok
                 && s["required"].as_array().unwrap().contains(&json!(k)),
             "unbound source"
         );
@@ -777,6 +849,7 @@ async fn respond_ordered(
         if !streaming {
             pipeline::outbound(source)?;
         }
+        constrain_evidence(source, &mut body)?;
         preflight(source, &body)?;
         let token_count = plan::tokens(&body.to_string());
         let meta = json!({"packet":ordinal,"digest":p.digest,"source_positions":ids[first..end],"first":first+1,"end":end,

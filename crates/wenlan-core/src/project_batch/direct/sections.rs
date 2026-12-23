@@ -76,7 +76,10 @@ fn key((a, b): (usize, usize)) -> String {
     format!("lines_{a:06}_{b:06}")
 }
 pub(super) fn schema(txt: &str) -> V {
-    schema_impl(txt, false)
+    schema_impl(txt, false, "#/$defs/result")
+}
+pub(super) fn context_schema(txt: &str) -> V {
+    schema_impl(txt, false, "#/$defs/context_only")
 }
 pub(super) fn bind(txt: &str, numbered: &str) -> V {
     let spans = ranges(txt);
@@ -133,11 +136,11 @@ fn source_ranges_are_bound_to_the_response_keys_and_round_trip() -> Result<()> {
     Ok(())
 }
 pub(super) fn matches_schema(s: &V, txt: &str) -> bool {
-    *s == schema(txt) || *s == schema_impl(txt, true)
+    *s == schema(txt) || *s == schema_impl(txt, true, "#/$defs/result")
 }
-fn schema_impl(txt: &str, legacy: bool) -> V {
+fn schema_impl(txt: &str, legacy: bool, target: &str) -> V {
     let r = ranges(txt);
-    let reference = json!({"$ref":"#/$defs/result"});
+    let reference = json!({"$ref":target});
     if r.len() == 1 {
         return reference;
     }
