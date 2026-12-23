@@ -40,6 +40,29 @@ pub fn stopwords() -> &'static HashSet<&'static str> {
     &STOPWORDS
 }
 
+/// Optional intermediate candidate query for the model-free project hook.
+/// Leave the exact query and the normal relaxed fallback intact. Never
+/// treat negations or exceptions as noise; evidence checks see the original.
+pub(crate) fn project_focus(raw: &str) -> Option<String> {
+    static WORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+        let mut words = stopwords().clone();
+        words.extend("в во к ко на по о об с со у из и а что при как почему для какой какие каком каких какую чем или когда где она он это есть ли от до кто там сколько"
+            .split_whitespace());
+        words
+    });
+    let focused = build_relaxed_or(raw, &WORDS)?;
+    (Some(&focused) != build_relaxed_or(raw, stopwords()).as_ref()).then_some(focused)
+}
+
+#[test]
+fn project_focus_preserves_negation_and_falls_back_for_short_queries() {
+    assert_eq!(project_focus("Как в библиотеке найти трек"), Some("библиотеке OR найти OR трек".into()));
+    assert_eq!(project_focus("почему не открыт каталог"), Some("не OR открыт OR каталог".into()));
+    assert_eq!(project_focus("как в музыке"), None);
+    assert_eq!(project_focus("which engine loads plugins"), None);
+    assert_eq!(project_focus("как foo-bar OR x"), Some("\"foo-bar\" OR x".into()));
+}
+
 /// True unless `WENLAN_ENABLE_FTS_HARDENING` is a falsy token (`0`, `false`,
 /// `no`, `off`, case-insensitive). OPT-OUT, default ON.
 ///

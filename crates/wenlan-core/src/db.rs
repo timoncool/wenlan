@@ -30365,6 +30365,13 @@ impl MemoryDB {
                 } else {
                     let mut v = vec![sanitize_fts_query(query)];
                     if let Some(or) = build_relaxed_or(query, stopwords()) {
+                        if self.reading_project_snapshot()
+                            && std::env::var("WENLAN_PROJECT_FOCUS").as_deref() == Ok("1")
+                        {
+                            if let Some(focused) = crate::retrieval::fts_query::project_focus(query) {
+                                v.push(focused);
+                            }
+                        }
                         v.push(or);
                     }
                     v

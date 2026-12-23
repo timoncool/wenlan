@@ -240,6 +240,10 @@ struct ProjectReader {
 tokio::task_local! { static PROJECT_READER: ProjectReader; }
 
 impl MemoryDB {
+    pub(super) fn reading_project_snapshot(&self) -> bool {
+        PROJECT_READER.try_with(|r| r.owner.as_ptr() == Arc::as_ptr(&self.conn)).unwrap_or(false)
+    }
+
     pub async fn with_project_reader<F: Future>(&self, work: F) -> F::Output {
         if std::env::var("WENLAN_BATCH_ONLY").as_deref() != Ok("1") || self.embedder_ready() {
             return work.await;
