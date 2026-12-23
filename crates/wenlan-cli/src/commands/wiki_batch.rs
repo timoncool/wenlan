@@ -714,6 +714,45 @@ fn verify_resume_map(root: &std::path::Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
+// Measure net drainage of the complete OKF backlog, not how many jobs
+// were admitted. Admission can be zero while the writer makes progress.
+#[derive(Default)]
+struct SyncRate(std::collections::VecDeque<(u64, std::time::Duration)>);
+
+impl SyncRate {
+    fn observe(&mut self, before: u64, after: u64, elapsed: std::time::Duration)
+        -> (Option<f64>, Option<u64>)
+    {
+        let Some(drained) = before.checked_sub(after) else {
+            self.0.clear();
+            return (None, None);
+        };
+        self.0.push_back((drained, elapsed));
+        if self.0.len() > 10 { self.0.pop_front(); }
+        let seconds: f64 = self.0.iter().map(|(_, d)| d.as_secs_f64()).sum();
+        let net: f64 = self.0.iter().map(|(n, _)| *n as f64).sum();
+        if seconds <= 0.0 || net == 0.0 { return (None, None); }
+        let rate = net / seconds;
+        let eta = if after == 0 { Some(0) }
+            else if drained > 0 && self.0.len() >= 3 {
+                Some((after as f64 / rate).ceil() as u64)
+            } else { None };
+        (Some(rate), eta)
+    }
+}
+
+#[test]
+fn sync_rate_counts_work_not_admissions_and_resets_on_new_work() {
+    let mut rate = SyncRate::default();
+    let second = std::time::Duration::from_secs(1);
+    assert_eq!(rate.observe(100, 90, second), (Some(10.), None));
+    assert_eq!(rate.observe(90, 90, second), (Some(5.), None));
+    assert_eq!(rate.observe(90, 70, second * 3), (Some(6.), Some(12)));
+    assert_eq!(rate.observe(70, 70, second).1, None);
+    assert_eq!(rate.observe(70, 80, second), (None, None));
+    assert_eq!(rate.observe(80, 0, second), (Some(80.), Some(0)));
+}
+
 async fn sync_snapshot(
     root: &std::path::Path,
     space: &str,
@@ -738,6 +777,7 @@ async fn sync_snapshot(
     let mut sync = client.sync_source(&source.id).await?;
     let mut ingested = sync.ingested;
     let mut rounds = 1;
+    let mut rate = SyncRate::default();
     while std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1") {
         anyhow::ensure!(
             sync.errors == 0 && sync.paused.is_none(),
@@ -759,10 +799,21 @@ async fn sync_snapshot(
                 tokio::time::sleep_until(earliest).await;
             }
         }
-        eprintln!(
-            "{}",
-            serde_json::json!({"sync_pending":after,"previous":remaining,"ingested":next.ingested,"round":rounds})
-        );
+        let (speed, eta) = if next.errors == 0 && next.paused.is_none()
+            && [sync.queued_files, sync.waiting_files, next.queued_files, next.waiting_files]
+                .iter().all(Option::is_some)
+        {
+            rate.observe(remaining, after, requested_at.elapsed())
+        } else {
+            rate = SyncRate::default();
+            (None, None)
+        };
+        eprintln!("{}", serde_json::json!({
+            "sync_pending":after,"previous":remaining,"ingested":next.ingested,"round":rounds,
+            "sync_files_per_second":speed,"sync_eta_seconds":eta,
+            "queued":next.queued_files,"waiting":next.waiting_files,
+            "errors":next.errors,"paused":next.paused
+        }));
         ingested += next.ingested;
         rounds += 1;
         sync = next;
