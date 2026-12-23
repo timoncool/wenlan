@@ -53,38 +53,8 @@ pub(crate) fn project_focus(raw: &str) -> Option<String> {
     let split = if std::env::var("WENLAN_PROJECT_SPECIFICITY").as_deref() == Ok("1") {
         separate_mixed_compounds(raw)
     } else { raw.to_owned() };
-    let mut focused = build_relaxed_or(&split, &WORDS)?;
-    if project_inflections() && std::env::var("WENLAN_PROJECT_PREFIX").as_deref() == Ok("1") {
-        let mut extra = std::collections::BTreeSet::new();
-        for word in split.split_whitespace() {
-            let clean = word.trim_matches(|c: char| c.is_ascii_punctuation()).to_lowercase();
-            if WORDS.contains(clean.as_str()) { continue; }
-            if let Some(root) = russian_root(&clean) {
-                extra.insert(format!("\"{root}\"*"));
-            }
-        }
-        for term in extra {
-            focused.push_str(" OR ");
-            focused.push_str(&term);
-        }
-    }
+    let focused = build_relaxed_or(&split, &WORDS)?;
     (Some(&focused) != build_relaxed_or(raw, stopwords()).as_ref()).then_some(focused)
-}
-
-pub(crate) fn project_inflections() -> bool {
-    std::env::var("WENLAN_PROJECT_INFLECTIONS").as_deref() == Ok("1")
-}
-
-// Snowball provides candidate prefixes, not authority to match arbitrary
-// prefixes: the actual claim is normalized independently at scoring time.
-pub(crate) fn russian_root(word: &str) -> Option<String> {
-    use waken_snowball::{stem, Algorithm};
-    if word.chars().count() < 4 || !word.chars().all(|c| matches!(c, 'а'..='я' | 'ё')) {
-        return None;
-    }
-    let root = stem(Algorithm::Russian, word);
-    (root.chars().count() >= 4 && root.chars().all(|c| matches!(c, 'а'..='я' | 'ё')))
-        .then(|| root.into_owned())
 }
 
 // Unquote cross-script compounds at the language boundary only. Keep

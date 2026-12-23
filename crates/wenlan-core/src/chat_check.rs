@@ -774,17 +774,6 @@ fn project_statement(
     score_statement(body, title, query, floor, false, &mut None).map(|(_, text)| text)
 }
 
-fn project_roots(words: &HashSet<String>) -> HashSet<String> {
-    words.iter().map(|word| crate::retrieval::fts_query::russian_root(word)
-        .unwrap_or_else(|| word.clone())).collect()
-}
-
-#[test]
-fn project_roots_preserve_distinct_identifiers_and_collapse_case_forms() {
-    let roots = project_roots(&tokens("трек трека треку cuda12 cuda13 имя"));
-    assert_eq!(roots, tokens("трек cuda12 cuda13 имя"));
-}
-
 fn score_statement(
     body: &str,
     title: &str,
@@ -794,8 +783,6 @@ fn score_statement(
     coverage: &mut Option<usize>,
 ) -> Option<(usize, String)> {
     let subject = tokens(title);
-    let roots = (priority && crate::retrieval::fts_query::project_inflections())
-        .then(|| project_roots(query));
     body.lines()
         .filter_map(|line| {
             let (kind, rest) = line.strip_prefix("- **")?.split_once("** · ")?;
@@ -819,16 +806,7 @@ fn score_statement(
             let mut terms = tokens(claim);
             let own = terms.intersection(query).count();
             terms.extend(subject.iter().cloned());
-            let exact = terms.intersection(query).count();
-            let shared = match &roots {
-                Some(keys) if own > 0 => {
-                    let n = project_roots(&terms).intersection(keys).count();
-                    // At least one claim word must be exact. Count each
-                    // independent root once; never sum surface and root scores.
-                    exact.max(n)
-                }
-                _ => exact,
-            };
+            let shared = terms.intersection(query).count();
             if shared < floor.shared_words || own == 0 {
                 return None;
             }
