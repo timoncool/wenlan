@@ -161,10 +161,15 @@ async fn bundles_on(
     conn: &libsql::Connection,
     page: &State,
 ) -> Result<Vec<PageExportBundle>, WenlanError> {
+    // The canonical prefix is lowercase ASCII and ends in ':'. Its exact
+    // byte range ends immediately before ';'. LIKE both treated '_' as a
+    // wildcard and scanned the entire journal for every appended version.
+    let lower = prefix(page);
+    let upper = format!("{};", lower.strip_suffix(':').expect("bundle prefix"));
     let mut rows = conn
         .query(
-            "SELECT value FROM app_metadata WHERE key LIKE ?1 ORDER BY key",
-            [format!("{}%", prefix(page))],
+            "SELECT value FROM app_metadata WHERE key>=?1 AND key<?2 ORDER BY key",
+            [lower, upper],
         )
         .await
         .map_err(sql)?;

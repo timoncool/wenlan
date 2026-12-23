@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
-use crate::db::tests::test_db;
+use crate::db::project_writes::test_db;
 use wenlan_types::pages::PageCitation;
 fn scope() -> ReadScope {
     ReadScope::Space("Research".into())

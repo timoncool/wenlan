@@ -6,22 +6,7 @@ use crate::synthesis::wikilinks::Wikilink;
 
 const NOW: &str = "2026-09-17T00:00:00Z";
 
-// The dedicated import daemon intentionally has no embedding runtime.
-// Exercise the same schema, provenance and graph assertions in that mode.
-async fn test_db() -> (MemoryDB, tempfile::TempDir) {
-    if std::env::var("WENLAN_BATCH_ONLY").as_deref() != Ok("1") {
-        return super::super::tests::test_db().await;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let db = MemoryDB::new_with_embedding_recovery(
-        dir.path(),
-        std::sync::Arc::new(crate::NoopEmitter),
-        crate::db::MemoryEmbeddingRecovery::Deferred,
-    )
-    .await
-    .unwrap();
-    (db, dir)
-}
+use super::super::project_writes::test_db;
 
 async fn page(db: &MemoryDB, id: &str, title: &str, content: &str, space: Option<&str>) {
     db.insert_page(id, title, None, content, None, space, &[], NOW)

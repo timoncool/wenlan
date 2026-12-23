@@ -103,7 +103,25 @@ pub(super) struct Dispatch {
 }
 tokio::task_local! { static WRITES: Dispatch; }
 
+pub(super) struct PageInsert {
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) content: String,
+    pub(super) summary: Option<String>,
+    pub(super) space: String,
+    pub(super) now: String,
+    pub(super) ids: Vec<String>,
+    pub(super) source: String,
+    pub(super) file: String,
+    pub(super) hash: Option<String>,
+    pub(super) source_ids_json: String,
+    pub(super) embedding_sql: Option<String>,
+    pub(super) linked_at: i64,
+    pub(super) created: Arc<std::sync::atomic::AtomicBool>,
+}
+
 pub(super) enum Mutation {
+    Page(Box<PageInsert>),
     Concept {
         page: String,
         source: String,
@@ -134,6 +152,38 @@ fn failed(reason: impl std::fmt::Display) -> WenlanError {
 impl Mutation {
     async fn apply(self, conn: &Conn) -> Done {
         match self {
+            Self::Page(p) => {
+                let ids = p.ids.iter().map(String::as_str).collect::<Vec<_>>();
+                let written = MemoryDB::insert_page_on(
+                    conn,
+                    &p.id,
+                    &p.title,
+                    p.summary.as_deref(),
+                    &p.content,
+                    None,
+                    &p.space,
+                    &ids,
+                    &p.now,
+                    "source",
+                    "unconfirmed",
+                    &p.space,
+                    None,
+                    false,
+                    Some((&p.source, &p.file, p.hash.as_deref())),
+                    &[],
+                    "",
+                    None,
+                    &[],
+                    None,
+                    &p.source_ids_json,
+                    p.embedding_sql,
+                    p.linked_at,
+                )
+                .await?;
+                p.created
+                    .store(written, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
             Self::Concept {
                 page,
                 source,
@@ -303,6 +353,11 @@ async fn commit_group(conn: &Conn, ready: &mut Vec<(Mutation, Ack)>) {
                 .await
                 .map_err(failed)?;
             if let Err(error) = job.apply(conn).await {
+                if conn.is_autocommit() {
+                    // E.g. a trigger with RAISE(ROLLBACK) discarded *every*
+                    // savepoint. No remaining job may run in autocommit.
+                    return Err(error);
+                }
                 completed.last_mut().unwrap().1 = Err(error);
                 conn.execute("ROLLBACK TO project_item", ())
                     .await
@@ -340,20 +395,31 @@ async fn commit_group(conn: &Conn, ready: &mut Vec<(Mutation, Ack)>) {
 }
 
 #[cfg(test)]
+pub(super) async fn test_db() -> (MemoryDB, tempfile::TempDir) {
+    // Non-import runs still cover the shared embedding fixture. Dedicated
+    // project tests use the actual server's model-free startup path.
+    if std::env::var("WENLAN_BATCH_ONLY").as_deref() != Ok("1") {
+        return super::tests::test_db().await;
+    }
+    local_db().await
+}
+
+#[cfg(test)]
+async fn local_db() -> (MemoryDB, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MemoryDB::new_with_embedding_recovery(
+        dir.path(),
+        Arc::new(crate::NoopEmitter),
+        crate::db::MemoryEmbeddingRecovery::Deferred,
+    )
+    .await
+    .unwrap();
+    (db, dir)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    async fn local_db() -> (MemoryDB, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let db = MemoryDB::new_with_embedding_recovery(
-            dir.path(),
-            Arc::new(crate::NoopEmitter),
-            crate::db::MemoryEmbeddingRecovery::Deferred,
-        )
-        .await
-        .unwrap();
-        (db, dir)
-    }
 
     #[tokio::test]
     async fn source_index_tracks_backfill_update_rollback_and_removal() {
@@ -403,6 +469,105 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read(&conn).await, "");
+    }
+
+    #[tokio::test]
+    async fn grouped_create_preserves_hash_fence_history_and_sources() {
+        let (db, _dir) = local_db().await;
+        let db = Arc::new(db);
+        let paths = vec!["first".to_string(), "second".to_string()];
+        for file in &paths {
+            db.enqueue_document("project", file, Some("hash"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.claim_project_documents("project", &paths)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        db.with_project_writes(32, async {
+            let new = db.insert_document_source_page_at_hash(
+                "matched",
+                "Title",
+                None,
+                "Body",
+                &["ref"],
+                "2026-12-22T10:00:00Z",
+                "project",
+                "first",
+                Some("hash"),
+                None,
+            );
+            let stale = db.insert_document_source_page_at_hash(
+                "stale",
+                "Title",
+                None,
+                "Body",
+                &["ref"],
+                "2026-12-22T10:00:00Z",
+                "project",
+                "second",
+                Some("wrong"),
+                None,
+            );
+            let (current, stale) = tokio::join!(new, stale);
+            assert!(current.unwrap());
+            assert!(!stale.unwrap());
+        })
+        .await;
+        assert!(db.get_page("matched").await.unwrap().is_some());
+        assert!(db.get_page("stale").await.unwrap().is_none());
+        let conn = db.conn.lock().await;
+        let mut q = conn
+            .query(
+                "SELECT count(*) FROM page_history WHERE page_id='matched' AND version=1",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(q.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 1);
+        assert!(conn.is_autocommit());
+    }
+
+    #[tokio::test]
+    async fn fatal_rollback_does_not_ack_siblings_or_write_after_abort() {
+        let (db, _dir) = local_db().await;
+        let conn = db.conn.lock().await;
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER rollback_group BEFORE INSERT ON okf_concepts
+            WHEN new.concept_id='bad' BEGIN SELECT RAISE(ROLLBACK,'abort transaction'); END;",
+        )
+        .await
+        .unwrap();
+        let mut jobs = Vec::new();
+        let mut replies = Vec::new();
+        for id in ["first", "bad", "last"] {
+            let (tx, rx) = oneshot::channel();
+            jobs.push((
+                Mutation::Concept {
+                    page: id.into(),
+                    source: "project".into(),
+                    id: id.into(),
+                    json: "{}".into(),
+                    links: vec![],
+                },
+                tx,
+            ));
+            replies.push(rx);
+        }
+        commit_group(&conn, &mut jobs).await;
+        assert!(conn.is_autocommit());
+        for rx in replies {
+            assert!(rx.await.unwrap().is_err());
+        }
+        let mut q = conn
+            .query("SELECT count(*) FROM okf_concepts", ())
+            .await
+            .unwrap();
+        assert_eq!(q.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0);
     }
 
     #[tokio::test]

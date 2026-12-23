@@ -55888,13 +55888,81 @@ impl MemoryDB {
             .map(|dt| dt.timestamp())
             .unwrap_or_else(|_| chrono::Utc::now().timestamp());
 
-        let conn = self.conn.lock().await;
-        conn.execute("BEGIN", ())
-            .await
-            .map_err(|e| WenlanError::VectorDb(format!("insert_page begin: {e}")))?;
+        // Only the canonical document route has this complete set of
+        // invariants. Other kinds retain their ordinary transaction.
+        let dispatched = document_guard.zip(self.project_dispatch()).filter(|_| {
+            creation_kind == "source" && review_status == "unconfirmed"
+                && citations_json.is_none() && !require_current_citations
+                && entity_id.is_none() && citation_snapshots.is_empty()
+                && basis_marks.is_empty() && basis_space_guard.is_none()
+                && basis_actor.is_empty() && research_write.is_none()
+        });
+        if let Some(((source, file, hash), writer)) = dispatched {
+            let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            writer.write(project_writes::Mutation::Page(Box::new(project_writes::PageInsert {
+                id: id.into(), title: title.into(), summary: summary.map(str::to_owned),
+                content: content.into(), space: space.into(), now: now.into(),
+                ids: source_memory_ids.iter().map(|s| s.to_string()).collect(),
+                source: source.into(), file: file.into(), hash: hash.map(str::to_owned),
+                source_ids_json, embedding_sql, linked_at, created: created.clone(),
+            }))).await?;
+            if !created.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(false);
+            }
+        } else {
+            let conn = self.conn.lock().await;
+            conn.execute("BEGIN", ()).await
+                .map_err(|e| WenlanError::VectorDb(format!("insert_page begin: {e}")))?;
+            let written = Self::insert_page_on(
+                &conn, id, title, summary, content, entity_id, space, source_memory_ids, now,
+                creation_kind, review_status, workspace, citations_json, require_current_citations,
+                document_guard, basis_marks, basis_actor, basis_space_guard, citation_snapshots,
+                research_write, &source_ids_json, embedding_sql, linked_at,
+            ).await;
+            if !matches!(written, Ok(true)) {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                return written;
+            }
+            commit_or_rollback(&conn).await
+                .map_err(|e| WenlanError::VectorDb(format!("insert_page commit: {e}")))?;
+        }
 
-        if let Err(error) = citation_sources::guard_on(&conn, citation_snapshots).await {
-            let _ = conn.execute("ROLLBACK", ()).await;
+        // Refresh links only when the transaction actually committed.
+        if let Err(e) = self.refresh_page_wikilinks(id, content).await {
+            log::warn!("[page-links] refresh failed for new page {id}: {e}");
+        }
+        Ok(true)
+    }
+
+    /// Common page, citation, history, evidence and export write. The caller
+    /// owns the transaction or savepoint, including rollback on a failed CAS.
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_page_on(
+        conn: &libsql::Connection,
+        id: &str,
+        title: &str,
+        summary: Option<&str>,
+        content: &str,
+        entity_id: Option<&str>,
+        space: &str,
+        source_memory_ids: &[&str],
+        now: &str,
+        creation_kind: &str,
+        review_status: &str,
+        workspace: &str,
+        citations_json: Option<&str>,
+        require_current_citations: bool,
+        document_guard: Option<(&str, &str, Option<&str>)>,
+        basis_marks: &[(String, i64)],
+        basis_actor: &str,
+        basis_space_guard: Option<&crate::read_scope::ReadScope>,
+        citation_snapshots: &[CitationSourceSnapshot],
+        research_write: Option<&research_write::ResearchWriteFence>,
+        source_ids_json: &str,
+        embedding_sql: Option<String>,
+        linked_at: i64,
+    ) -> Result<bool, WenlanError> {
+        if let Err(error) = citation_sources::guard_on(conn, citation_snapshots).await {
             return Err(error);
         }
 
@@ -55918,7 +55986,6 @@ impl MemoryDB {
                 .is_some();
             drop(rows);
             if !current {
-                let _ = conn.execute("ROLLBACK", ()).await;
                 return Ok(false);
             }
         }
@@ -55930,7 +55997,7 @@ impl MemoryDB {
         let kind = crate::pages::page_kind_for(title, creation_kind, "active");
         // Each citation records the source version it was checked against.
         let stamped_citations = match sentence_history::stamp_cited_versions(
-            &conn,
+            conn,
             citations_json,
             content,
             (space != UNFILED_SPACE_ID).then_some(space),
@@ -55943,7 +56010,6 @@ impl MemoryDB {
         {
             Ok(stamped) => stamped,
             Err(e) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
                 return Err(WenlanError::VectorDb(format!("insert_page citations: {e}")));
             }
         };
@@ -55952,7 +56018,6 @@ impl MemoryDB {
                 citations_json,
                 stamped_citations.as_deref(),
             ) {
-                let _ = conn.execute("ROLLBACK", ()).await;
                 return Err(error);
             }
         }
@@ -55975,7 +56040,6 @@ impl MemoryDB {
             }
         };
         if let Err(e) = concept_result {
-            let _ = conn.execute("ROLLBACK", ()).await;
             return Err(WenlanError::VectorDb(format!("insert_page: {e}")));
         }
 
@@ -55990,7 +56054,7 @@ impl MemoryDB {
         // resolved source_kind (memory / external_url / external_file /
         // authored). INSERT OR IGNORE keeps this idempotent on re-distill.
         if let Err(e) = Self::insert_resolved_page_evidence(
-            &conn,
+            conn,
             id,
             source_memory_ids,
             linked_at,
@@ -55999,7 +56063,6 @@ impl MemoryDB {
         )
         .await
         {
-            let _ = conn.execute("ROLLBACK", ()).await;
             return Err(WenlanError::VectorDb(format!(
                 "insert_page page_evidence: {e}"
             )));
@@ -56024,7 +56087,6 @@ impl MemoryDB {
             )
             .await
         {
-            let _ = conn.execute("ROLLBACK", ()).await;
             return Err(WenlanError::VectorDb(format!("insert_page history: {e}")));
         }
         // The name is a label only: a database still before migration 165
@@ -56043,8 +56105,7 @@ impl MemoryDB {
             }
         }
 
-        if let Err(error) = page_export::capture_on(&conn, id).await {
-            let _ = conn.execute("ROLLBACK", ()).await;
+        if let Err(error) = page_export::capture_on(conn, id).await {
             return Err(error);
         }
 
@@ -56052,7 +56113,7 @@ impl MemoryDB {
         // mark leaves no page behind.
         for (basis_page_id, read_version) in basis_marks {
             if let Err(error) = page_basis::mark_page_basis_on_conn(
-                &conn,
+                conn,
                 id,
                 basis_page_id,
                 *read_version,
@@ -56061,7 +56122,6 @@ impl MemoryDB {
             )
             .await
             {
-                let _ = conn.execute("ROLLBACK", ()).await;
                 return Err(error.into());
             }
         }
@@ -56071,21 +56131,9 @@ impl MemoryDB {
                 .iter()
                 .map(|s| s.to_string())
                 .collect::<Vec<_>>();
-            if let Err(error) = research_write::bind(&conn, fence, id, &sources, None, None).await {
-                let _ = conn.execute("ROLLBACK", ()).await;
+            if let Err(error) = research_write::bind(conn, fence, id, &sources, None, None).await {
                 return Err(error);
             }
-        }
-        commit_or_rollback(&conn)
-            .await
-            .map_err(|e| WenlanError::VectorDb(format!("insert_page commit: {e}")))?;
-        drop(conn);
-
-        // Wikilink graph refresh runs after the row + sources are committed
-        // so a failure here can't roll back the page itself. Same trade-off
-        // as update_page_content: link index is recoverable on the next save.
-        if let Err(e) = self.refresh_page_wikilinks(id, content).await {
-            log::warn!("[page-links] refresh failed for new page {id}: {e}");
         }
         Ok(true)
     }
