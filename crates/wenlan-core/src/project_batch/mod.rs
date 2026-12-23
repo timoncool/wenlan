@@ -79,6 +79,9 @@ struct Project {
     /// The original document remains in the ledger, including mixed records.
     #[serde(default)]
     structured_turns: bool,
+    /// Distinguish public source identifiers from values. Legacy profiles keep their original ledger.
+    #[serde(default)]
+    source_symbols: bool,
     #[serde(default)]
     snapshot: Option<PathBuf>,
     #[serde(default)]

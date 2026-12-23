@@ -3,6 +3,8 @@ use std::collections::BTreeSet;
 #[path = "holds.rs"]
 mod holds;
 pub use holds::audit_holds;
+#[path = "source_symbols.rs"]
+mod source_symbols;
 #[allow(dead_code)]
 pub(super) mod chats {
     use super::*;
@@ -462,9 +464,10 @@ static NOISE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?im)^(?:PS [a-z]:\\| *Compiling \S+ v\d|OpenAI Codex v|>>> SENDER USER MESSAGES|(?:\[\d+\] )?tool exec result:|cargo:rerun-if-|<environment_context>|<guardian_|<tool_result|<tool_use|<local-command|<system-reminder>|<subagent_notification>|<permissions instructions>|# AGENTS\.md instructions|Chunk ID: \w+|Process exited with code \d)|\x00|\u{fffd}").unwrap()
 });
 pub(super) fn unsafe_text(t: &str) -> bool {
-    SECRET.is_match(t) || NOISE.is_match(t)
+    source_symbols::suspect(t) || NOISE.is_match(t)
 }
 pub(super) struct Policy {
+    symbols: bool,
     roots: Regex,
     anchors: Regex,
     other: Regex,
@@ -481,6 +484,7 @@ impl Policy {
             }
         };
         let me = Self {
+            symbols: p.source_symbols,
             roots: Regex::new(&p.roots)?,
             anchors: Regex::new(&p.anchors)?,
             other: Regex::new(&p.other_topics)?,
@@ -616,7 +620,29 @@ impl Policy {
         }) {
             d.text = crate::privacy::redact_pii(&d.text);
         }
-        if SECRET.is_match(&d.text) || crate::quality_gate::check_credentials(&d.text).is_some() {
+        let flagged = if self.symbols
+            && SECRET.is_match(&d.text)
+            && d.origins.iter().any(|o| {
+                matches!(
+                    o.kind.as_str(),
+                    "code"
+                        | "test"
+                        | "pinned-source"
+                        | "module-source"
+                        | "files"
+                        | "git-primary"
+                        | "git-linked"
+                        | "docs"
+                        | "research"
+                        | "archive-version"
+                )
+            }) {
+            source_symbols::project_source(&mut d.text);
+            source_symbols::suspect(&d.text)
+        } else {
+            SECRET.is_match(&d.text)
+        };
+        if flagged || crate::quality_gate::check_credentials(&d.text).is_some() {
             return "hold:secrets".into();
         }
         if attributed.is_none() && d.origins.iter().any(|o| self.other.is_match(&path(o))) {

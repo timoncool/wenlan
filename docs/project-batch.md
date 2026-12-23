@@ -213,6 +213,15 @@ Flags may overlap. A mention is a lead, not clearance to send a document.
 This report includes neither matched literals nor local paths and never
 changes an admission decision.
 
+For source projects enable `"source_symbols": true` in the project profile
+to distinguish exact public API names (for example `hf_hub_download` and
+specific OpenSSL calls) from token-like strings. This is not a prefix
+exception. The rest of the document is still scanned. Recognized HF secret
+references in CI templates become markers, not resolved values. Binary
+data URIs require the attachment recognizer; ordinary text encoded as base64
+does not qualify. Unknown credential hits and private files stay local.
+Use a staged projection to compare changes before adopting it.
+
 `trace [--projection <id>] [--document <digest-prefix>]` is read-only.
 It validates the ledger and the materialized request bodies, including
 reserved packets carried into a staged projection. Use at least 16 hex

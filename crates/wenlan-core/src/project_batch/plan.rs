@@ -356,7 +356,7 @@ fn redact_transfer(text: &mut String) {
 // Preserve the enclosing source, symbol and attachment identity. An embedded
 // PNG / compiled Wasm blob isn't text for the LLM. Neither size nor entropy
 // alone warrants removing a block. The unmodified bytes stay in the source.
-fn compact_embedded_data(text: &mut String) {
+pub(super) fn compact_embedded_data(text: &mut String) {
     use base64::{engine::general_purpose::STANDARD, Engine};
     if text.len() < 600 {
         return;
