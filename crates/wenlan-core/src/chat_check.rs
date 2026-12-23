@@ -597,23 +597,6 @@ pub async fn fact_context(
             }
         }
     }
-    let mut topics = Vec::new();
-    if fusion && std::env::var("WENLAN_PROJECT_TOPICS").as_deref() == Ok("1") {
-        match db.project_topic_candidates(prompt, scope, width * 3).await {
-            Ok(rows) => {
-                for (id, chunk) in rows {
-                    if leave_out.contains(&id) || topics.iter().any(|(k,_)| k == &id) {
-                        continue;
-                    }
-                    if !picked.contains(&id) {
-                        picked.push(id.clone());
-                    }
-                    topics.push((id,chunk));
-                }
-            }
-            Err(e) => log::warn!("whole-topic recall unavailable: {e}"),
-        }
-    }
     // The whole memory, read again in the same scope, for its full text and
     // version; one the scope does not hold is not handed out.
     let memories = db.get_memories_by_source_ids_scoped(&picked, scope).await?;
@@ -622,25 +605,61 @@ pub async fn fact_context(
     // Fuse the existing document order with matches in claims themselves.
     // Only project rows move, never a normal memory, and every candidate
     // still passes live topic, scope, citation and evidence checks below.
+    let mut statements = std::collections::HashMap::new();
     if fusion {
-        let ranks: Vec<_> = picked.iter().filter_map(|id| {
-            let item = memories.iter().find(|m| &m.source_id == id)?;
-            if item.source_agent.as_deref() != Some(crate::project_batch::PAGE_AGENT) {
-                return None;
+        let priority = std::env::var("WENLAN_PROJECT_EVIDENCE").as_deref() == Ok("1");
+        let mut ranks = Vec::new();
+        let mut coverage = std::collections::HashMap::new();
+        for item in &memories {
+            if item.source_agent.as_deref() == Some(crate::project_batch::PAGE_AGENT) {
+                let mut shared = None;
+                let found = score_statement(&item.content, &item.title, &query, floor, priority, &mut shared);
+                coverage.insert(&item.source_id, shared);
+                statements.insert(&item.source_id, found);
             }
-            let weight = ranked_statement(&item.content, &item.title, &query, floor)
-                .map(|(weight, _)| weight);
-            Some((id.clone(), weight))
-        }).collect();
-        let chunk_ids = hits.iter().map(|h| h.source_id.as_str()).collect::<HashSet<_>>();
-        fuse_project_order(&mut picked, ranks, &chunk_ids, &topics);
+        }
+        for id in &picked {
+            if let Some(found) = statements.get(id) {
+                ranks.push((id.clone(), found.as_ref().map(|(weight, _)| *weight)));
+            }
+        }
+        if priority {
+            // Preserve ordinary memories and break ties by the initial retrieval rank.
+            ranks.sort_by_key(|(_,weight)| std::cmp::Reverse(*weight));
+            // Keep equally strong evidence together. If there is a single
+            // winner, reserve the next project slot for the original RRF
+            // leader instead of displacing it with a weaker statement.
+            if ranks.len() > 1 && ranks[0].1 != ranks[1].1 {
+                let mut original = picked.clone();
+                let plain = picked.iter().filter_map(|id| {
+                    coverage.get(id).map(|weight| (id.clone(), *weight))
+                }).collect();
+                fuse_project_order(&mut original, plain);
+                let leader = original.iter().find(|id| statements.get(*id).is_some_and(Option::is_some));
+                if let Some(i) = leader.and_then(|first| ranks.iter().position(|(id,_)| id == first)) {
+                    if i > 1 {
+                        ranks[1..=i].rotate_right(1);
+                    }
+                }
+            }
+            let mut slots = picked.iter_mut().filter(|id| statements.contains_key(&**id));
+            for ((id,_), dest) in ranks.into_iter().zip(&mut slots) {
+                *dest = id;
+            }
+        } else {
+            fuse_project_order(&mut picked, ranks);
+        }
     }
     for id in &picked {
         let Some(memory) = memories.iter().find(|m| &m.source_id == id) else {
             continue;
         };
         if memory.source_agent.as_deref() == Some(crate::project_batch::PAGE_AGENT) {
-            let Some(fact) = project_statement(&memory.content, &memory.title, &query, floor)
+            let Some(fact) = (if fusion {
+                statements.remove(id).flatten().map(|(_, text)| text)
+            } else {
+                project_statement(&memory.content, &memory.title, &query, floor)
+            })
             else {
                 continue;
             };
@@ -654,10 +673,8 @@ pub async fn fact_context(
             };
             // OKF source pages can cite a particular chunk, not the document ID.
             let mut found = false;
-            let locators = hits.iter().filter(|h| &h.source_id == id).map(|h| &h.id)
-                .chain(topics.iter().filter(|(k,_)| k == id).map(|(_,chunk)| chunk));
-            for locator in locators {
-                let mut pages = db.get_pages_for_memory(locator).await?;
+            for hit in hits.iter().filter(|h| &h.source_id == id) {
+                let mut pages = db.get_pages_for_memory(&hit.id).await?;
                 if pages.is_empty() {
                     pages = db.get_pages_for_memory(id).await?;
                 }
@@ -703,14 +720,12 @@ pub async fn fact_context(
 }
 
 // Do not include raw evidence, filenames, logs or graph markup in prompts.
-fn fuse_project_order(picked: &mut [String], mut ranks: Vec<(String, Option<usize>)>,
-    chunk_ids: &HashSet<&str>, topics: &[(String,String)]) {
-    let slots: Vec<_> = picked.iter().enumerate().filter_map(|(i,id)| ranks.iter().any(|(r,_)| r == id).then_some(i)).collect();
-    let base: Vec<_> = ranks.iter().filter(|(id,_)| chunk_ids.contains(id.as_str())).map(|(id, _)| id.clone()).collect();
-    let pages = topics.iter().filter(|(k,_)| ranks.iter().any(|(id,_)| id==k)).map(|(k,_)| k.clone()).collect();
+fn fuse_project_order(picked: &mut [String], mut ranks: Vec<(String, Option<usize>)>) {
+    let base: Vec<_> = ranks.iter().map(|(id, _)| id.clone()).collect();
+    let slots: Vec<_> = picked.iter().enumerate().filter_map(|(i,id)| base.contains(id).then_some(i)).collect();
     ranks.sort_by_key(|(_,score)| std::cmp::Reverse(*score));
     let claims = ranks.into_iter().filter_map(|(id,score)| score.map(|_| id)).collect();
-    let fused = crate::retrieval::fact_channel::rrf_merge_ids(&[base, claims, pages], slots.len());
+    let fused = crate::retrieval::fact_channel::rrf_merge_ids(&[base, claims], slots.len());
     for (i,id) in slots.into_iter().zip(fused) {
         picked[i] = id;
     }
@@ -719,13 +734,8 @@ fn fuse_project_order(picked: &mut [String], mut ranks: Vec<(String, Option<usiz
 #[test]
 fn fusion_keeps_nonproject_positions_and_all_candidates() {
     let mut ids = ["quoted","ordinary","partial","best"].map(String::from);
-    let base = HashSet::from(["quoted","partial","best"]);
-    fuse_project_order(&mut ids, vec![("quoted".into(),None),("partial".into(),Some(3)),("best".into(),Some(6))], &base, &[]);
+    fuse_project_order(&mut ids, vec![("quoted".into(),None),("partial".into(),Some(3)),("best".into(),Some(6))]);
     assert_eq!(ids, ["best","ordinary","partial","quoted"]);
-    let mut ids = ["quoted","ordinary","whole"].map(String::from);
-    fuse_project_order(&mut ids, vec![("quoted".into(),None),("whole".into(),Some(4))],
-        &base, &[("whole".into(),"chunk".into())]);
-    assert_eq!(ids, ["whole","ordinary","quoted"]);
 }
 
 fn project_statement(
@@ -734,14 +744,16 @@ fn project_statement(
     query: &HashSet<String>,
     floor: FactFloor,
 ) -> Option<String> {
-    ranked_statement(body, title, query, floor).map(|(_, text)| text)
+    score_statement(body, title, query, floor, false, &mut None).map(|(_, text)| text)
 }
 
-fn ranked_statement(
+fn score_statement(
     body: &str,
     title: &str,
     query: &HashSet<String>,
     floor: FactFloor,
+    priority: bool,
+    coverage: &mut Option<usize>,
 ) -> Option<(usize, String)> {
     let subject = tokens(title);
     body.lines()
@@ -771,9 +783,35 @@ fn ranked_statement(
             if shared < floor.shared_words || own == 0 {
                 return None;
             }
-            Some((shared, format!("[{kind}] {title}: {claim}")))
+            *coverage = (*coverage).max(Some(shared));
+            let weight = if priority {
+                // Only origin metadata before the first quotation is trusted for
+                // ranking. Never score query matches inside a citation.
+                let header = proof.split_once('«')?.0;
+                let primary = header.split(" · ").any(|field| {
+                    matches!(field.split_whitespace().next(),
+                        Some("code" | "docs" | "memory" | "skill" | "release"))
+                });
+                2 * shared + 3 * usize::from(primary)
+            } else {
+                shared
+            };
+            Some((weight, format!("[{kind}] {title}: {claim}")))
         })
         .max_by_key(|x| x.0)
+}
+
+#[test]
+fn evidence_boost_never_qualifies_a_quote_or_changes_conditions() {
+    let query = tokens("alpha release gate");
+    let raw = "- **rule** · alpha release gate only if signed — Источники: project · code 2026 «record»";
+    let ordinary = raw.replace("code 2026 «record»","notes 2026 «code 2026»");
+    let score = |body: &str| score_statement(body,"topic",&query,FACT_FLOOR,true,&mut None);
+    let (weight, fact) = score(raw).unwrap();
+    assert!(weight > score(&ordinary).unwrap().0);
+    assert!(fact.ends_with("only if signed"));
+    assert!(score(&raw.replace("alpha release gate","release gate")).is_none());
+    assert!(score(&raw.replace("rule","proposal")).is_none());
 }
 
 #[test]

@@ -537,3 +537,33 @@ reply, packet digest, 1-based position and ordinal after section unpacking.
 Multiple origins must not be interpreted as independent corroboration.
 The file is marked unapproved; replaying the same snapshot checks an
 existing file rather than replacing it. It is not an admission receipt.
+
+### Project context ranking (model-free server)
+
+For the dedicated `WENLAN_BATCH_ONLY=1` server, use
+`WENLAN_PROJECT_FOCUS=1` (Russian question stop words),
+`WENLAN_PROJECT_FUSION=1` (rank project statements separately),
+`WENLAN_PROJECT_EVIDENCE=1` and `WENLAN_FACT_CHANNEL_LIMIT=40`.
+These are server settings, not fields to add to a user's prompt.
+The last setting sizes the candidate pool, not the number of facts
+injected or the amount of material admitted. Leave it unset on unrelated
+servers. The mode requires a project read snapshot without an embedder.
+
+Only statements passing the original word, evidence and status gates
+are ranked. Content and title coverage count two points per shared
+term. A primary source label (code, docs, memory, skill or release)
+before the first quotation adds three points, enough to overcome one
+missing match, not two. This is a ranking heuristic, not a truth test.
+A clear winner shares the available slots with the original reciprocal
+rank leader; tied winners retain their retrieval order. Ordinary memory
+slots and downstream scope, page and citation checks remain in place.
+Unset `WENLAN_PROJECT_EVIDENCE` to return to the previous fusion.
+
+To compare both orders, set `WENLAN_QA_DB` to a WAL database,
+`WENLAN_QA_SPACE` to the project, and `WENLAN_QA_SUITES` to a
+platform path list of independent JSON arrays (id, prompt, expect,
+forbidden). Run `cargo test -p wenlan-core --lib compare_project_channels -- --ignored --nocapture`.
+The diagnostic opens the live database read-only. It scores regexes
+after recall and prints counts and timing, never answers. A passing
+process is not a quality assertion. Check the per-case counts, unrelated
+prompts, latency and the deployed UserPromptSubmit path separately.
