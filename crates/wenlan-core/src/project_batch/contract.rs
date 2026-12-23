@@ -116,6 +116,26 @@ fn literal_daily_cron_is_an_exact_source_not_a_numeric_guess() {
     assert_eq!(clocks("03:17", "cron: 17 3 * * 2"), "03:17");
     assert_eq!(clocks("03:17", "version: 17 3 * * *"), "03:17");
 }
+fn separate_units(text: &str) -> String {
+    // "12개월", "95か国": the Unicode word boundary does not separate
+    // East Asian counters from decimal literals. Never split identifiers.
+    static BOUNDARY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"([0-9])([\p{Hangul}\p{Han}\p{Hiragana}\p{Katakana}])").unwrap()
+    });
+    BOUNDARY.replace_all(text, "$1 $2").into_owned()
+}
+#[test]
+fn multilingual_units_do_not_turn_identifiers_or_substrings_into_numbers() {
+    assert_eq!(
+        separate_units("12개월 95か国 17日 CUDA12x 4.5"),
+        "12 개월 95 か国 17 日 CUDA12x 4.5"
+    );
+    let src = json!([{"text":"1, 3, 6 또는 12개월"}]);
+    let mut x = json!({"state":"observed","claim":"12 месяцев","topic":"Подписка","evidence":[{"part":1,"quote":"1, 3, 6 또는 12개월"}],"edges":[]});
+    assert!(check_item(src.as_array().unwrap(), &x).is_ok());
+    x["claim"] = json!("2 месяца");
+    assert!(check_item(src.as_array().unwrap(), &x).is_err());
+}
 pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
     let mut cited = vec![];
     let claim = string(item, "claim")?;
@@ -139,10 +159,12 @@ pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
     }
     let proof = quotes.join("\n").to_lowercase();
     static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d+(?:[.,]\d+)*\b").unwrap());
-    let normalized = clocks(claim, &proof);
+    let normalized = separate_units(&clocks(claim, &proof));
+    let numeric_proof = separate_units(&proof);
     for n in NUM.find_iter(&normalized) {
         ensure!(
-            NUM.find_iter(&proof).any(|a| a.as_str() == n.as_str()),
+            NUM.find_iter(&numeric_proof)
+                .any(|a| a.as_str() == n.as_str()),
             "number missing from citation"
         )
     }

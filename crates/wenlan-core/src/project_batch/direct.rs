@@ -193,6 +193,49 @@ fn heading_is_metadata_not_a_general_skip() {
     v["file"] = json!("a.py");
     assert!(!structure(&v));
 }
+// Never silently change the model reply. A literal inclusive lower bound
+// in the evidence overrides an exclusive translation of the same quantity
+// in the derived view only; ambiguous translations need a human decision.
+fn reviewed_bounds(c: &mut V) -> Result<bool> {
+    let before = c["claim"].as_str().context("claim")?;
+    if !before.contains("более чем в ") {
+        return Ok(false);
+    }
+    let mut after = before.to_owned();
+    static COUNTRIES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b([0-9]+)\s*(?:개국\s*이상|[かカヶ]国以上)").unwrap());
+    for ev in c["evidence"].as_array().context("evidence")? {
+        let q = ev["quote"].as_str().context("quote")?;
+        for caps in COUNTRIES.captures_iter(q) {
+            let n = &caps[1];
+            after = after.replace(
+                &format!("более чем в {n} странах"),
+                &format!("как минимум в {n} странах"),
+            );
+        }
+    }
+    if after == before {
+        return Ok(false);
+    }
+    c["claim"] = json!(after);
+    Ok(true)
+}
+#[test]
+fn preserve_threshold_without_altering_other_languages() {
+    for (q, revised) in [
+        ("95개국 이상", true),
+        ("95 か国以上", true),
+        ("más de 95 países", false),
+        ("195개국 이상", false),
+    ] {
+        let mut c = json!({"claim":"Доступно более чем в 95 странах","evidence":[{"quote":q}]});
+        assert_eq!(reviewed_bounds(&mut c).unwrap(), revised);
+        assert_eq!(
+            c["claim"].as_str().unwrap().contains("как минимум"),
+            revised
+        )
+    }
+}
 fn supported(check: &V, src: &[V]) -> Result<V> {
     let report = &check["report"];
     ensure!(check["invalid"] == json!([]), "invalid source or line");
@@ -224,15 +267,20 @@ fn supported(check: &V, src: &[V]) -> Result<V> {
         "incomplete claim review"
     );
     let mut accepted = vec![];
+    let mut corrections = vec![];
     for fact in facts {
         let c = &fact["candidate"];
         ensure!(
             c["claim"].as_str().is_some_and(russian) && fact["corrections"] == json!([]),
             "wrong language or attribution"
         );
-        accepted.push(c);
+        let mut derived = c.clone();
+        if reviewed_bounds(&mut derived)? {
+            corrections.push(json!({"item":fact["index"],"reason":"preserve inclusive bound","before":c["claim"],"after":derived["claim"]}));
+        }
+        accepted.push(derived);
     }
-    Ok(json!({"items":accepted,"skipped":headings}))
+    Ok(json!({"items":accepted,"skipped":headings,"corrections":corrections}))
 }
 fn hash_id(x: &V) -> Result<&str> {
     x.as_str()
@@ -394,7 +442,7 @@ pub async fn respond(
     );
     let dir = root.join("direct");
     let _guard = lock(&dir)?;
-    let q: V = read(&root.join("queue.json"))?;
+    let q = queue_snapshot(root)?;
     let (m, _) = active(root)?;
     let p = m.packets.get(ordinal - 1).context("unknown packet")?;
     let job = &q["jobs"][&p.digest];
@@ -403,14 +451,27 @@ pub async fn respond(
         q["plan"] == plan && read::<V>(&root.join("verified.json"))?["sha"] == plan,
         "plan not verified"
     );
-    ensure!(
-        job["phase"] == "review" && job["provider_status"] == "completed",
-        "only completed packets needing repair"
-    );
-    ensure!(
-        job["checked_hash"] == sha(fs::read(root.join(format!("{}.checked.json", p.digest)))?),
-        "wrong validation receipt"
-    );
+    if job.is_null() {
+        ensure!(
+            q["jobs"].as_object().context("jobs")?.is_empty() && m.stats["wire_version"] == 2
+                || q["projection"].is_string()
+                    && q["jobs"]
+                        .as_object()
+                        .context("jobs")?
+                        .values()
+                        .all(|j| j["phase"] == "verified" || j["phase"] == "review"),
+            "unadopted or active legacy generation"
+        );
+    } else {
+        ensure!(
+            job["phase"] == "review" && job["provider_status"] == "completed",
+            "cannot repeat pending or verified material"
+        );
+        ensure!(
+            job["checked_hash"] == sha(fs::read(root.join(format!("{}.checked.json", p.digest)))?),
+            "wrong validation receipt"
+        );
+    }
     let state = dir.join("cursor.json");
     let mut cursor: V = if state.exists() {
         read(&state)?
@@ -418,6 +479,14 @@ pub async fn respond(
         json!({"plan":plan,"packets":{},"history":[]})
     };
     ensure!(cursor["plan"] == plan, "schedule mismatch");
+    ensure!(
+        cursor["packets"]
+            .as_object()
+            .context("packets")?
+            .keys()
+            .all(|id| m.packets.iter().any(|pkt| pkt.digest == *id)),
+        "direct input orphaned by schedule change"
+    );
     let mut parts = vec![];
     let mut ids = vec![];
     let mut row = 0;

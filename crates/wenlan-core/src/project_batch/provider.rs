@@ -441,6 +441,17 @@ pub fn adopt(root: &Path, digest: &str) -> Result<V> {
         ids.len() == m.packets.len() && q.jobs.keys().all(|k| ids.contains(k.as_str())),
         "reservation identities changed"
     );
+    let direct = root.join("direct/cursor.json");
+    if direct.exists() {
+        ensure!(
+            read::<V>(&direct)?["packets"]
+                .as_object()
+                .context("direct payments")?
+                .keys()
+                .all(|id| ids.contains(id.as_str())),
+            "projection would orphan direct work"
+        );
+    }
     let docs = BufReader::new(fs::File::open(ledger)?)
         .lines()
         .map(|s| Ok(serde_json::from_str::<Entry>(&s?)?))

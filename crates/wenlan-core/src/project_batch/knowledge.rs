@@ -425,7 +425,7 @@ pub fn materialize(root: &Path) -> Result<V> {
     let (m, ledger) = active(root)?;
     let profile = frozen_profile(root, &m)?;
     let labels = plan::label_rules(&profile)?;
-    let queue: V = read(&root.join("queue.json"))?;
+    let queue = queue_snapshot(root)?;
     ensure!(
         queue["plan"] == sha(fs::read(root.join("plan.json"))?),
         "wrong queue"

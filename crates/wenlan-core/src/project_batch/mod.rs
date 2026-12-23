@@ -304,10 +304,24 @@ fn frozen_profile(root: &Path, m: &Manifest) -> Result<Project> {
     anyhow::bail!("matching project settings not found")
 }
 fn active(root: &Path) -> Result<(Manifest, PathBuf)> {
-    let q: V = read(&root.join("queue.json"))?;
+    let q = queue_snapshot(root)?;
     if let Some(id) = q["projection"].as_str() {
         projection(root, id)
     } else {
         Ok((load(root)?, root.join("ledger.jsonl")))
     }
+}
+
+// A freshly verified project needs no Batch API job to use Responses.
+fn queue_snapshot(root: &Path) -> Result<V> {
+    let path = root.join("queue.json");
+    if path.exists() {
+        return read(&path);
+    }
+    let id = sha(fs::read(root.join("plan.json"))?);
+    ensure!(
+        read::<V>(&root.join("verified.json"))?["sha"] == id,
+        "verify the prepared sources first"
+    );
+    Ok(json!({"plan":id,"jobs":{}}))
 }
