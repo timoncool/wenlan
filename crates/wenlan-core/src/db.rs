@@ -6007,6 +6007,11 @@ impl MemoryDB {
             .map_err(|e| WenlanError::VectorDb(format!("project sync indexes: {e}")))?;
             project_writes::install_lookup(&db).await?;
             project_writes::install_alias_lookup(&db).await?;
+            project_writes::install_edge_generation_lookup(&db).await?;
+            // Dedicated bulk import only: amortize checkpoints across groups.
+            // Keep the durability level, commit boundary and WAL safety net.
+            db.execute_batch("PRAGMA wal_autocheckpoint=16384;")
+                .await.map_err(|e| WenlanError::VectorDb(format!("import WAL: {e}")))?;
         }
         if recovery == MemoryEmbeddingRecovery::AtOpen {
             instance

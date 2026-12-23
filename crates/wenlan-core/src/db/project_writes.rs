@@ -158,6 +158,70 @@ INSERT OR IGNORE INTO project_page_sources_v1(page_id,source_key)
     commit_or_rollback(conn).await.map_err(failed)?;
     Ok(())
 }
+// Match the shipped migration exactly (modulo whitespace). Never replace
+// an unknown trigger, or execute SQL read from sqlite_schema.
+const ORIGINAL_EDGE_INVALIDATION: &str = "CREATE TRIGGER m4_page_community_edge_update_invalidate
+AFTER UPDATE OF src_id, src_kind, dst_id, dst_kind, edge_type,
+grounded, valid_until, lineage, space ON edges
+WHEN OLD.edge_type IN ('mentions','cites')
+OR NEW.edge_type IN ('mentions','cites')
+BEGIN
+UPDATE page_community_route_inputs
+SET generation=generation + 1
+WHERE (
+OLD.edge_type IN ('mentions','cites')
+AND OLD.valid_until IS NULL
+AND (
+(OLD.src_kind='page' AND OLD.dst_kind='memory'
+AND page_id=OLD.src_id)
+OR (OLD.src_kind='memory' AND OLD.dst_kind='page'
+AND page_id=OLD.dst_id)
+)
+)
+OR (
+NEW.edge_type IN ('mentions','cites')
+AND NEW.valid_until IS NULL
+AND (
+(NEW.src_kind='page' AND NEW.dst_kind='memory'
+AND page_id=NEW.src_id)
+OR (NEW.src_kind='memory' AND NEW.dst_kind='page'
+AND page_id=NEW.dst_id)
+)
+);
+END";
+
+fn bounded_edge_invalidation() -> String {
+    // Every successful branch already requires one of these four IDs.
+    // An IN lookup retains the original predicate and bumps an unchanged
+    // endpoint only once, including a live -> live refresh.
+    ORIGINAL_EDGE_INVALIDATION
+        .replacen("WHERE (", "WHERE page_id IN (OLD.src_id, OLD.dst_id, NEW.src_id, NEW.dst_id) AND ((", 1)
+        .replacen(");\nEND", "));\nEND", 1)
+}
+
+pub(super) async fn install_edge_generation_lookup(conn: &Conn) -> Done {
+    let current = {
+        let mut rows = conn.query(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name='edges'
+             AND name='m4_page_community_edge_update_invalidate'", ()
+        ).await.map_err(failed)?;
+        let Some(row) = rows.next().await.map_err(failed)? else { return Ok(()) };
+        row.get::<String>(0).map_err(failed)?
+    };
+    if !current.split_whitespace().eq(ORIGINAL_EDGE_INVALIDATION.split_whitespace()) {
+        return Ok(());
+    }
+    let ddl = format!(
+        "SAVEPOINT project_generation; DROP TRIGGER m4_page_community_edge_update_invalidate;
+         {}; RELEASE project_generation;", bounded_edge_invalidation()
+    );
+    if let Err(e) = conn.execute_batch(&ddl).await {
+        let _ = conn.execute_batch("ROLLBACK TO project_generation; RELEASE project_generation;").await;
+        return Err(failed(e));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(super) struct Dispatch {
     owner: Weak<tokio::sync::Mutex<Conn>>,
@@ -589,6 +653,41 @@ async fn local_db() -> (MemoryDB, tempfile::TempDir) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn changed_edge_invalidates_both_live_pages_exactly_once_without_a_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = libsql::Builder::new_local(dir.path().join("triggers.db"))
+            .build().await.unwrap();
+        let conn = database.connect().unwrap();
+        conn.execute_batch("CREATE TABLE page_community_route_inputs(page_id TEXT PRIMARY KEY, generation INTEGER);
+            CREATE TABLE edges(src_id TEXT, src_kind TEXT, dst_id TEXT, dst_kind TEXT, edge_type TEXT, grounded, valid_until, lineage, space);
+            INSERT INTO page_community_route_inputs VALUES ('a',0),('b',0),('memory',0);
+            INSERT INTO edges VALUES ('a','page','memory','memory','cites',1,NULL,NULL,'s');")
+            .await.unwrap();
+        conn.execute_batch(ORIGINAL_EDGE_INVALIDATION).await.unwrap();
+        install_edge_generation_lookup(&conn).await.unwrap();
+        install_edge_generation_lookup(&conn).await.unwrap();
+        let mut rows = conn.query("SELECT sql FROM sqlite_schema WHERE name='m4_page_community_edge_update_invalidate'", ()).await.unwrap();
+        let sql = rows.next().await.unwrap().unwrap().get::<String>(0).unwrap();
+        assert!(sql.contains("page_id IN (OLD.src_id, OLD.dst_id, NEW.src_id, NEW.dst_id)"));
+        drop(rows);
+        for (change, expected) in [
+            ("grounded=0", "1,0,0"),
+            ("src_id='b'", "2,1,0"),
+            ("src_kind='memory',src_id='memory',dst_kind='page',dst_id='a',edge_type='mentions'", "3,2,0"),
+            ("valid_until=1", "4,2,0"),
+            ("dst_id='b'", "4,2,0"),
+            ("valid_until=NULL", "4,3,0"),
+            ("edge_type='relates'", "4,4,0"),
+            ("dst_id='a'", "4,4,0"),
+        ] {
+            conn.execute(&format!("UPDATE edges SET {change}"), ()).await.unwrap();
+            let mut rows = conn.query("SELECT group_concat(generation) FROM
+                (SELECT generation FROM page_community_route_inputs ORDER BY page_id)", ()).await.unwrap();
+            assert_eq!(rows.next().await.unwrap().unwrap().get::<String>(0).unwrap(), expected);
+        }
+    }
 
     #[tokio::test]
     async fn import_reader_is_query_only_does_not_wait_for_writer_and_keeps_its_snapshot() {
