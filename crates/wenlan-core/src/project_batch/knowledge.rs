@@ -79,6 +79,7 @@ struct Pages(
     BTreeMap<(String, String), BTreeSet<String>>,
     BTreeMap<String, BTreeSet<Edge>>,
     BTreeSet<(String, String)>,
+    bool, // product projection: raw code stays in verified receipts only
 );
 
 fn render_page(
@@ -137,6 +138,7 @@ impl Pages {
             let mut notes = BTreeSet::new();
             let mut current_source = true;
             let mut dated_notes_only = true;
+            let mut implementation = Vec::new();
             for q in item["evidence"].as_array().context("no citations")? {
                 let i = q["part"].as_u64().context("no part")? as usize - 1;
                 let part = &refs[i];
@@ -149,6 +151,10 @@ impl Pages {
                     && o.kind != "test"
                     && !o.kind.contains("draft");
                 let quote = statement_text(q["quote"].as_str().context("no quotation")?);
+                let quote = if self.3 && matches!(o.kind.as_str(), "code" | "test") {
+                    implementation.push(quote);
+                    format!("свидетельство {}", &sha(q["quote"].as_str().unwrap())[..16])
+                } else { quote };
                 let names = src[i]["components"]
                     .as_array()
                     .into_iter()
@@ -202,6 +208,10 @@ impl Pages {
                 let a = edge["from"].as_str().context("no subject")?.trim();
                 let b = edge["to"].as_str().context("no object")?.trim();
                 let relation = plain(edge["relation"].as_str().context("no predicate")?);
+                if self.3 && (relation == "calls" || implementation.iter().any(|q|
+                    super::graph::implementation_symbol(q, a) || super::graph::implementation_symbol(q, b))) {
+                    continue;
+                }
                 if dated_notes_only
                     || !matches!(state, "observed" | "implemented" | "release" | "rule")
                 {
@@ -513,6 +523,12 @@ fn verified_pages_have_native_links_provenance_and_stable_identity() -> Result<(
         end: text.len(),
     };
     let mut pages = Pages::default();
+    let mut product = Pages::default();
+    product.3 = true;
+    product.accept(source.as_array().unwrap(), &v, std::slice::from_ref(&part), std::slice::from_ref(&e))?;
+    let line = product.0.values().flatten().next().unwrap();
+    assert!(line.contains("MIN: 96") && line.contains(&sha(text)[..16]));
+    assert!(!line.contains("const MIN") && product.1.is_empty());
     pages.accept(source.as_array().unwrap(), &v, &[part], &[e])?;
     assert_eq!(pages.write(root.path(), "Wenlan")?, 3);
     assert_eq!(pages.write(root.path(), "Wenlan")?, 3);
@@ -1126,6 +1142,7 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
     let mut seen = HashSet::new();
     let mut replayed = HashSet::new();
     let mut pages = Pages::default();
+    pages.3 = std::env::var("WENLAN_PRODUCT_SPACE").is_ok_and(|s| !s.is_empty() && s == m.project);
     let mut n = 0;
     let mut packets = 0;
     let mut direct_parts = 0;

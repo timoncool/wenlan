@@ -270,6 +270,24 @@ async fn entity(
     Ok(out.id)
 }
 
+// Require a source-level use of the exact name, not just a substring
+// or the fact that the evidence happened to come from a source file.
+pub(super) fn implementation_symbol(text: &str, name: &str) -> bool {
+    if name.is_empty() { return false; }
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(i, _)| {
+        let left = &text[..i];
+        let right = &text[i+name.len()..];
+        if left.ends_with(ident) || right.starts_with(ident) { return false; }
+        let tail = right.trim_start();
+        left.ends_with('.') || left.ends_with("::")
+            || ["fn ", "const ", "let ", "class ", "struct ", "function ", "var ", "enum "]
+                .iter().any(|s| left.ends_with(s))
+            || tail.starts_with('(') || tail.starts_with("::") || right.starts_with('.')
+            || (name.contains('.') && (tail.starts_with('=') || tail.starts_with(',') || tail.starts_with(')')))
+    })
+}
+
 async fn insert(
     db: &MemoryDB,
     space: &str,
