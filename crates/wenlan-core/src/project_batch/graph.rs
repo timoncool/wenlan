@@ -261,9 +261,9 @@ async fn entity(
         EXACT,
     )
     .await?;
-    let saved = db.get_entity_detail(&out.id).await?.entity;
+    let (canonical, owner) = db.project_entity_identity(&out.id).await?;
     ensure!(
-        saved.space.as_deref() == Some(space) && saved.name.to_lowercase() == name.to_lowercase(),
+        owner.as_deref() == Some(space) && canonical.to_lowercase() == name.to_lowercase(),
         "entity name or space conflict"
     );
     ids.insert(name.to_owned(), out.id.clone());

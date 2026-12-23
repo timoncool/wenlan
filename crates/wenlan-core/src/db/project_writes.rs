@@ -44,6 +44,69 @@ pub(super) async fn indexed(conn: &Conn) -> Result<bool, WenlanError> {
         == 4)
 }
 
+// The page JSON is authoritative. A row represents membership, not an
+// assertion that an alias is exact: origin, archived ownership and priority
+// are checked against the live tables at lookup time, just as in the scan.
+pub(super) async fn alias_indexed(conn: &Conn) -> Result<bool, WenlanError> {
+    let mut rows = conn.query(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE
+           (type='table' AND name='project_entity_aliases_v1')
+           OR (type='trigger' AND name IN
+             ('project_alias_insert_v1','project_alias_update_v1','project_alias_delete_v1'))", ()
+    ).await.map_err(failed)?;
+    Ok(rows.next().await.map_err(failed)?.ok_or_else(|| failed("alias index status"))?
+        .get::<i64>(0).map_err(failed)? == 4)
+}
+
+pub(super) async fn install_alias_lookup(conn: &Conn) -> Done {
+    if alias_indexed(conn).await? {
+        return Ok(());
+    }
+    conn.execute("BEGIN IMMEDIATE", ()).await.map_err(failed)?;
+    if let Err(e) = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS project_entity_aliases_v1 (
+            page_id TEXT NOT NULL, alias TEXT NOT NULL, PRIMARY KEY(page_id,alias)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_project_by_alias_v1
+            ON project_entity_aliases_v1(alias,page_id);
+         CREATE INDEX IF NOT EXISTS idx_project_entity_title_v1
+            ON pages(LOWER(title)) WHERE kind='entity' AND status='active';
+         CREATE INDEX IF NOT EXISTS idx_project_auto_alias_v1
+            ON entity_alias_sources(alias,entity_id) WHERE source='auto';
+         CREATE TRIGGER IF NOT EXISTS project_alias_insert_v1 AFTER INSERT ON pages
+         WHEN NEW.kind='entity'
+         BEGIN
+           DELETE FROM project_entity_aliases_v1 WHERE page_id=NEW.id;
+           INSERT INTO project_entity_aliases_v1(page_id,alias)
+             SELECT DISTINCT NEW.id,j.value FROM json_each(NEW.aliases) j WHERE j.type='text';
+         END;
+         CREATE TRIGGER IF NOT EXISTS project_alias_update_v1
+         AFTER UPDATE OF id,kind,aliases ON pages
+         WHEN (OLD.kind='entity' OR NEW.kind='entity') AND
+             (OLD.id IS NOT NEW.id OR OLD.kind IS NOT NEW.kind OR OLD.aliases IS NOT NEW.aliases)
+         BEGIN
+           DELETE FROM project_entity_aliases_v1 WHERE page_id IN (OLD.id,NEW.id);
+           INSERT INTO project_entity_aliases_v1(page_id,alias)
+             SELECT DISTINCT NEW.id,j.value FROM json_each(NEW.aliases) j
+             WHERE NEW.kind='entity' AND j.type='text';
+         END;
+         CREATE TRIGGER IF NOT EXISTS project_alias_delete_v1 AFTER DELETE ON pages
+         WHEN OLD.kind='entity'
+         BEGIN
+           DELETE FROM project_entity_aliases_v1 WHERE page_id=OLD.id;
+         END;
+         DELETE FROM project_entity_aliases_v1;
+         INSERT INTO project_entity_aliases_v1(page_id,alias)
+           SELECT DISTINCT p.id,j.value FROM pages p,json_each(p.aliases) j
+           WHERE p.kind='entity' AND j.type='text';"
+    ).await {
+        let _ = conn.execute("ROLLBACK", ()).await;
+        return Err(failed(e));
+    }
+    commit_or_rollback(conn).await.map_err(failed)?;
+    Ok(())
+}
+
 pub(super) async fn install_lookup(conn: &Conn) -> Done {
     if indexed(conn).await? {
         return Ok(());
@@ -465,6 +528,53 @@ async fn local_db() -> (MemoryDB, tempfile::TempDir) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn alias_membership_matches_scan_after_archive_auto_alias_edit_and_rollback() {
+        let (db, _dir) = local_db().await;
+        let db = Arc::new(db);
+        let a = db.create_entity("Audio v1", "concept", Some("project")).await.unwrap();
+        let b = db.create_entity("Audio v2", "concept", Some("project")).await.unwrap();
+        let a = a.as_str();
+        let b = b.as_str();
+        let old = db.get_entity_detail(a).await.unwrap().entity;
+        assert_eq!(db.project_entity_identity(a).await.unwrap(), (old.name, old.space));
+        {
+            let conn = db.conn.lock().await;
+            conn.execute("UPDATE pages SET aliases='[\"имя\",\"имя\",123,null]',status='archived'
+                          WHERE id=(SELECT page_id FROM entity_page_map WHERE entity_id=?1)",
+                         libsql::params![a]).await.unwrap();
+            install_alias_lookup(&conn).await.unwrap();
+        }
+        async fn compare(db: &Arc<MemoryDB>, name: &str) -> Option<String> {
+            let expected = db.resolve_entity_by_alias(name).await.unwrap();
+            let got = db.with_project_writes(2, db.resolve_entity_by_alias(name)).await.unwrap();
+            assert_eq!(expected, got);
+            got
+        }
+        assert_eq!(compare(&db, " ИМЯ ").await.as_deref(), Some(a));
+        assert_eq!(compare(&db, "123").await, None);
+        {
+            let conn = db.conn.lock().await;
+            conn.execute("UPDATE pages SET aliases='[\"имя\"]'
+                          WHERE id=(SELECT page_id FROM entity_page_map WHERE entity_id=?1)",
+                         libsql::params![b]).await.unwrap();
+        }
+        assert!(compare(&db, "имя").await.is_some());
+        {
+            let conn = db.conn.lock().await;
+            conn.execute("INSERT INTO entity_alias_sources(entity_id,alias,source,created_at)
+                          VALUES(?1,'имя','auto',0)", libsql::params![a]).await.unwrap();
+            conn.execute("SAVEPOINT alias_edit", ()).await.unwrap();
+            conn.execute("UPDATE pages SET aliases='[]'
+                          WHERE id=(SELECT page_id FROM entity_page_map WHERE entity_id=?1)",
+                         libsql::params![b]).await.unwrap();
+        }
+        assert_eq!(compare(&db, "имя").await, None);
+        db.conn.lock().await.execute_batch("ROLLBACK TO alias_edit; RELEASE alias_edit;")
+            .await.unwrap();
+        assert_eq!(compare(&db, "имя").await.as_deref(), Some(b));
+    }
 
     #[tokio::test]
     async fn writer_statement_rebinds_after_rollback_and_cannot_cross_connections() {

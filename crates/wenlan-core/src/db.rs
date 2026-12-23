@@ -6002,6 +6002,7 @@ impl MemoryDB {
             .await
             .map_err(|e| WenlanError::VectorDb(format!("project sync indexes: {e}")))?;
             project_writes::install_lookup(&db).await?;
+            project_writes::install_alias_lookup(&db).await?;
         }
         if recovery == MemoryEmbeddingRecovery::AtOpen {
             instance
@@ -38819,8 +38820,8 @@ impl MemoryDB {
         // submit structured IDs to the fuzzy cascade.
         if source_agent == Some("wenlan-catalog-exact") {
             if let Some(id) = self.resolve_entity_by_alias(&name_lower).await? {
-                let detail = self.get_entity_detail(&id).await?;
-                if detail.entity.name.to_lowercase() != name_lower {
+                let (canonical, _) = self.project_entity_identity(&id).await?;
+                if canonical.to_lowercase() != name_lower {
                     return Err(WenlanError::Validation(format!("explicit alias conflict: {name}")));
                 }
                 return Ok((id,false));
@@ -39050,6 +39051,25 @@ impl MemoryDB {
         }
     }
 
+    /// The identity projection of get_entity_detail, including archived
+    /// owners, without materializing every observation and adjacent edge.
+    pub(crate) async fn project_entity_identity(
+        &self, id: &str,
+    ) -> Result<(String, Option<String>), WenlanError> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn.query(
+            "SELECT p.title,p.space FROM entity_page_map epm
+             JOIN pages p ON p.id=epm.page_id
+             WHERE epm.entity_id=?1 AND p.kind='entity'",
+            libsql::params![id],
+        ).await.map_err(|e| WenlanError::VectorDb(e.to_string()))?;
+        let row = rows.next().await.map_err(|e| WenlanError::VectorDb(e.to_string()))?
+            .ok_or_else(|| WenlanError::NotFound("entity not found".to_string()))?;
+        Ok((row.get(0).map_err(|e| WenlanError::VectorDb(e.to_string()))?,
+            crate::space_context::normalize_unfiled_space(
+                row.get(1).map_err(|e| WenlanError::VectorDb(e.to_string()))?)))
+    }
+
     /// T16 "Step 2.5": deterministic MinHash/LSH near-dedup resolution.
     ///
     /// SHARED by `post_write::create_entity` and `importer::resolve_entity_bulk`
@@ -39115,6 +39135,17 @@ impl MemoryDB {
     /// semantics instead of leaving the collision to row-order chance.
     pub async fn resolve_entity_by_alias(&self, name: &str) -> Result<Option<String>, WenlanError> {
         let conn = self.conn.lock().await;
+        let indexed = self.project_dispatch().is_some() && project_writes::alias_indexed(&conn).await?;
+        let candidates = if indexed {
+            "FROM project_entity_aliases_v1 a
+             CROSS JOIN pages p ON p.id=a.page_id
+             CROSS JOIN entity_page_map epm ON epm.page_id=p.id
+             WHERE p.kind='entity' AND a.alias=?1"
+        } else {
+            "FROM entity_page_map epm JOIN pages p ON p.id=epm.page_id
+             WHERE p.kind='entity'
+             AND EXISTS (SELECT 1 FROM json_each(p.aliases) WHERE value=?1)"
+        };
         let mut rows = conn
             .query(
                 // #708: no `status` filter. An ARCHIVED entity still owns its
@@ -39129,10 +39160,7 @@ impl MemoryDB {
                 // match, so it is skipped here and the similarity check runs
                 // again for the mention.
                 &format!(
-                    "SELECT epm.entity_id FROM entity_page_map epm
-                     JOIN pages p ON p.id = epm.page_id
-                     WHERE p.kind = 'entity'
-                       AND EXISTS (SELECT 1 FROM json_each(p.aliases) WHERE value = ?1)
+                    "SELECT epm.entity_id {candidates}
                        AND NOT {auto}
                      ORDER BY p.created_at, epm.entity_id LIMIT 1",
                     auto = entity_alias_sources::auto_alias_sql("?1")
