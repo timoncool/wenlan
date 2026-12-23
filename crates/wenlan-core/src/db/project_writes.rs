@@ -923,6 +923,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn document_header_matches_fenced_read_before_and_after_edits() {
+        let (db, _dir) = local_db().await;
+        let id = "header";
+        assert_eq!(db.document_page_header(id).await.unwrap(), None);
+        db.insert_page(id, "Title", None, "Body", None, None, &[], "2026-12-22T10:00:00Z")
+            .await.unwrap();
+        for sql in ["UPDATE pages SET space=space WHERE id='header'",
+                    "UPDATE pages SET version=version+1 WHERE id='header'",
+                    "UPDATE pages SET kind='entity' WHERE id='header'"] {
+            db.conn.lock().await.execute(sql, ()).await.unwrap();
+            assert_eq!(db.document_page_header(id).await.unwrap(),
+                db.get_page(id).await.unwrap().map(|p| (p.space,p.version)));
+        }
+        assert_eq!(db.document_page_header(id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn source_index_tracks_backfill_update_rollback_and_removal() {
         let (db, _dir) = local_db().await;
         let id = "source-index";

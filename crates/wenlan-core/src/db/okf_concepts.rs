@@ -33,6 +33,30 @@ fn db_err(label: &'static str) -> impl Fn(libsql::Error) -> WenlanError {
 }
 
 impl MemoryDB {
+    /// Match get_page's mutation fence without reading the previous body,
+    /// full citation history and aliases twice per enrichment.
+    pub(crate) async fn document_page_header(
+        &self,
+        page_id: &str,
+    ) -> Result<Option<(Option<String>, i64)>, WenlanError> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT space, version FROM pages
+                 WHERE id=?1 AND COALESCE(kind, 'concept') != 'entity'",
+                libsql::params![page_id],
+            )
+            .await
+            .map_err(db_err("document page header"))?;
+        let Some(row) = rows.next().await.map_err(db_err("document page header row"))? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            row.get::<Option<String>>(0).map_err(db_err("document page space"))?.filter(|s| s != super::UNFILED_SPACE_ID),
+            row.get(1).map_err(db_err("document page version"))?,
+        )))
+    }
+
     /// Migration 131 (OKF import): `okf_concepts` holds each imported
     /// concept's frontmatter, `okf_concept_links` its outbound concept links.
     /// No foreign key to `pages`: the worker writes the row before the page

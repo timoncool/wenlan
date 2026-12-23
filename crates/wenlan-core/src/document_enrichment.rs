@@ -368,8 +368,8 @@ async fn run_document_enrichment_with_request_budget(
                 pause(db, entry, "OKF provenance write failed").await;
                 return DocumentEnrichmentOutcome::paused_no_page(doc_source_id);
             }
-            document_space = match db.get_page(&page_id).await {
-                Ok(Some(page)) => Some(page.space.unwrap_or_else(|| UNFILED_SPACE_ID.to_string())),
+            document_space = match db.document_page_header(&page_id).await {
+                Ok(Some((space, _))) => Some(space.unwrap_or_else(|| UNFILED_SPACE_ID.to_string())),
                 Ok(None) => profile.space.clone(),
                 Err(error) => {
                     log::warn!(
@@ -383,8 +383,8 @@ async fn run_document_enrichment_with_request_budget(
             // A folder added to a Space: the same rule, the page's Space when
             // it exists (a user's move sticks), else the folder's.
             let page_id = source_page_id(&source_id, &file_path);
-            document_space = match db.get_page(&page_id).await {
-                Ok(Some(page)) => Some(page.space.unwrap_or_else(|| UNFILED_SPACE_ID.to_string())),
+            document_space = match db.document_page_header(&page_id).await {
+                Ok(Some((stored, _))) => Some(stored.unwrap_or_else(|| UNFILED_SPACE_ID.to_string())),
                 Ok(None) => Some(space.to_string()),
                 Err(error) => {
                     log::warn!(
@@ -627,6 +627,14 @@ async fn run_document_enrichment_with_request_budget(
         // An OKF concept's own description stands in for the missing summary.
         let generated = batch_page.is_some();
         let memories_us = begin.elapsed().as_micros();
+        // For an authenticated generated page we already persisted the
+        // frontmatter from this exact generation. The write still checks
+        // the claimed content hash and freshly read page version.
+        let description = match (&batch_page, profile) {
+            (Some((_, concept)), _) => description_from(&concept.frontmatter),
+            (None, Some(_)) => okf_description(db, &page_id).await,
+            (None, None) => None,
+        };
         let body = if let Some((source, concept)) = batch_page {
             match crate::project_batch::import_project_page(
                 db,
@@ -648,10 +656,6 @@ async fn run_document_enrichment_with_request_budget(
             stub_page_body(&title, &chunks)
         };
         let graph_us = begin.elapsed().as_micros();
-        let description = match profile {
-            Some(_) => okf_description(db, &page_id).await,
-            None => None,
-        };
         if let Err(e) = write_document_source_page(
             db,
             entry,
@@ -1012,8 +1016,11 @@ async fn okf_description(db: &MemoryDB, page_id: &str) -> Option<String> {
             return None;
         }
     };
-    record
-        .frontmatter
+    description_from(&record.frontmatter)
+}
+
+fn description_from(frontmatter: &serde_json::Value) -> Option<String> {
+    frontmatter
         .get("description")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
@@ -1032,7 +1039,7 @@ async fn write_document_source_page(
     chunk_ids: &[String],
     space: Option<&str>,
 ) -> Result<(), WenlanError> {
-    let expected_page_version = db.get_page(page_id).await?.map(|page| page.version);
+    let expected_page_version = db.document_page_header(page_id).await?.map(|(_, version)| version);
     page_write(
         db,
         PageWrite::DocumentSource {
