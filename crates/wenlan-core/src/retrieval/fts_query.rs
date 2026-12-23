@@ -53,8 +53,54 @@ pub(crate) fn project_focus(raw: &str) -> Option<String> {
     let split = if std::env::var("WENLAN_PROJECT_SPECIFICITY").as_deref() == Ok("1") {
         separate_mixed_compounds(raw)
     } else { raw.to_owned() };
-    let focused = build_relaxed_or(&split, &WORDS)?;
+    let mut focused = build_relaxed_or(&split, &WORDS)?;
+    if project_inflections() {
+        // Bias BM25 towards local co-occurrence. Never use a stem alone as
+        // an OR alternative, and preserve all unmodified surface forms.
+        let mut extra = std::collections::BTreeSet::new();
+        for (a,b) in project_pairs(&split) {
+            extra.insert(format!("NEAR(\"{a}\"* \"{b}\"*, 4)"));
+        }
+        if extra.len() > 128 { return (Some(&focused) != build_relaxed_or(raw, stopwords()).as_ref()).then_some(focused); }
+        for pair in extra {
+            focused.push_str(" OR ");
+            focused.push_str(&pair);
+        }
+    }
     (Some(&focused) != build_relaxed_or(raw, stopwords()).as_ref()).then_some(focused)
+}
+
+pub(crate) fn project_pairs(text: &str) -> Vec<(String,String)> {
+    let lower = text.to_lowercase();
+    let words = lower.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty()).map(russian_root).collect::<Vec<_>>();
+    words.windows(2).filter_map(|pair| {
+        let a = pair[0].as_ref()?;
+        let b = pair[1].as_ref()?;
+        (a != b).then(|| (a.clone(), b.clone()))
+    }).collect()
+}
+
+#[test]
+fn anchors_keep_boundaries_and_distinct_roots() {
+    assert!(project_pairs("треку трека cuda12 трек не песни").is_empty());
+    assert_eq!(project_pairs("текущего трека").len(),1);
+}
+
+pub(crate) fn project_inflections() -> bool {
+    std::env::var("WENLAN_PROJECT_INFLECTIONS").as_deref() == Ok("1")
+}
+
+// Snowball provides candidate prefixes, not authority to match arbitrary
+// prefixes: the actual claim is normalized independently at scoring time.
+pub(crate) fn russian_root(word: &str) -> Option<String> {
+    use waken_snowball::{stem, Algorithm};
+    if word.chars().count() < 4 || !word.chars().all(|c| matches!(c, 'а'..='я' | 'ё')) {
+        return None;
+    }
+    let root = stem(Algorithm::Russian, word);
+    (root.chars().count() >= 4 && root.chars().all(|c| matches!(c, 'а'..='я' | 'ё')))
+        .then(|| root.into_owned())
 }
 
 // Unquote cross-script compounds at the language boundary only. Keep

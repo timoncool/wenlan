@@ -608,12 +608,15 @@ pub async fn fact_context(
     let mut statements = std::collections::HashMap::new();
     if fusion {
         let priority = std::env::var("WENLAN_PROJECT_EVIDENCE").as_deref() == Ok("1");
+        let roots = (priority && crate::retrieval::fts_query::project_inflections()
+            && query.iter().filter(|w| crate::retrieval::fts_query::russian_root(w).is_some())
+                .nth(1).is_some()).then(|| project_roots(&query));
         let mut ranks = Vec::new();
         let mut coverage = std::collections::HashMap::new();
         for item in &memories {
             if item.source_agent.as_deref() == Some(crate::project_batch::PAGE_AGENT) {
                 let mut shared = None;
-                let found = score_statement(&item.content, &item.title, &query, floor, priority, &mut shared);
+                let found = score_statement(&item.content, &item.title, &query, floor, priority, roots.as_ref(), &mut shared);
                 coverage.insert(&item.source_id, shared);
                 statements.insert(&item.source_id, found);
             }
@@ -771,7 +774,29 @@ fn project_statement(
     query: &HashSet<String>,
     floor: FactFloor,
 ) -> Option<String> {
-    score_statement(body, title, query, floor, false, &mut None).map(|(_, text)| text)
+    score_statement(body, title, query, floor, false, None, &mut None).map(|(_, text)| text)
+}
+
+fn project_roots(words: &HashSet<String>) -> HashSet<String> {
+    words.iter().map(|word| crate::retrieval::fts_query::russian_root(word)
+        .unwrap_or_else(|| word.clone())).collect()
+}
+
+#[test]
+fn project_roots_preserve_distinct_identifiers_and_collapse_case_forms() {
+    let roots = project_roots(&tokens("трек трека треку cuda12 cuda13 имя"));
+    assert_eq!(roots, tokens("трек cuda12 cuda13 имя"));
+}
+
+#[test]
+fn inflections_never_promote_a_quote_or_an_unmatched_claim() {
+    let query = tokens("сборка пакетов компонентов");
+    let keys = project_roots(&query);
+    let score = |body: &str| score_statement(body, "пакеты компонентов", &query,
+        FACT_FLOOR, true, Some(&keys), &mut None);
+    assert!(score("- **rule** · другое — Источники: code «сборка пакетов компонентов»").is_none());
+    assert!(score("- **rule** · сборка отключена — Источники: code «ok»").is_some());
+    assert!(score("- **rule** · сборка отключена").is_none());
 }
 
 fn score_statement(
@@ -780,6 +805,7 @@ fn score_statement(
     query: &HashSet<String>,
     floor: FactFloor,
     priority: bool,
+    roots: Option<&HashSet<String>>,
     coverage: &mut Option<usize>,
 ) -> Option<(usize, String)> {
     let subject = tokens(title);
@@ -806,7 +832,16 @@ fn score_statement(
             let mut terms = tokens(claim);
             let own = terms.intersection(query).count();
             terms.extend(subject.iter().cloned());
-            let shared = terms.intersection(query).count();
+            let exact = terms.intersection(query).count();
+            let shared = match roots {
+                Some(keys) if own > 0 => {
+                    let n = project_roots(&terms).intersection(keys).count();
+                    // At least one claim word must be exact. Count each
+                    // independent root once; never sum surface and root scores.
+                    exact.max(n)
+                }
+                _ => exact,
+            };
             if shared < floor.shared_words || own == 0 {
                 return None;
             }
@@ -833,7 +868,7 @@ fn evidence_boost_never_qualifies_a_quote_or_changes_conditions() {
     let query = tokens("alpha release gate");
     let raw = "- **rule** · alpha release gate only if signed — Источники: project · code 2026 «record»";
     let ordinary = raw.replace("code 2026 «record»","notes 2026 «code 2026»");
-    let score = |body: &str| score_statement(body,"topic",&query,FACT_FLOOR,true,&mut None);
+    let score = |body: &str| score_statement(body,"topic",&query,FACT_FLOOR,true,None,&mut None);
     let (weight, fact) = score(raw).unwrap();
     assert!(weight > score(&ordinary).unwrap().0);
     assert!(fact.ends_with("only if signed"));
