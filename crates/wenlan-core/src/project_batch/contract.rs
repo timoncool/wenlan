@@ -136,6 +136,57 @@ fn multilingual_units_do_not_turn_identifiers_or_substrings_into_numbers() {
     x["claim"] = json!("2 месяца");
     assert!(check_item(src.as_array().unwrap(), &x).is_err());
 }
+// A translated duration may be written in Han characters in the citation.
+// Only compare complete year counts, not a suffix of a date or a version.
+fn matches_years(proof: &str, n: regex::Match<'_>, claim: &str) -> bool {
+    if !proof.contains('年')
+        || !claim[n.end()..]
+            .trim_start()
+            .split(|c: char| !c.is_alphabetic())
+            .next()
+            .is_some_and(|s| matches!(s, "год" | "года" | "лет"))
+    {
+        return false;
+    }
+    let Ok(years @ 1..=99) = n.as_str().parse::<usize>() else {
+        return false;
+    };
+    if years.to_string() != n.as_str() || claim[..n.start()].ends_with(['.', ',']) {
+        return false;
+    }
+    let digit = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+    let literal = match years {
+        1..=9 => digit[years].to_owned(),
+        10..=19 => format!("十{}", digit[years % 10]),
+        _ => format!("{}十{}", digit[years / 10], digit[years % 10]),
+    };
+    static YEARS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:^|[^0-9〇零一二三四五六七八九十百千万亿两几多余第点])([一二三四五六七八九十]+)年",
+        )
+        .unwrap()
+    });
+    YEARS.captures_iter(proof).any(|c| c[1] == literal)
+}
+#[test]
+fn translated_years_require_exact_number_and_unit() {
+    for (proof, claim, pass) in [
+        ("过去二十年", "20 лет", true),
+        ("过去二十年", "10 лет", false),
+        ("一百二十年", "20 лет", false),
+        ("二十年", "20 минут", false),
+        ("二十五年", "25 лет", true),
+        ("二十年", "версия 2.20", false),
+    ] {
+        let src = json!([{"text":proof}]);
+        let item = json!({"claim":claim,"topic":"Срок","state":"observed","edges":[],"evidence":[{"part":1,"quote":proof}]});
+        assert_eq!(
+            check_item(src.as_array().unwrap(), &item).is_ok(),
+            pass,
+            "{proof} {claim}"
+        );
+    }
+}
 pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
     let mut cited = vec![];
     let claim = string(item, "claim")?;
@@ -164,7 +215,8 @@ pub(super) fn check_item(src: &[V], item: &V) -> Result<Vec<usize>> {
     for n in NUM.find_iter(&normalized) {
         ensure!(
             NUM.find_iter(&numeric_proof)
-                .any(|a| a.as_str() == n.as_str()),
+                .any(|a| a.as_str() == n.as_str())
+                || matches_years(&proof, n, &normalized),
             "number missing from citation"
         )
     }
