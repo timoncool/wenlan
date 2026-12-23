@@ -29410,7 +29410,7 @@ impl MemoryDB {
                             ))
                         })?;
                 }
-                conn.execute(
+                project_writes::execute(&conn,
                     Self::DELETE_SOURCE_ROWS_SQL,
                     libsql::params![source.clone(), source_id.clone()],
                 )
@@ -29420,7 +29420,7 @@ impl MemoryDB {
                 // is source_id not rowid, so cascade is explicit). Scoped to memory
                 // parents — episode/page parents never have children.
                 if source == "memory" {
-                    conn.execute(
+                    project_writes::execute(&conn,
                         "DELETE FROM child_vectors WHERE parent_kind = 'memory' AND parent_id = ?1",
                         libsql::params![source_id.clone()],
                     )
@@ -34841,15 +34841,22 @@ impl MemoryDB {
 
         let mut affected_pages: Vec<_> = affected_pages.into_iter().collect();
         affected_pages.sort_by(|left, right| left.0.cmp(&right.0));
+        if affected_pages.is_empty() {
+            return Ok(());
+        }
+        // The old memory rows stay unchanged until all pages are captured
+        // inside this transaction. Reuse the same complete locator set; do
+        // not repeat a lookup per source per affected page.
+        let locators = citation_provenance::source_locators_on(conn, &unique_sources).await?;
         for (page_id, changed_source_count) in affected_pages {
-            citation_provenance::capture_sources_on(
+            citation_provenance::capture_on(
                 conn,
                 &page_id,
-                &unique_sources,
+                &locators,
                 "source content changed",
             )
             .await?;
-            conn.execute(
+            project_writes::execute(conn,
                 "UPDATE pages
                  SET stale_reason = 'source_updated',
                      refresh_blocked_reason = NULL,
@@ -36708,17 +36715,17 @@ impl MemoryDB {
         // G6 Stage 2 PR 2b: the relations prune stops here — it ran AFTER
         // `invalidate_relation_edges_for_source_in_transaction` above, which
         // already read `relations` while the rows were still live.
-        conn.execute(
+        project_writes::execute(conn,
             "DELETE FROM observations WHERE source_memory_id = ?1",
             libsql::params![source_id],
         )
         .await?;
-        conn.execute(
+        project_writes::execute(conn,
             "DELETE FROM memory_entities WHERE memory_id = ?1",
             libsql::params![source_id],
         )
         .await?;
-        conn.execute(
+        project_writes::execute(conn,
             "UPDATE memories SET entity_id = NULL
              WHERE source = 'memory' AND source_id = ?1",
             libsql::params![source_id],

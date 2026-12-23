@@ -500,7 +500,7 @@ impl MemoryDB {
             }
         }));
         let db = self.clone();
-        tokio::spawn(async move {
+        tokio::spawn(PREPARED.scope(WriteStatements::default(), async move {
             let mut ready: Vec<(RawDocument, Ack)> = Vec::with_capacity(width);
             while memories.recv_many(&mut ready, width).await != 0 {
                 tokio::task::yield_now().await;
@@ -539,7 +539,7 @@ impl MemoryDB {
                     let _ = ack.send(result);
                 }
             }
-        });
+        }));
         WRITES
             .scope(
                 Dispatch {
@@ -819,6 +819,21 @@ mod tests {
         db.conn.lock().await.execute_batch("ROLLBACK TO alias_edit; RELEASE alias_edit;")
             .await.unwrap();
         assert_eq!(compare(&db, "имя").await.as_deref(), Some(b));
+    }
+
+    #[tokio::test]
+    async fn shared_source_locators_are_complete_and_transaction_local() -> anyhow::Result<()> {
+        let (db, _dir) = local_db().await;
+        let conn = db.conn.lock().await;
+        conn.execute("CREATE TEMP TABLE memories(source TEXT, source_id TEXT, id TEXT)", ()).await?;
+        conn.execute("INSERT INTO memories VALUES ('memory','b','x'),('memory','a','y'),('memory','a','z'),('episode','a','ignored')", ()).await?;
+        let sources = ["b","a","a","missing"].map(|s| ("memory".to_owned(),s.to_owned()));
+        let before = super::super::citation_provenance::source_locators_on(&conn,&sources).await?;
+        assert_eq!(before, ["a","b","missing","x","y","z"]);
+        conn.execute("UPDATE memories SET id='new' WHERE id='x'", ()).await?;
+        let after = super::super::citation_provenance::source_locators_on(&conn,&sources).await?;
+        assert_eq!(after, ["a","b","missing","new","y","z"]);
+        Ok(())
     }
 
     #[tokio::test]

@@ -602,12 +602,10 @@ pub(super) fn normalize_summary(changelog: &str, normalized: Option<&str>) -> Op
     serde_json::to_string(&entries).ok()
 }
 
-pub(super) async fn capture_sources_on(
+pub(super) async fn source_locators_on(
     conn: &libsql::Connection,
-    page_id: &str,
     sources: &[(String, String)],
-    reason: &str,
-) -> Result<(), WenlanError> {
+) -> Result<Vec<String>, WenlanError> {
     let mut locators = BTreeSet::new();
     for (source, id) in sources {
         locators.insert(id.clone());
@@ -622,13 +620,7 @@ pub(super) async fn capture_sources_on(
             locators.insert(row.get::<String>(0).map_err(sql)?);
         }
     }
-    capture_on(
-        conn,
-        page_id,
-        &locators.into_iter().collect::<Vec<_>>(),
-        reason,
-    )
-    .await
+    Ok(locators.into_iter().collect())
 }
 
 async fn exact_space_source(
