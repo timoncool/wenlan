@@ -620,6 +620,10 @@ pub struct SupportReconcilePass {
 /// generation, and every conclusion the superseded run reached goes inert
 /// without a row being touched.
 fn support_demotion_statements(affected_pages: &str, reason: &str) -> [String; 2] {
+    demotion_for_ids(&format!("IN ({affected_pages})"), reason)
+}
+
+fn demotion_for_ids(predicate: &str, reason: &str) -> [String; 2] {
     [
         format!(
             "UPDATE page_truth_state
@@ -628,7 +632,7 @@ fn support_demotion_statements(affected_pages: &str, reason: &str) -> [String; 2
                         evaluated_at = NULL,
                         updated_at = CAST(strftime('%s','now') AS INTEGER)
                   WHERE support_status = 'supported'
-                    AND page_id IN ({affected_pages})"
+                    AND page_id {predicate}"
         ),
         format!(
             "INSERT INTO claim_derivation_jobs
@@ -639,7 +643,7 @@ fn support_demotion_statements(affected_pages: &str, reason: &str) -> [String; 2
                    FROM pages p
                   WHERE p.status = 'active'
                     AND p.kind <> 'entity'
-                    AND p.id IN ({affected_pages})
+                    AND p.id {predicate}
                  ON CONFLICT(job_id) DO UPDATE SET
                      status = 'pending',
                      lease_owner = NULL,
@@ -655,6 +659,104 @@ fn support_demotion_statements(affected_pages: &str, reason: &str) -> [String; 2
 fn support_demotion_body(affected_pages: &str) -> String {
     let [demote, requeue] = support_demotion_statements(affected_pages, REASON_EVIDENCE_WITHDRAWN);
     format!("\n{demote};\n{requeue};\n")
+}
+
+// A page mutation has exactly one target. IN (SELECT NEW.id) can instead
+// walk *every active page* through idx_pages_status for every edit. Keep
+// the same synchronous verdict invalidation and the same lease fences.
+fn page_demotion_trigger(on_move: bool, legacy: bool) -> String {
+    let (suffix, event) = if on_move {
+        ("space_move", "AFTER UPDATE OF space ON pages WHEN NEW.space IS NOT OLD.space")
+    } else {
+        ("edit", "AFTER UPDATE ON pages
+             WHEN NEW.status = 'active' AND NEW.kind <> 'entity'
+                  AND (NEW.version IS NOT OLD.version
+                       OR NEW.content IS NOT OLD.content
+                       OR OLD.status <> 'active')")
+    };
+    let predicate = if legacy { "IN (SELECT NEW.id)" } else { "= NEW.id" };
+    let [demote, requeue] = demotion_for_ids(predicate, REASON_EVIDENCE_WITHDRAWN);
+    format!("CREATE TRIGGER IF NOT EXISTS m5_demote_support_on_page_{suffix}
+             {event}
+             BEGIN\n{demote};\n{requeue};\nEND")
+}
+
+pub(super) async fn upgrade_page_demotion_lookups(conn: &libsql::Connection) -> Result<(), WenlanError> {
+    let fail = |e| WenlanError::VectorDb(format!("page demotion lookup: {e}"));
+    // Compare under the same write lock as the replacement. Never rewrite
+    // custom triggers or replay text read from the database.
+    let tx = conn.transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+        .await.map_err(fail)?;
+    for (on_move, name) in [(false, "m5_demote_support_on_page_edit"),
+                            (true, "m5_demote_support_on_page_space_move")] {
+        let mut rows = tx.query("SELECT sql FROM sqlite_schema
+            WHERE type='trigger' AND tbl_name='pages' AND name=?1", [name]).await.map_err(fail)?;
+        let Some(row) = rows.next().await.map_err(fail)? else { continue };
+        let sql: String = row.get(0).map_err(fail)?;
+        drop(rows);
+        let original = page_demotion_trigger(on_move, true).replacen("IF NOT EXISTS ", "", 1);
+        if sql.split_whitespace().eq(original.split_whitespace()) {
+            tx.execute(&format!("DROP TRIGGER {name}"), ()).await.map_err(fail)?;
+            tx.execute(&page_demotion_trigger(on_move, false), ()).await.map_err(fail)?;
+        }
+    }
+    tx.commit().await.map_err(fail)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn page_demotion_lookup_reopens_only_edited_jobs_and_keeps_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = libsql::Builder::new_local(dir.path().join("demote.db"))
+        .build().await.unwrap();
+    let conn = database.connect().unwrap();
+    conn.execute_batch("CREATE TABLE pages(id TEXT PRIMARY KEY, version, status, kind, content, space);
+        CREATE INDEX idx_pages_status ON pages(status);
+        CREATE TABLE page_truth_state(page_id TEXT PRIMARY KEY, support_status, provisional_reason, evaluated_at, updated_at);
+        CREATE INDEX idx_page_truth_state_status ON page_truth_state(support_status);
+        CREATE TABLE claim_derivation_jobs(job_id TEXT PRIMARY KEY, page_id, page_version, status, attempts,
+            created_at, updated_at, lease_owner, lease_expires_at, last_error);
+        INSERT INTO pages VALUES ('a',1,'active','topic','a','s'), ('b',1,'active','topic','b','s'),
+            ('c',1,'active','topic','c','s'),('d',1,'active','entity','d','s');
+        INSERT INTO page_truth_state(page_id,support_status) SELECT id,'supported' FROM pages;
+        INSERT INTO claim_derivation_jobs(job_id,page_id,status,attempts,lease_owner)
+            VALUES ('a:1','a','done',3,NULL),('b:1','b','running',2,'owner');")
+        .await.unwrap();
+    for on_move in [false, true] {
+        conn.execute(&page_demotion_trigger(on_move, true), ()).await.unwrap();
+    }
+    for _ in 0..2 {
+        upgrade_page_demotion_lookups(&conn).await.unwrap();
+    }
+    let mut rows = conn.query("SELECT count(*) FROM sqlite_schema WHERE type='trigger'
+        AND sql LIKE '%AND p.id = NEW.id%' AND sql LIKE '%AND page_id = NEW.id%'", ()).await.unwrap();
+    assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 2);
+    drop(rows);
+    conn.execute_batch("UPDATE pages SET content='edit' WHERE id IN ('a','d');
+        UPDATE pages SET space='t' WHERE id='b';").await.unwrap();
+    let mut rows = conn.query("SELECT t.page_id,t.support_status,j.status,j.attempts,j.lease_owner
+        FROM page_truth_state t LEFT JOIN claim_derivation_jobs j ON j.page_id=t.page_id
+        ORDER BY t.page_id", ()).await.unwrap();
+    for (id, truth, job, attempts, owner) in [
+        ("a","provisional",Some("pending"),Some(0i64),None),
+        ("b","provisional",Some("running"),Some(2),Some("owner")),
+        ("c","supported",None,None,None),
+        ("d","supported",None,None,None),
+    ] {
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(),id);
+        assert_eq!(row.get::<String>(1).unwrap(),truth);
+        assert_eq!(row.get::<Option<String>>(2).unwrap().as_deref(),job);
+        assert_eq!(row.get::<Option<i64>>(3).unwrap(),attempts);
+        assert_eq!(row.get::<Option<String>>(4).unwrap().as_deref(),owner);
+    }
+    assert!(rows.next().await.unwrap().is_none());
+    drop(rows);
+    conn.execute_batch("DROP TRIGGER m5_demote_support_on_page_edit;
+        CREATE TRIGGER m5_demote_support_on_page_edit AFTER UPDATE ON pages BEGIN SELECT 17; END;").await.unwrap();
+    upgrade_page_demotion_lookups(&conn).await.unwrap();
+    let mut rows = conn.query("SELECT sql FROM sqlite_schema WHERE name='m5_demote_support_on_page_edit'", ()).await.unwrap();
+    assert!(rows.next().await.unwrap().unwrap().get::<String>(0).unwrap().contains("SELECT 17"));
 }
 
 /// Pages whose published `supported` verdict no longer survives a fresh reading
@@ -749,10 +851,7 @@ impl MemoryDB {
              -- The page's own move retracts its claims' support edges, because
              -- they carry the space they were written under. Same loss of
              -- support, reached from the other end.
-             CREATE TRIGGER IF NOT EXISTS m5_demote_support_on_page_space_move
-             AFTER UPDATE OF space ON pages
-             WHEN NEW.space IS NOT OLD.space
-             BEGIN{page_move_body}END;
+             {page_move};
 
              -- Matrix row 8, the synchronous half. The enqueue trigger queues
              -- the re-derivation an edited page needs; it does not touch
@@ -767,13 +866,7 @@ impl MemoryDB {
              -- bytes themselves is strictly stronger than comparing digests of
              -- them, and it catches the same-version content replacement that a
              -- version check alone cannot see.
-             CREATE TRIGGER IF NOT EXISTS m5_demote_support_on_page_edit
-             AFTER UPDATE ON pages
-             WHEN NEW.status = 'active' AND NEW.kind <> 'entity'
-                  AND (NEW.version IS NOT OLD.version
-                       OR NEW.content IS NOT OLD.content
-                       OR OLD.status <> 'active')
-             BEGIN{page_edit_body}END;
+             {page_edit};
 
              -- N1. A verdict cites a CHUNK, so losing that chunk is losing the
              -- evidence even when the document survives. The whole-source
@@ -808,8 +901,8 @@ impl MemoryDB {
              BEGIN{chunk_edit_body}END;",
             delete_body = support_demotion_body(&pages_supported_by_memory("OLD.source_id")),
             memory_move_body = support_demotion_body(&pages_supported_by_memory("NEW.source_id")),
-            page_move_body = support_demotion_body("SELECT NEW.id"),
-            page_edit_body = support_demotion_body("SELECT NEW.id"),
+            page_move = page_demotion_trigger(true, false),
+            page_edit = page_demotion_trigger(false, false),
             chunk_delete_body = support_demotion_body(&pages_supported_by_memory_chunk(
                 "OLD.source_id",
                 "OLD.chunk_index"

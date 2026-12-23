@@ -18,7 +18,9 @@ use std::sync::Arc;
 /// chain, so migration 105 has already installed the triggers here — re-running
 /// the installer is itself the idempotence check a resumed migration needs.
 async fn db_with_queue() -> (MemoryDB, tempfile::TempDir) {
-    let (db, temp) = test_db().await;
+    // The dedicated project importer runs these triggers before there is
+    // an embedding runtime. Non-import tests keep the shared fixture.
+    let (db, temp) = super::project_writes::test_db().await;
     {
         let conn = db.conn.lock().await;
         let tx = conn.transaction().await.unwrap();

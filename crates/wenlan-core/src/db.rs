@@ -6008,6 +6008,7 @@ impl MemoryDB {
             project_writes::install_lookup(&db).await?;
             project_writes::install_alias_lookup(&db).await?;
             project_writes::install_edge_generation_lookup(&db).await?;
+            claim_derivation::upgrade_page_demotion_lookups(&db).await?;
             // Dedicated bulk import only: amortize checkpoints across groups.
             // Keep the durability level, commit boundary and WAL safety net.
             db.execute_batch("PRAGMA wal_autocheckpoint=16384;")
