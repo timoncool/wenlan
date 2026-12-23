@@ -118,7 +118,7 @@ fn check_dir(
     src: &[V],
     stats: &mut Stats,
     candidates: &mut Vec<V>,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<(String, String, Option<V>)>> {
     let grouped = dir.join("group").try_exists()?;
     let verdict = dir.join(if grouped { "group-review" } else { "review.v3" });
     if !verdict.try_exists()? {
@@ -159,16 +159,16 @@ fn check_dir(
         "unverified response"
     );
     count(stats, "held");
-    let link = Some((
+    let link = (
         req["work_id"].as_str().context("work id")?.to_owned(),
         req["metadata"]["parent"].as_str().context("parent id")?.to_owned(),
-    ));
+    );
     let raw: V = serde_json::from_slice(&bytes)?;
     let Ok((slots, _, _)) =
         contract::decode(&json!({"response":{"body":raw,"status_code":200},"error":null}))
     else {
         count(stats, "undecodable");
-        return Ok(link);
+        return Ok(Some((link.0, link.1, None)));
     };
     ensure!(
         slots
@@ -184,7 +184,9 @@ fn check_dir(
             "reply":proof["reply"],"slot":slot(index)});
         candidates.push(item);
     }
-    Ok(link)
+    let skipped = (review["reason"] == "unaccounted source part 1"
+        && gap_kind(&slots[slot(index)]) == "explicit_skip").then(|| proof["reply"].clone());
+    Ok(Some((link.0, link.1, skipped)))
 }
 
 // Compare only within one source position. Preserve the selected reply's
@@ -276,6 +278,54 @@ fn primary(dir: &Path, digest: &str, pos: usize, parent: &str, src: &[V]) -> Res
     Ok(rows)
 }
 
+// Local observation, not a claim by the provider. Only on an exhausted,
+// verified skip, never a replacement for a claim from an earlier response.
+// An isolated directive may be commented out, conditional or in a sample:
+// report the exact spelling only. Do not infer inclusion or a graph edge.
+fn header_observation(unit: &V) -> Option<V> {
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^#[ \t]*include[ \t]*(?:<[-+a-zA-Z0-9_./]+>|"[-+a-zA-Z0-9_./]+")$"#).unwrap()
+    });
+    if unit["role"] != "source" || !matches!(unit["kind"].as_str(), Some("code" | "test")) {
+        return None;
+    }
+    let text = unit["text"].as_str()?.trim();
+    if text.is_empty() || !text.lines().all(|l| HEADER.is_match(l.trim())) {
+        return None;
+    }
+    let scope = match (unit["revision"].as_str(), unit["kind"].as_str()) {
+        (Some("reference"), _) => "В справочном фрагменте",
+        (_, Some("test")) => "Во фрагменте теста",
+        _ => "Во фрагменте кода",
+    };
+    let literal = text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    let fact = json!({"state":"observed","topic":"Директивы #include",
+        "claim":format!("{scope} записано: {literal}"),"edges":[],
+        "evidence":[{"part":1,"quote":text}]});
+    let src = std::slice::from_ref(unit);
+    pipeline::outbound(src).ok()?;
+    contract::check_item(src, &fact).ok()?;
+    Some(fact)
+}
+
+#[test]
+fn literal_header_is_not_evidence_of_a_dependency() {
+    let mut unit = json!({"kind":"code","revision":"reference","role":"source",
+        "text":"#include <cmath>\n# include \"ggml.h\""});
+    let fact = header_observation(&unit).unwrap();
+    assert_eq!(fact["edges"], json!([]));
+    assert_eq!(fact["state"], "observed");
+    assert_eq!(fact["evidence"][0]["quote"], unit["text"]);
+    assert!(fact["claim"].as_str().unwrap().contains("справочном"));
+    unit["role"] = json!("assistant");
+    assert!(header_observation(&unit).is_none());
+    unit["role"] = json!("source");
+    for invalid in ["", "#include HEADER", "#include <x>\nrun();", "#include </x\"",
+                    "#include <x> // disabled", "#include \"sk-aaaaaaaaaaaaaaaaaaaaaaaaaaaa\""] {
+        unit["text"] = json!(invalid);
+        assert!(header_observation(&unit).is_none());
+    }
+}
 fn packet(root: &Path, p: &Packet, pass: usize, history: bool) -> Result<(Stats, Vec<V>)> {
     let mut stats = Stats::new();
     let mut items = Vec::new();
@@ -320,9 +370,10 @@ fn packet(root: &Path, p: &Packet, pass: usize, history: bool) -> Result<(Stats,
     })?;
     for (pos, dir) in held {
         let mut rows = Vec::new();
+
         let link = check_dir(&dir, &p.digest, pos, pass, &src, &mut stats, &mut rows)
             .with_context(|| format!("position {}", pos + 1))?;
-        if let (true, Some((_, mut parent))) = (history, link) {
+        if let (true, Some((_, mut parent, skipped))) = (history, link) {
             ensure!(pass == OPERATOR_PASS, "history requires terminal review");
             for prior in (2..pass).rev() {
                 let path = dir.with_file_name(prior.to_string());
@@ -331,7 +382,7 @@ fn packet(root: &Path, p: &Packet, pass: usize, history: bool) -> Result<(Stats,
                     &path, &p.digest, pos, prior, &src, &mut Stats::new(), &mut older,
                 )?;
                 let (work, next) = match link {
-                    Some(ids) => ids,
+                    Some((work, next, _)) => (work, next),
                     None => held_ancestor(&path, &p.digest, pos, prior, &src)?,
                 };
                 ensure!(work == parent, "unrelated earlier repair");
@@ -340,7 +391,17 @@ fn packet(root: &Path, p: &Packet, pass: usize, history: bool) -> Result<(Stats,
             }
             let old = rows.len();
             merge_previous(&mut rows, primary(&dir, &p.digest, pos, &parent, &src)?);
-            if rows.len() > old {
+            if rows.is_empty() {
+                if let Some(reply) = skipped {
+                    if let Some(mut checked) = header_observation(&src[pos]) {
+                        checked["derived"] = json!("literal-header");
+                        rows.push(json!({"checked":checked,
+                            "origin":{"digest":p.digest,"position":pos+1,"document":src[pos]["id"],
+                            "start":src[pos]["start"],"reply":reply}}));
+                        count(&mut stats, "local_header_observations");
+                    }
+                }
+            } else if rows.len() > old {
                 count(&mut stats, if old == 0 { "new_positions" } else { "enriched_positions" });
                 *stats.entry("added_from_original").or_default() += rows.len() - old;
             }

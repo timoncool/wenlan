@@ -181,7 +181,9 @@ impl Pages {
             }
             let mut evidence = notes.into_iter().collect::<Vec<_>>().join("; ");
             if let Some(proof) = partial {
-                evidence.push_str(" · частичный разбор, ответ ");
+                evidence.push_str(if item["derived"] == "literal-header" {
+                    " · частичный разбор, локально из текста; пропуск в ответе "
+                } else { " · частичный разбор, ответ " });
                 evidence.push_str(proof);
             }
             let qualifier = if dated_notes_only {
