@@ -642,6 +642,33 @@ pub async fn fact_context(
                     }
                 }
             }
+            if std::env::var("WENLAN_PROJECT_SPECIFICITY").as_deref() == Ok("1") {
+                // BM25 IDF over the current eligible, cited statements only.
+                // Exclude state labels and quotes; no corpus scan or extra FTS.
+                let matches: Vec<_> = ranks.iter().filter_map(|(id,_)| {
+                    let (_, text) = statements.get(id)?.as_ref()?;
+                    let (_, claim) = text.split_once("] ")?;
+                    Some((id.clone(), tokens(claim).intersection(&query).cloned().collect::<Vec<_>>()))
+                }).collect();
+                let mut df = std::collections::HashMap::new();
+                for (_, words) in &matches {
+                    for word in words { *df.entry(word).or_insert(0usize) += 1; }
+                }
+                let weights: std::collections::HashMap<_,_> = matches.iter().map(|(id, words)| {
+                    let score: f64 = words.iter().map(|w| {
+                        (1. + (matches.len() as f64 - df[w] as f64 + 0.5) / (df[w] as f64 + 0.5)).ln()
+                    }).sum();
+                    (id, (score * 1000.) as usize)
+                }).collect();
+                // Retain both established project leaders, then interleave
+                // one specificity hit and the next original result.
+                if ranks.len() > FACTS_PER_PROMPT {
+                    let rest = &mut ranks[FACTS_PER_PROMPT..];
+                    let best = rest.iter().enumerate().min_by_key(|(_, (id,_))|
+                        std::cmp::Reverse(weights.get(id).copied())).unwrap().0;
+                    rest[..=best].rotate_right(1);
+                }
+            }
             let mut slots = picked.iter_mut().filter(|id| statements.contains_key(&**id));
             for ((id,_), dest) in ranks.into_iter().zip(&mut slots) {
                 *dest = id;

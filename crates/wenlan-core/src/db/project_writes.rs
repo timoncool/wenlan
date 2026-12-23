@@ -684,7 +684,9 @@ mod tests {
                     let start = std::time::Instant::now();
                     let facts = temp_env::async_with_vars([
                         ("WENLAN_BATCH_ONLY",Some("1")), ("WENLAN_PROJECT_FUSION",Some("1")),
-                        ("WENLAN_PROJECT_FOCUS",Some("1")), ("WENLAN_PROJECT_EVIDENCE",Some(flag)),
+                        ("WENLAN_PROJECT_FOCUS",Some("1")),
+                        ("WENLAN_PROJECT_EVIDENCE",Some(if std::env::var_os("WENLAN_QA_SPECIFICITY").is_some() { "1" } else { flag })),
+                        ("WENLAN_PROJECT_SPECIFICITY",Some(if std::env::var_os("WENLAN_QA_SPECIFICITY").is_some() { flag } else { "0" })),
                     ], db.with_project_reader(async {
                         assert!(db.reading_project_snapshot());
                         chat_check::fact_context(&db, prompt, &scope, &Default::default(),

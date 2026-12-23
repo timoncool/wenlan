@@ -594,6 +594,18 @@ rank leader; tied winners retain their retrieval order. Ordinary memory
 slots and downstream scope, page and citation checks remain in place.
 Unset `WENLAN_PROJECT_EVIDENCE` to return to the previous fusion.
 
+With the above profile, `WENLAN_PROJECT_SPECIFICITY=1` lets the dedicated
+project hook show up to four facts instead of two. The focused FTS fallback
+separates mixed-script compounds such as API-клиент without splitting
+ordinary hyphenated identifiers. The original top two project ranks on that
+candidate set stay in place. One additional rank promotes the strongest
+local IDF match among the remaining eligible statements; the next preserves
+their original order. No quoted material enters the IDF calculation.
+This trades more prompt space for recall, not a change to ingestion.
+Set `WENLAN_QA_SPECIFICITY=1` and `WENLAN_QA_DEPTH=4` in the diagnostic
+below to compare baseline at two versus expanded at four. Evaluate facts
+without trailing Wenlan locators: their generated IDs can match numbers.
+
 To compare both orders, set `WENLAN_QA_DB` to a WAL database,
 `WENLAN_QA_SPACE` to the project, and `WENLAN_QA_SUITES` to a
 platform path list of independent JSON arrays (id, prompt, expect,

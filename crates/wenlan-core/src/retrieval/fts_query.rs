@@ -50,8 +50,31 @@ pub(crate) fn project_focus(raw: &str) -> Option<String> {
             .split_whitespace());
         words
     });
-    let focused = build_relaxed_or(raw, &WORDS)?;
+    let split = if std::env::var("WENLAN_PROJECT_SPECIFICITY").as_deref() == Ok("1") {
+        separate_mixed_compounds(raw)
+    } else { raw.to_owned() };
+    let focused = build_relaxed_or(&split, &WORDS)?;
     (Some(&focused) != build_relaxed_or(raw, stopwords()).as_ref()).then_some(focused)
+}
+
+// Unquote cross-script compounds at the language boundary only. Keep
+// native technical identifiers and hyphenated names intact.
+fn separate_mixed_compounds(raw: &str) -> String {
+    let mut chars = raw.chars().peekable();
+    let mut prev = ' ';
+    let mut result = String::with_capacity(raw.len());
+    while let Some(ch) = chars.next() {
+        let boundary = matches!(ch, '-' | '‑' | '–') && prev.is_alphabetic()
+            && chars.peek().is_some_and(|c| c.is_alphabetic() && c.is_ascii() != prev.is_ascii());
+        result.push(if boundary { ' ' } else { ch });
+        prev = ch;
+    }
+    result
+}
+
+#[test]
+fn mixed_boundary_is_not_an_identifier_boundary() {
+    assert_eq!(separate_mixed_compounds("API-клиент тест‑GPU foo-bar x-2"), "API клиент тест GPU foo-bar x-2");
 }
 
 #[test]

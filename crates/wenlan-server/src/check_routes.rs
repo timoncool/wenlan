@@ -204,6 +204,15 @@ pub async fn handle_check_context(
         let s = state.read().await;
         (s.fact_floor, s.facts_per_prompt)
     };
+    let project = headers.get("x-agent-name").is_some_and(|v| v == "wenlan-project")
+        && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1");
+    let facts_per_prompt = if project
+        && std::env::var("WENLAN_PROJECT_FUSION").as_deref() == Ok("1")
+        && std::env::var("WENLAN_PROJECT_EVIDENCE").as_deref() == Ok("1")
+        && std::env::var("WENLAN_PROJECT_SPECIFICITY").as_deref() == Ok("1")
+        && facts_per_prompt == wenlan_core::chat_check::FACTS_PER_PROMPT {
+        facts_per_prompt * 2
+    } else { facts_per_prompt };
     let deadline = tokio::time::Instant::now() + CHECK_BUDGET;
     let started = std::time::Instant::now();
     let first = async {
@@ -272,8 +281,6 @@ pub async fn handle_check_context(
         .chain(facts.iter().map(|f| f.source.memory_id.clone()))
         .collect::<Vec<_>>();
     let facts_us = started.elapsed().as_micros() - first_us;
-    let project = headers.get("x-agent-name").is_some_and(|v| v == "wenlan-project")
-        && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1");
     if project && !ids.is_empty() {
         let session = req.session;
         start_receipt(async move {
