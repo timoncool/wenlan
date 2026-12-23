@@ -380,6 +380,33 @@ pub async fn correct(
     manual_retry: bool,
     tx: Ready,
 ) -> Result<V> {
+    correct_limited(
+        root,
+        key,
+        first,
+        last,
+        width,
+        follow,
+        manual_retry,
+        tx,
+        std::sync::Arc::new(tokio::sync::Semaphore::new(width)),
+    )
+    .await
+}
+
+// Each packet owns its repair chain, not the transport. Keep one global
+// limit irrespective of how many packets have an outstanding long response.
+pub async fn correct_limited(
+    root: &Path,
+    key: &Path,
+    first: usize,
+    last: usize,
+    width: usize,
+    follow: bool,
+    manual_retry: bool,
+    tx: Ready,
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+) -> Result<V> {
     let dir = root.join("direct");
     let (m, _) = active(root)?;
     let q = queue_snapshot(root)?;
@@ -449,7 +476,11 @@ pub async fn correct(
                 while error.is_none() && active.len() < width {
                     let Some(task) = jobs.next() else { break };
                     parts += task.len();
-                    active.push(pack::dispatch(task, &client, &src, &tx));
+                    let (slots, client, src, tx) = (&slots, &client, &src, &tx);
+                    active.push(async move {
+                        let _permit = slots.acquire().await?;
+                        pack::dispatch(task, client, src, tx).await
+                    });
                     sent += 1;
                 }
                 let Some(done) = active.next().await else {

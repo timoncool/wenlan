@@ -364,19 +364,37 @@ pub async fn run(args: Batch) -> Result<()> {
                     let tx = fix_tx;
                     let mut stats = Vec::new();
                     let mut failure = None;
-                    while let Some(n) = complete_rx.recv().await {
-                        match project_batch::correct(
-                            &root,
-                            &key_file,
-                            n,
-                            n,
-                            width.min(32),
-                            false,
-                            false,
-                            Some(tx.clone()),
-                        )
-                        .await
-                        {
+                    let mut tasks = tokio::task::JoinSet::new();
+                    let limit = width.min(32);
+                    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(limit));
+                    let mut incoming = true;
+                    while incoming || !tasks.is_empty() {
+                        let (n, result) = tokio::select! {
+                            next = complete_rx.recv(), if incoming && tasks.len() < limit => {
+                                let Some(n) = next else {
+                                    incoming = false;
+                                    continue;
+                                };
+                                let (root, key, tx, slots) =
+                                    (root.clone(), key_file.clone(), tx.clone(), slots.clone());
+                                tasks.spawn(async move {
+                                    let result = project_batch::correct_limited(
+                                        &root, &key, n, n, limit, false, false, Some(tx), slots,
+                                    ).await;
+                                    (n, result)
+                                });
+                                continue;
+                            }
+                            done = tasks.join_next(), if !tasks.is_empty() => match done {
+                                Some(Ok(item)) => item,
+                                Some(Err(e)) => {
+                                    failure.get_or_insert(anyhow::Error::from(e));
+                                    continue;
+                                }
+                                None => continue,
+                            }
+                        };
+                        match result {
                             Ok(value) => stats.push(value),
                             Err(e) => {
                                 eprintln!("repair packet {n} retained for recovery: {e}");
