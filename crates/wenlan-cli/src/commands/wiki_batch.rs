@@ -51,6 +51,22 @@ enum Action {
     Verify,
     /// Account for every returned claim, relation and fragment, locally. Does not authorize new charges.
     Review,
+    /// Inspect or execute ONE synchronous Responses call. Never fills a queue.
+    Direct {
+        #[arg(long)]
+        packet: usize,
+        /// No key means local preflight only.
+        #[arg(long, requires = "send")]
+        key_file: Option<PathBuf>,
+        /// Must match the exact preflighted body and source identities.
+        #[arg(long, requires = "key_file")]
+        send: Option<String>,
+        /// Hash of the previous checked receipt after inspection.
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long, default_value_t = 3072)]
+        group_tokens: usize,
+    },
     /// Last persisted counts and reservations (local, never polls or submits).
     Status,
     /// Check exact dedup provenance and receipt coverage without submitting.
@@ -131,6 +147,23 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::Prepare => project_batch::prepare(&root, false).await?,
         Action::Verify => project_batch::verify(&root).await?,
         Action::Review => project_batch::review(&root)?,
+        Action::Direct {
+            packet,
+            key_file,
+            send,
+            after,
+            group_tokens,
+        } => {
+            project_batch::respond(
+                &root,
+                packet,
+                key_file.as_deref(),
+                send.as_deref(),
+                after.as_deref(),
+                group_tokens,
+            )
+            .await?
+        }
         Action::Status => project_batch::status(&root)?,
         Action::Trace {
             projection,

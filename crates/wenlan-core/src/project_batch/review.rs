@@ -86,7 +86,7 @@ fn align(src: &[V], item: &mut V) -> Result<Vec<V>> {
     }
     Ok(fixed)
 }
-fn inspect(src: &[V], answer: &V, c: &mut Counts) -> Result<V> {
+pub(super) fn inspect(src: &[V], answer: &V, c: &mut Counts) -> Result<V> {
     let mut covered = vec![false; src.len()];
     let mut skipped = vec![false; src.len()];
     let mut by_part = vec![vec![]; src.len()];

@@ -43,7 +43,7 @@ struct Job {
     #[serde(default)]
     error_codes: Vec<String>,
 }
-fn connect(key: &Path) -> Result<Client> {
+pub(super) fn connect(key: &Path) -> Result<Client> {
     let raw = fs::read_to_string(key)?;
     let s = raw.trim_start_matches('\u{feff}').trim();
     let re = Regex::new(r"\bsk-[a-zA-Z0-9_-]{16,}")?;
@@ -554,6 +554,10 @@ pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
     }
     let mut submitted = 0;
     if !collect_only && checked == 0 && returned_wave(&q) {
+        ensure!(
+            !root.join("direct").exists(),
+            "direct processing active: Batch submissions disabled"
+        );
         ensure!(
             not_reviewed(root, &q)? == 0,
             "run review and inspect the returned wave before another upload"

@@ -23,6 +23,8 @@ mod source_audit;
 pub use source_audit::audit_chats;
 mod context_scope;
 mod diagnostics;
+mod direct;
+pub use direct::respond;
 mod github;
 mod graph;
 pub use github::sync_github;

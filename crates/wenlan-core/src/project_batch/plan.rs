@@ -105,7 +105,7 @@ fn wire(entry: &Entry, part: &Part, text: &str) -> V {
 }
 static BPE: LazyLock<tiktoken_rs::CoreBPE> =
     LazyLock::new(|| tiktoken_rs::o200k_base().expect("built-in tokenizer"));
-fn tokens(text: &str) -> usize {
+pub(super) fn tokens(text: &str) -> usize {
     BPE.encode_ordinary(text).len()
 }
 fn split(

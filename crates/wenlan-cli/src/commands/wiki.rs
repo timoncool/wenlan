@@ -50,6 +50,7 @@ pub enum ProjectRulesAction {
 #[derive(Subcommand)]
 pub enum WikiCommand {
     /// Inspect, prepare or run the built-in project knowledge queue.
+    #[command(alias="responses")]
     Batch(super::wiki_batch::Batch),
     /// Generate evidence-checked Russian Markdown with local Seppia; no daemon or publishing.
     Synthesize(super::wiki_local::LocalWiki),
