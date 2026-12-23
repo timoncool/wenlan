@@ -473,6 +473,17 @@ pub(super) async fn sync_okf_mode(
         let already_queued =
             queue_entry.is_some_and(|entry| entry.content_hash.as_deref() == Some(hash.as_str()));
         if !already_queued && room == 0 && !replacing {
+            // A regenerated topic is just as eligible as a new one once we
+            // have matched the new file's receipt and ruled out deprecation
+            // and rename. Otherwise every remaining window of changed pages
+            // forces another full walk. Resume rechecks both bytes and map.
+            if !queued && existing.is_some() && vanished_by_hash.is_empty()
+                && project_receipts.is_some_and(|map| map.get(concept_id) == Some(&hash))
+            {
+                if let Some(cache) = inventory.as_mut() {
+                    cache.remember(file_key, &hash);
+                }
+            }
             waiting += 1;
             continue;
         }

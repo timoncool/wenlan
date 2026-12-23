@@ -289,6 +289,12 @@ async fn project_refill_rechecks_hashes_and_never_declares_completion_from_cache
     };
     for mode in ["manifest", "bytes", "complete", "waiting-receipt"] {
         if mode == "waiting-receipt" {
+            // A previously imported page changed in the new manifest. It
+            // must be included in the cursor before the still-new entity-c.
+            let prior = root.join("entity-b.md").to_string_lossy().into_owned();
+            db.upsert_sync_state(SOURCE_ID, &prior, 1, "previous").await.unwrap();
+            db.enqueue_document(SOURCE_ID, &prior, Some("previous")).await.unwrap();
+            db.mark_done(SOURCE_ID, &prior).await.unwrap();
             db.enqueue_document(SOURCE_ID, "waiting", Some("unknown")).await.unwrap();
             db.mark_paused(SOURCE_ID, "waiting", "missing or stale project receipt", None)
                 .await.unwrap();
@@ -317,6 +323,11 @@ async fn project_refill_rechecks_hashes_and_never_declares_completion_from_cache
                 assert_eq!(step.stats.waiting_files, Some(n));
                 assert_eq!(step.newly_queued, 1);
                 assert!(step.queued_paths[0].ends_with(id));
+                if mode == "waiting-receipt" && id == "entity-b.md" {
+                    let row = db.get_queue_entry(SOURCE_ID, &step.queued_paths[0]).await.unwrap().unwrap();
+                    assert_eq!(row.content_hash.as_ref(), hashes.get("entity-b"));
+                    assert_eq!(row.status, "pending");
+                }
                 drain(step.queued_paths[0].clone()).await;
             }
             assert!(next(loaded_source()).await.is_none(), "final window requires full scan");
