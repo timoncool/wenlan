@@ -8,14 +8,21 @@ use tokio::sync::mpsc;
 pub struct StreamWindow {
     pub(in crate::project_batch) digest: String,
     pub(super) requests: usize,
+    pub(super) repair_reviewed: bool,
     pub(in crate::project_batch) ready: mpsc::Sender<Verified>,
 }
 pub struct Verified(pub(in crate::project_batch) V);
 impl StreamWindow {
-    pub fn new(digest: String, requests: usize, ready: mpsc::Sender<Verified>) -> Self {
+    pub fn new(
+        digest: String,
+        requests: usize,
+        ready: mpsc::Sender<Verified>,
+        repair_reviewed: bool,
+    ) -> Self {
         Self {
             digest,
             requests,
+            repair_reviewed,
             ready,
         }
     }
@@ -95,9 +102,19 @@ fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Option<
     let source = &src[first..end];
     preflight(source, &r["body"])?;
     let parsed: V = serde_json::from_slice(&raw)?;
+    if parsed["status"] == "incomplete" {
+        let path = lane.join("incomplete");
+        let hold = json!({"work_id":id,"status":"incomplete","reply":receipt["reply"],"reason":parsed["incomplete_details"]["reason"],"usage":parsed["usage"]});
+        if path.try_exists()? {
+            ensure!(read::<V>(&path)? == hold, "incomplete receipt changed");
+        } else {
+            save(&path, &hold)?;
+        }
+        return Ok(None);
+    }
     let checked = evaluate(source, &parsed)?;
     let legacy = lane.join("review");
-    let review = lane.join("review.v2");
+    let review = lane.join("review.v3");
     let valid = (|| -> Result<V> {
         pipeline::screen(&checked, &r)?;
         let answer = supported(&checked, source)?;
@@ -114,8 +131,11 @@ fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Option<
             json!({"work_id":id,"status":"held","reply":receipt["reply"],"reason":e.to_string(),"issues":checked["report"]["issues"],"gaps":checked["report"]["gaps"],"invalid":checked["invalid"]})
         }
     };
-    if legacy.try_exists()? {
-        let prior: V = read(&legacy)?;
+    for prev in [legacy, lane.join("review.v2")] {
+        if !prev.try_exists()? {
+            continue;
+        }
+        let prior: V = read(&prev)?;
         ensure!(
             prior["work_id"] == id
                 && prior["reply"] == receipt["reply"]
@@ -146,7 +166,10 @@ pub(in crate::project_batch) fn replay(
         .map(|(first, path)| -> Result<Option<V>> {
             if !path.join("receipt").try_exists()? {
                 ensure!(
-                    !path.join("review").try_exists()? && !path.join("review.v2").try_exists()?,
+                    !path.join("incomplete").try_exists()?
+                        && !path.join("review").try_exists()?
+                        && !path.join("review.v2").try_exists()?
+                        && !path.join("review.v3").try_exists()?,
                     "missing reviewed receipt"
                 );
                 return Ok(None);
@@ -170,11 +193,26 @@ async fn one(
     ensure!(!tx.is_closed(), "local writer stopped");
     let m = &r["metadata"];
     let lane = wave::slot(dir, m)?;
+    let first = m["first"].as_u64().context("first")? as usize - 1;
+    let end = m["end"].as_u64().context("end")? as usize;
+    // A local privacy hold owns its exact interval but is NEVER posted.
+    if pipeline::outbound(&src[first..end]).is_err() {
+        fs::create_dir(&lane)?;
+        save(&lane.join("input"), r)?;
+        save(
+            &lane.join("local-hold"),
+            &json!({"work_id":r["work_id"],"status":"privacy","first":first+1,"end":end}),
+        )?;
+        eprintln!(
+            "{}",
+            json!({"privacy_hold":true,"first":first+1,"end":end,"sent":false})
+        );
+        return Ok(false);
+    }
     fs::create_dir(&lane).context("interval reserved; never resend")?;
     save(&lane.join("input"), r)?;
     wave::fetch(client, &lane, r).await?;
     let now = Instant::now();
-    let first = m["first"].as_u64().context("first")? as usize - 1;
     let digest = hash_id(&m["digest"])?.to_owned();
     let result =
         tokio::task::spawn_blocking(move || inspect(&lane, &digest, first, &src)).await??;

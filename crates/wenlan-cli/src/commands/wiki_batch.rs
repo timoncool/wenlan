@@ -70,10 +70,13 @@ enum Action {
         /// One wave of fresh sources. No repeat of any previous Batch or direct input.
         #[arg(long)]
         fresh_wave: bool,
+        /// Resume only fully rejected Batch input. Never reissue a Responses attempt.
+        #[arg(long, conflicts_with = "fresh_wave")]
+        repair_reviewed: bool,
         /// Fresh work to schedule through the sliding window. Default: one window.
-        #[arg(long, requires = "fresh_wave")]
+        #[arg(long)]
         requests: Option<usize>,
-        #[arg(long, requires = "fresh_wave")]
+        #[arg(long)]
         target_space: Option<String>,
         #[arg(long)]
         packet: usize,
@@ -197,6 +200,7 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::RunDirect {
             parallel,
             fresh_wave,
+            repair_reviewed,
             requests,
             target_space,
             packet,
@@ -204,12 +208,12 @@ pub async fn run(args: Batch) -> Result<()> {
             through,
             group_tokens,
         } => {
-            if fresh_wave {
+            if fresh_wave || repair_reviewed {
                 let space = target_space
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("live sync requires --target-space"))?;
                 let width = usize::from(parallel);
-                let planned = requests.unwrap_or(width);
+                let planned = requests.unwrap_or(if repair_reviewed { usize::MAX } else { width });
                 anyhow::ensure!(
                     width > 1
                         && planned > 0
@@ -220,7 +224,8 @@ pub async fn run(args: Batch) -> Result<()> {
                 let initial = sync_snapshot(&root, space, writer.stats()).await?;
                 eprintln!("{}", serde_json::json!({"initial":initial}));
                 let (tx, rx) = tokio::sync::mpsc::channel(width);
-                let flow = project_batch::StreamWindow::new(writer.digest(), planned, tx);
+                let flow =
+                    project_batch::StreamWindow::new(writer.digest(), planned, tx, repair_reviewed);
                 let (api, local) = tokio::join!(
                     project_batch::run_direct(
                         &root,
@@ -231,11 +236,21 @@ pub async fn run(args: Batch) -> Result<()> {
                         width,
                         Some(flow)
                     ),
-                    publish_ready(&root, space, writer, rx)
+                    async {
+                        let r = publish_ready(&root, space, writer, rx).await;
+                        if let Err(e) = &r {
+                            eprintln!("local writer stopped; draining paid requests: {e}");
+                        }
+                        r
+                    }
                 );
                 let complete = local?;
                 serde_json::json!({"stream":api?,"full_replay":complete})
             } else {
+                anyhow::ensure!(
+                    requests.is_none() && target_space.is_none(),
+                    "specify --fresh-wave or --repair-reviewed"
+                );
                 project_batch::run_direct(
                     &root,
                     packet,

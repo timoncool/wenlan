@@ -147,7 +147,9 @@ pub(super) async fn fetch(client: &reqwest::Client, lane: &Path, r: &V) -> Resul
     )?;
     ensure!(status == 200, "HTTP {status}: stopped; reservation kept");
     let out: V = serde_json::from_slice(&raw)?;
-    contract::decode(&json!({"error":null,"response":{"body":out,"status_code":status}}))?;
+    if r.get("work_id").is_none() {
+        contract::decode(&json!({"error":null,"response":{"body":out,"status_code":status}}))?;
+    } // live streams verify individual receipts in inspect(), including incomplete replies
     eprintln!(
         "{}",
         json!({"completed":m["end"],"api_ms":ms,"limits":limits})

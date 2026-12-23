@@ -252,6 +252,20 @@ fn translated_years_require_exact_number_and_unit() {
 // Never turn a name in code into proof of a free-standing number.
 fn cited_name(claim: &str, proof: &str) -> String {
     static SHA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bsha[- ]256\b").unwrap());
+    static UTF: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\butf[- ](8|16|32)\b").unwrap());
+    let spelling = UTF.replace_all(claim, |c: &regex::Captures<'_>| {
+        let name = format!("utf{}", &c[1]);
+        if proof
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|s| s.eq_ignore_ascii_case(&name))
+        {
+            name
+        } else {
+            c[0].to_string()
+        }
+    });
+    let claim = spelling.as_ref();
     if proof
         .split(|c: char| !c.is_alphanumeric())
         .any(|s| s.eq_ignore_ascii_case("sha256"))
@@ -262,6 +276,9 @@ fn cited_name(claim: &str, proof: &str) -> String {
 }
 #[test]
 fn full_cited_name_is_not_evidence_of_a_quantity() {
+    assert_eq!(cited_name("UTF-8, 8", "from_utf8"), "utf8, 8");
+    assert_eq!(cited_name("UTF-16", "from_utf8"), "UTF-16");
+    assert_eq!(cited_name("UTF-8", "u8"), "UTF-8");
     for proof in ["sha256", "sha256_file", "check_sha256"] {
         assert_eq!(cited_name("SHA-256 и 256", proof), "SHA256 и 256");
     }

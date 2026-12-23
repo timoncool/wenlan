@@ -589,10 +589,10 @@ async fn respond_ordered(
     let (m, _) = active(root)?;
     let p = m.packets.get(ordinal - 1).context("unknown packet")?;
     let job = &q["jobs"][&p.digest];
-    if stream.is_some() {
+    if let Some(flow) = &stream {
         ensure!(
-            job.is_null() && !retry && parallel > 1,
-            "fresh wave cannot replay a paid packet"
+            job.is_null() != flow.repair_reviewed && !retry && parallel > 1,
+            "stream mode does not match the packet's payment history"
         );
     }
     let plan = sha(fs::read(root.join("plan.json"))?);
@@ -625,6 +625,18 @@ async fn respond_ordered(
             job["checked_hash"] == sha(fs::read(root.join(format!("{}.checked.json", p.digest)))?),
             "wrong validation receipt"
         );
+        if stream.is_some() {
+            let bytes = fs::read(root.join(format!("{}.checked.json", p.digest)))?;
+            let verdict: V = serde_json::from_slice(&bytes)?;
+            let rejected = verdict["rejected"].as_object().context("rejected ids")?;
+            ensure!(
+                job["checked_hash"] == sha(bytes)
+                    && verdict["accepted"] == json!([])
+                    && rejected.len() == p.requests.len()
+                    && p.requests.iter().all(|r| rejected.contains_key(&r.key)),
+                "repair requires a completely rejected, verified Batch receipt"
+            );
+        }
     }
     let state = dir.join("cursor.json");
     let mut cursor: V = if state.exists() {
@@ -756,7 +768,9 @@ async fn respond_ordered(
         if streaming {
             body["instructions"]=json!(format!("{}\nПроверяй каждый тезис по приведённым строкам. Не пересказывай числом количество веток, полей или итераций, если его нет в строках. Если число задано константой или именем, пиши полное имя как в коде и отдельно цитируй определение с точным значением, когда оно есть. Не переводи герцы в кГц, доли в проценты и не изменяй десятичную точку. Включай все строки многострочных присваиваний и условий. Для from/to бери только точные имена в этих строках, включая определения вызывающей функции. Не приписывай вызовы модулю, чьё название известно только из пути файла.",body["instructions"].as_str().context("instructions")?));
         }
-        pipeline::outbound(source)?;
+        if !streaming {
+            pipeline::outbound(source)?;
+        }
         preflight(source, &body)?;
         let token_count = plan::tokens(&body.to_string());
         let meta = json!({"packet":ordinal,"digest":p.digest,"source_positions":ids[first..end],"first":first+1,"end":end,
@@ -803,7 +817,11 @@ async fn respond_ordered(
             let occupied = stream::reserved_end(&dir, &packet.digest, n, total)?;
             known["packets"][&packet.digest] = json!(occupied);
         }
-        wave::fresh(root, &m, &q, &known, &parts[first..offset])?;
+        if !window.repair_reviewed {
+            wave::fresh(root, &m, &q, &known, &parts[first..offset])?;
+        } else {
+            ensure!(known["packets"][&p.digest] == first, "overlapping recovery");
+        }
         return stream::pump(
             &dir,
             rows,

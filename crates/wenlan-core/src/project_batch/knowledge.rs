@@ -486,7 +486,7 @@ impl ProjectWriter {
         self.digest.clone()
     }
     pub fn publish(&mut self, updates: Vec<Verified>) -> Result<V> {
-        let _guard = lock(&self.root)?;
+        let _guard = writer_lock(&self.root)?;
         ensure!(
             self.generation == queue_snapshot(&self.root)?["projection"]
                 && self.manifest == sha(fs::read(self.root.join("knowledge-map.json"))?),
@@ -538,8 +538,19 @@ impl ProjectWriter {
         Ok(full)
     }
 }
+fn writer_lock(root: &Path) -> Result<fs::File> {
+    // A read-only legacy Batch poll can briefly hold this lock.
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("project.lock"))?;
+    fs2::FileExt::lock_exclusive(&f)?;
+    Ok(f)
+}
 fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>)> {
-    let _guard = lock(root)?;
+    let _guard = writer_lock(root)?;
     let (m, ledger) = active(root)?;
     let profile = frozen_profile(root, &m)?;
     let labels = plan::label_rules(&profile)?;
