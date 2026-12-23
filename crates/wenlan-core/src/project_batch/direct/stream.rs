@@ -215,7 +215,7 @@ fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Vec<V>>
             .any(|f| lane.join(f).exists()),
             "provider refusal contradicts earlier verdict"
         );
-        let hold = json!({"work_id":id,"status":"provider_refused","reply":receipt["reply"],"reason":"invalid_prompt","first":first+1,"end":end});
+        let hold = json!({"work_id":id,"status":"provider_refused","reply":receipt["reply"],"reason":parsed["error"]["code"],"first":first+1,"end":end});
         if path.try_exists()? {
             ensure!(read::<V>(&path)? == hold, "changed provider refusal");
         } else {
@@ -523,6 +523,14 @@ pub(super) async fn pump(
         }
     }
     drain.await
+}
+#[test]
+fn blocked_output_is_terminal_but_invalid_response_is_not_a_wildcard() {
+    let mut raw = json!({"error":{"type":"invalid_request_error","code":"invalid_response","message":"Request blocked."}});
+    assert!(wave::refused(400, &raw));
+    assert!(!wave::refused(500, &raw));
+    raw["error"]["message"] = json!("bad parameters");
+    assert!(!wave::refused(400, &raw));
 }
 #[test]
 fn refused_prompt_is_traceable_not_a_retry_or_a_generic_error_bypass() -> Result<()> {

@@ -171,7 +171,12 @@ pub(super) fn read_member(
         "invalid shared HTTP status"
     );
     let valid = (|| -> Result<V> {
-        ensure!(!refused, "provider_refused: invalid_prompt");
+        if refused {
+            anyhow::bail!(
+                "provider_refused: {}",
+                raw["error"]["code"].as_str().context("code")?
+            );
+        }
         let (slots, _, _) =
             contract::decode(&json!({"response":{"body":raw,"status_code":200},"error":null}))?;
         let len = m["members"].as_array().context("members")?.len();
