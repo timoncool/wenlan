@@ -4,6 +4,8 @@ use super::*;
 use futures::{stream::FuturesUnordered, StreamExt};
 mod legacy;
 mod pack;
+mod audit;
+pub use audit::audit_repairs;
 pub(in crate::project_batch) fn legacy_rows(
     dir: &Path,
     p: &Packet,

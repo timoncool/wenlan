@@ -127,12 +127,7 @@ fn make(tasks: &[Task], src: &[V]) -> Result<V> {
 }
 // Only data from the authenticated model output may reach evaluate_slots.
 // The index, member identity and exact request input must all agree.
-pub(super) fn read_member(
-    dir: &Path,
-    input: &V,
-    src: &[V],
-    pos: usize,
-) -> Result<Option<(Vec<V>, V, usize)>> {
+pub(super) fn bound_member(dir: &Path, input: &V) -> Result<(PathBuf, V, usize)> {
     let pointer: V = read(&dir.join("group"))?;
     let id = hash_id(&pointer["id"])?;
     let index = pointer["index"].as_u64().context("member")? as usize;
@@ -153,18 +148,21 @@ pub(super) fn read_member(
     let mut expected = local["p0001"].clone();
     expected["part"] = json!(index + 1);
     ensure!(bound[slot(index)] == expected, "changed member source");
+    Ok((path, g, index))
+}
+pub(super) fn read_member(
+    dir: &Path,
+    input: &V,
+    src: &[V],
+    pos: usize,
+) -> Result<Option<(Vec<V>, V, usize)>> {
+    let (path, g, index) = bound_member(dir, input)?;
+    let m = &g["metadata"];
+    let id = hash_id(&g["work_id"])?;
     if !path.join("receipt").try_exists()? {
         return Ok(None);
     }
-    let proof: V = read(&path.join("receipt"))?;
-    let attempt: V = read(&path.join("attempt"))?;
-    let bytes = fs::read(path.join("response"))?;
-    ensure!(
-        proof["request"] == sha(g.to_string())
-            && proof["reply"] == sha(&bytes)
-            && proof["attempt"] == hash_id(&attempt["id"])?,
-        "invalid shared receipt"
-    );
+    let (proof, bytes) = verified_reply(&path, &g)?;
     if wave::quarantine(&path, &g, &proof)? {
         ensure!(
             !dir.join("group-review").try_exists()?,

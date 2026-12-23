@@ -509,3 +509,20 @@ function or method with that name contains a call with that terminal name.
 This is not type resolution. Overloads, aliases, callbacks, macros and
 incomplete files require separate analysis. No graph entries are accepted
 or discarded on this evidence alone.
+
+### Recheck paid corrections without another request
+
+`wenlan repo batch --workspace <path> audit-repairs --pass 4` scans both
+ordinary Responses lanes and the correction lanes of earlier Batch jobs.
+Use 2 or 3 for earlier passes. Each report is per pass, not cumulative:
+an earlier hold can have a successful child. Run on a settled pass for
+completeness. No provider key, model or server is required.
+
+Only existing held group-review and review.v3 records are counted.
+Missing delivery, transport refusals and absent reviews are not claims.
+The command checks the immutable packet, numbered input, position, group
+membership, attempt and receipt, then replays individual items against
+the full source slot. It emits counters only. An individually valid item
+is a candidate, not an accepted source or proof of semantic correctness.
+Unanchored ranges, unsupported neighbours and rejected edges stay held.
+The command does not alter the verdict, coverage, original files or pages.

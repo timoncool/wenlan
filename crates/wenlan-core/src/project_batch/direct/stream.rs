@@ -178,11 +178,7 @@ fn by_source(
     }
     Ok(rows)
 }
-fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Vec<V>> {
-    let r: V = read(&lane.join("input"))?;
-    let end = bounds(&r, digest, first, src.len())?;
-    let m = &r["metadata"];
-    let id = work_id(m);
+fn verified_reply(lane: &Path, r: &V) -> Result<(V, Vec<u8>)> {
     let receipt: V = read(&lane.join("receipt"))?;
     let attempt: V = read(&lane.join("attempt"))?;
     let raw = fs::read(lane.join("response"))?;
@@ -192,6 +188,14 @@ fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Vec<V>>
             && receipt["reply"] == sha(&raw),
         "stream receipt mismatch"
     );
+    Ok((receipt, raw))
+}
+fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Vec<V>> {
+    let r: V = read(&lane.join("input"))?;
+    let end = bounds(&r, digest, first, src.len())?;
+    let m = &r["metadata"];
+    let id = work_id(m);
+    let (receipt, raw) = verified_reply(lane, &r)?;
     let source = &src[first..end];
     preflight(source, &r["body"])?;
     if wave::quarantine(lane, &r, &receipt)? {

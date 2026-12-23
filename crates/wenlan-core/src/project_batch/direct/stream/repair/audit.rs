@@ -1,0 +1,300 @@
+//! Diagnose held corrections without mutating the immutable verdict, the
+//! queue, or the knowledge map. A candidate is NOT a completed source.
+use super::*;
+
+type Stats = BTreeMap<&'static str, usize>;
+
+fn count(stats: &mut Stats, name: &'static str) {
+    *stats.entry(name).or_default() += 1;
+}
+
+// Keep the original numbering and the entire source even for a one-item
+// check. A line from a neighbouring slot must never become evidence.
+fn classify(src: &[V], req: &V, item: &V) -> Result<(&'static str, usize)> {
+    let single = json!({"p0001":{"items":[item],"reason":""}});
+    let checked = evaluate_slots(src, single, 0, 0)?;
+    if !checked["invalid"]
+        .as_array()
+        .context("invalid list")?
+        .is_empty()
+    {
+        return Ok(("invalid_text_or_lines", 0));
+    }
+    if pipeline::screen(&checked, req).is_err() {
+        return Ok(("test_as_product", 0));
+    }
+    for issue in checked["report"]["issues"].as_array().context("issues")? {
+        if !issue["edge"].is_u64() {
+            return Ok((
+                match issue["reason"].as_str() {
+                    Some("number missing from citation") => "number_not_supported",
+                    _ => "claim_not_supported",
+                },
+                0,
+            ));
+        }
+    }
+    let Ok(answer) = supported(&checked, src) else {
+        return Ok(("unsupported", 0));
+    };
+    contract::validate(src, &answer)?;
+    ensure!(
+        answer["items"].as_array().is_some_and(|a| a.len() == 1),
+        "candidate count"
+    );
+    Ok((
+        "individual_candidates",
+        checked["report"]["issues"].as_array().unwrap().len(),
+    ))
+}
+
+fn report(src: &[V], req: &V, result: V, stats: &mut Stats) -> Result<()> {
+    let mut output = json!({"p0001":result});
+    // A provider may emit both a skip reason and items for one section.
+    // This is malformed content, NOT a failed receipt check. Account for
+    // its entire slot separately, never silently drop the reason to pass it.
+    let raw_count = |v: &V| v["items"].as_array().map_or(0, Vec::len);
+    let malformed = result["items"].as_array().is_some_and(|items| {
+        !result["reason"]
+            .as_str()
+            .is_some_and(|s| items.is_empty() != s.trim().is_empty())
+    });
+    let sections = sections::unpack(src, &mut output);
+    if malformed || sections.is_err() {
+        let n = if result["items"].is_array() {
+            raw_count(&result)
+        } else {
+            result
+                .as_object()
+                .context("section object")?
+                .values()
+                .map(raw_count)
+                .sum()
+        };
+        count(stats, "malformed_slots");
+        *stats.entry("malformed_items").or_default() += n;
+        return Ok(());
+    }
+    let mut sections = sections?;
+    sections::locate(src, &output, &mut sections)?;
+    let rows = output["p0001"]["items"].as_array().context("items")?;
+    if rows.is_empty() {
+        count(stats, "empty_slots");
+        return Ok(());
+    }
+    let mut supported_n = 0;
+    for item in rows {
+        let (class, held_edges) = classify(src, req, item)?;
+        count(stats, class);
+        count(stats, "claims");
+        *stats.entry("withheld_edges").or_default() += held_edges;
+        supported_n += usize::from(class == "individual_candidates");
+    }
+    let missing = sections.iter().filter(|r| r["anchored"] != true).count();
+    *stats.entry("unanchored_nonempty_slot_ranges").or_default() += missing;
+    count(
+        stats,
+        if supported_n == 0 {
+            "no_individual_candidates"
+        } else if supported_n == rows.len() {
+            "all_individually_valid_but_held"
+        } else {
+            "partially_valid_but_held"
+        },
+    );
+    Ok(())
+}
+
+fn check_dir(
+    dir: &Path,
+    digest: &str,
+    pos: usize,
+    pass: usize,
+    src: &[V],
+    stats: &mut Stats,
+) -> Result<()> {
+    let grouped = dir.join("group").try_exists()?;
+    let verdict = dir.join(if grouped { "group-review" } else { "review.v3" });
+    if !verdict.try_exists()? {
+        return Ok(());
+    }
+    let review: V = read(&verdict)?;
+    if review["status"] != "held" {
+        return Ok(());
+    }
+    let req: V = read(&dir.join("input"))?;
+    ensure!(
+        bounds(&req, digest, pos, src.len())? == pos + 1 && req["metadata"]["round"] == pass,
+        "unexpected repair bounds"
+    );
+    let unit = &src[pos..=pos];
+    preflight(unit, &req["body"])?;
+    pipeline::outbound(unit)?;
+    let (path, envelope, index, len) = if grouped {
+        let (path, g, index) = pack::bound_member(dir, &req)?;
+        ensure!(review["group"] == g["work_id"], "group review mismatch");
+        let len = g["metadata"]["members"]
+            .as_array()
+            .context("members")?
+            .len();
+        (path, g, index, len)
+    } else {
+        ensure!(
+            review["work_id"] == req["work_id"],
+            "single review mismatch"
+        );
+        (dir.to_owned(), req.clone(), 0, 1)
+    };
+    let (proof, bytes) = verified_reply(&path, &envelope)?;
+    ensure!(
+        proof["http"] == 200
+            && proof["reply"] == review["reply"]
+            && !path.join("transport-hold").try_exists()?,
+        "unverified response"
+    );
+    count(stats, "held");
+    let raw: V = serde_json::from_slice(&bytes)?;
+    let Ok((slots, _, _)) =
+        contract::decode(&json!({"response":{"body":raw,"status_code":200},"error":null}))
+    else {
+        count(stats, "undecodable");
+        return Ok(());
+    };
+    ensure!(
+        slots
+            .as_object()
+            .is_some_and(|o| o.len() == len && (0..len).all(|i| o.contains_key(&slot(i)))),
+        "changed response slots"
+    );
+    report(unit, &req, slots[slot(index)].clone(), stats)
+}
+
+fn packet(root: &Path, p: &Packet, pass: usize) -> Result<Stats> {
+    let mut stats = Stats::new();
+    let mut held = BTreeMap::new();
+    for mode in ["waves", "legacy"] {
+        let path = root.join("direct").join(mode).join(&p.digest);
+        if !path.try_exists()? {
+            continue;
+        }
+        for lane in fs::read_dir(path)? {
+            let lane = lane?;
+            if mode == "legacy" && lane.file_name() == "ready" && lane.file_type()?.is_file() {
+                continue;
+            }
+            let repairs = lane.path().join("repair");
+            if !repairs.try_exists()? {
+                continue;
+            }
+            for unit in fs::read_dir(repairs)? {
+                let unit = unit?;
+                let dir = unit.path().join(pass.to_string());
+                if !dir.try_exists()? {
+                    continue;
+                }
+                let pos = unit
+                    .file_name()
+                    .to_string_lossy()
+                    .parse::<usize>()?
+                    .checked_sub(1)
+                    .context("zero part")?;
+                ensure!(held.insert(pos, dir).is_none(), "repeated repair position");
+            }
+        }
+    }
+    if held.is_empty() {
+        return Ok(stats);
+    }
+    let mut src = vec![];
+    provider::visit_inputs(root, p, |_, items| {
+        src.extend(items);
+        Ok(())
+    })?;
+    for (pos, dir) in held {
+        check_dir(&dir, &p.digest, pos, pass, &src, &mut stats)
+            .with_context(|| format!("position {}", pos + 1))?;
+    }
+    Ok(stats)
+}
+
+pub fn audit_repairs(root: &Path, pass: usize) -> Result<V> {
+    ensure!((2..=OPERATOR_PASS).contains(&pass), "unknown repair pass");
+    let before = queue_snapshot(root)?;
+    let (manifest, _) = active(root)?;
+    ensure!(
+        before["plan"] == sha(fs::read(root.join("plan.json"))?)
+            && read::<V>(&root.join("verified.json"))?["sha"] == before["plan"],
+        "unverified plan"
+    );
+    let packets = manifest
+        .packets
+        .par_iter()
+        .enumerate()
+        .map(|(i, p)| packet(root, p, pass).with_context(|| format!("packet {}", i + 1)))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        before["projection"] == queue_snapshot(root)?["projection"],
+        "projection changed"
+    );
+    let mut total = Stats::new();
+    for stats in &packets {
+        for (&k, &v) in stats {
+            *total.entry(k).or_default() += v;
+        }
+    }
+    Ok(
+        json!({"pass":pass,"projection":before["projection"],"packets":packets,"total":total,"promoted":0}),
+    )
+}
+
+#[test]
+fn a_contradictory_section_is_reported_without_approving_or_halting() -> Result<()> {
+    let src = [json!({"text":"строка\n".repeat(240)})];
+    let mut stats = Stats::new();
+    report(
+        &src,
+        &V::Null,
+        json!({"items":[{}],"reason":"ambiguous"}),
+        &mut stats,
+    )?;
+    report(
+        &src,
+        &V::Null,
+        json!({"lines_000001_000112":{"items":[{},{}],"reason":"ambiguous"}}),
+        &mut stats,
+    )?;
+    report(
+        &src,
+        &V::Null,
+        json!({"items":[],"reason":"empty"}),
+        &mut stats,
+    )?;
+    assert_eq!(stats["malformed_slots"], 2);
+    assert_eq!(stats["malformed_items"], 3);
+    assert_eq!(stats["empty_slots"], 1);
+    assert!(!stats.contains_key("individual_candidates"));
+    Ok(())
+}
+
+#[test]
+fn separate_evidence_does_not_relax_a_held_source() -> Result<()> {
+    let src = [
+        json!({"id":"src","start":0,"kind":"code","revision":"current","text":"const N: usize = 42;"}),
+    ];
+    let req = json!({"body":request("project",&src)?});
+    let ok = json!({"topic":"Параметр","state":"observed","claim_ru":"Значение N равно 42","lines":[1],"edges":[]});
+    let mut wrong = ok.clone();
+    wrong["claim_ru"] = json!("Значение N равно 43");
+    let mut misplaced = ok.clone();
+    misplaced["lines"] = json!([2]);
+    let reply = json!({"items":[ok,wrong,misplaced],"reason":""});
+    let mut stats = Stats::new();
+    report(&src, &req, reply.clone(), &mut stats)?;
+    assert_eq!(stats["individual_candidates"], 1);
+    assert_eq!(stats["number_not_supported"], 1);
+    assert_eq!(stats["invalid_text_or_lines"], 1);
+    assert_eq!(stats["partially_valid_but_held"], 1);
+    let check = evaluate_slots(&src, json!({"p0001":reply}), 0, 0)?;
+    assert!(supported(&check, &src).is_err());
+    Ok(())
+}
