@@ -764,6 +764,7 @@ pub(super) async fn serve_and_drain(
     );
     let drained = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
         let server_result = (&mut server).await;
+        wenlan_server::check_routes::drain_project_receipts().await;
         let scheduler_result = scheduler_task.await;
         (server_result, scheduler_result)
     })

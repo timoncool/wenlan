@@ -24,6 +24,33 @@ use wenlan_types::chat_check::{
 };
 use wenlan_types::sessions::SessionRef;
 
+// Only bookkeeping for the local project hook may finish after the reply.
+// Poll *before* handing off: the served_points transaction must already be
+// in the DB mutex FIFO when an importer starts its served_before lookup.
+// Keep the same pinned future (cancelling would lose its queue position).
+const RECEIPT_SLOTS: u32 = 256;
+static RECEIPTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(RECEIPT_SLOTS as usize);
+
+async fn start_receipt(work: impl std::future::Future<Output = ()> + Send + 'static) {
+    let Ok(permit) = RECEIPTS.try_acquire() else {
+        // Backpressure instead of losing events or growing without bound.
+        return work.await;
+    };
+    let mut work = Box::pin(work);
+    if std::future::poll_fn(|cx| std::task::Poll::Ready(work.as_mut().poll(cx).is_pending())).await {
+        tokio::spawn(async move {
+            let _permit = permit;
+            work.await;
+        });
+    }
+}
+
+/// Called after HTTP handlers have drained, inside the normal shutdown budget.
+pub async fn drain_project_receipts() {
+    let _all = RECEIPTS.acquire_many(RECEIPT_SLOTS).await;
+}
+
 pub(crate) fn register(router: TrackedRouter<SharedState>) -> TrackedRouter<SharedState> {
     router
         .route("/api/check", post(handle_check))
@@ -178,6 +205,7 @@ pub async fn handle_check_context(
         (s.fact_floor, s.facts_per_prompt)
     };
     let deadline = tokio::time::Instant::now() + CHECK_BUDGET;
+    let started = std::time::Instant::now();
     let first = async {
         let scope = crate::read_scope::effective_read_scope(
             &db,
@@ -204,6 +232,7 @@ pub async fn handle_check_context(
             }))
         }
     };
+    let first_us = started.elapsed().as_micros();
     let mut timed_out = false;
     let facts = if facts_allowed {
         let shown: std::collections::HashSet<String> = decisions
@@ -242,7 +271,21 @@ pub async fn handle_check_context(
         .map(|d| d.source.memory_id.clone())
         .chain(facts.iter().map(|f| f.source.memory_id.clone()))
         .collect::<Vec<_>>();
-    crate::memory_routes::record_served_points(&db, &headers, req.session.as_deref(), &ids).await;
+    let facts_us = started.elapsed().as_micros() - first_us;
+    let project = headers.get("x-agent-name").is_some_and(|v| v == "wenlan-project")
+        && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1");
+    if project && !ids.is_empty() {
+        let session = req.session;
+        start_receipt(async move {
+            crate::memory_routes::record_served_points(&db, &headers, session.as_deref(), &ids).await;
+        }).await;
+    } else {
+        crate::memory_routes::record_served_points(&db, &headers, req.session.as_deref(), &ids).await;
+    }
+    if project && std::env::var_os("WENLAN_INGEST_PROFILE").is_some() {
+        let receipt_us = started.elapsed().as_micros() - first_us - facts_us;
+        tracing::warn!("[context-us] scope={first_us} facts={facts_us} receipt={receipt_us} timeout={timed_out}");
+    }
     let skipped = if timed_out {
         Some(ChatCheckSkipped::Timeout)
     } else if !decisions_on {

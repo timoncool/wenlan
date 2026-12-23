@@ -10,6 +10,31 @@ use tower::ServiceExt;
 use wenlan_core::db::MemoryDB;
 use wenlan_types::chat_check::{ChatCheckResponse, ChatCheckSkipped, ChatContextResponse};
 
+#[tokio::test]
+async fn project_receipt_keeps_fifo_while_writer_is_busy_and_drains_once() {
+    let writer = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let guard = writer.lock().await;
+    for n in 1..=3 {
+        let db = writer.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(1),
+            super::start_receipt(async move { db.lock().await.push(n) })
+        ).await.expect("hook must not wait for import");
+    }
+    assert!(guard.is_empty());
+    drop(guard);
+    // Do not yield before queuing the lookup. A plain spawn would race it.
+    assert_eq!(*writer.lock().await, vec![1, 2, 3]);
+    super::drain_project_receipts().await;
+    assert_eq!(*writer.lock().await, vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn uncontended_project_receipt_completes_inline() {
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    super::start_receipt(async move { tx.send(()).unwrap() }).await;
+    rx.try_recv().unwrap();
+}
+
 async fn state_with_db() -> (Arc<RwLock<ServerState>>, Arc<MemoryDB>, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let db = Arc::new(
