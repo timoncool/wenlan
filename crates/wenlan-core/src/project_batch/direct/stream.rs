@@ -67,7 +67,7 @@ impl StreamWindow {
 fn work_id(m: &V) -> String {
     sha(json!([m["digest"], m["first"], m["end"], m["body_sha"]]).to_string())
 }
-fn bounds(r: &V, digest: &str, first: usize, total: usize) -> Result<usize> {
+pub(in crate::project_batch) fn bounds(r: &V, digest: &str, first: usize, total: usize) -> Result<usize> {
     let m = &r["metadata"];
     let end = m["end"].as_u64().context("end")? as usize;
     ensure!(
@@ -82,7 +82,7 @@ fn bounds(r: &V, digest: &str, first: usize, total: usize) -> Result<usize> {
     );
     Ok(end)
 }
-fn lanes(dir: &Path, digest: &str, after: usize) -> Result<Vec<(usize, PathBuf)>> {
+pub(in crate::project_batch) fn lanes(dir: &Path, digest: &str, after: usize) -> Result<Vec<(usize, PathBuf)>> {
     let root = dir.join("waves").join(digest);
     let mut all = vec![];
     if root.try_exists()? {

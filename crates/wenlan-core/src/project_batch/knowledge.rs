@@ -920,6 +920,92 @@ fn bound_parts(
     })?;
     Ok((src, refs))
 }
+pub(super) type DirectIndex = HashMap<String, Vec<V>>;
+pub(super) fn direct_index(root: &Path) -> Result<DirectIndex> {
+    let mut direct = HashMap::<String, Vec<V>>::new();
+    for result in super::direct::accepted(root)? {
+        direct
+            .entry(
+                result["digest"]
+                    .as_str()
+                    .context("direct digest")?
+                    .to_owned(),
+            )
+            .or_default()
+            .push(result);
+    }
+    Ok(direct)
+}
+
+pub(super) struct Replay {
+    pub src: Vec<V>,
+    pub refs: Vec<Part>,
+    pub intervals: Vec<V>,
+    pub partial: BTreeMap<usize, Vec<V>>,
+}
+
+// Both publication and provenance tracing must resolve identical paid intervals.
+pub(super) fn direct_packet(
+    root: &Path, i: usize, p: &Packet, job: &V, entries: &[Entry],
+    labels: &[(&String, Regex)], direct: &mut DirectIndex, watching: bool,
+) -> Result<Option<Replay>> {
+    let dir = root.join("direct");
+    let legacy = dir
+        .join("legacy")
+        .join(&p.digest)
+        .join("ready")
+        .try_exists()?;
+    if watching || legacy || dir.join("waves").join(&p.digest).try_exists()? {
+        direct.entry(p.digest.clone()).or_default();
+    }
+    if let Some(mut intervals) = direct.remove(&p.digest) {
+        ensure!(
+            job["phase"] != "verified",
+            "duplicate verified and direct receipts"
+        );
+        let (src, refs) = bound_parts(root, p, entries, labels)?;
+        let prefix = intervals
+            .last()
+            .and_then(|x| x["end"].as_u64())
+            .unwrap_or_default() as usize;
+        let serial = intervals.len();
+        if legacy {
+            ensure!(
+                intervals.is_empty(),
+                "overlapping legacy and regular entries"
+            );
+            intervals.extend(direct::stream::repair::legacy_rows(&dir, p, i + 1, job)?);
+        } else {
+            intervals.extend(direct::stream::replay(&dir, &p.digest, prefix, &src)?);
+        }
+        let partial = direct::stream::repair::partial_rows(root, p)?;
+        let mut previous = 0;
+        for (idx, x) in intervals.iter().enumerate() {
+            let start = x["start"].as_u64().context("missing start")? as usize;
+            let end = x["end"].as_u64().context("missing end")? as usize;
+            ensure!(
+                (start == previous || (idx >= serial && start > previous))
+                    && start < end
+                    && end <= src.len()
+                    && x["knowledge"]["skipped"]
+                        .as_array()
+                        .is_some_and(|v| v.iter().all(|s| contract::index(s, end - start)
+                            .is_ok_and(|k| (s["reason"] == "structural:markdown-heading"
+                                || (s["reason"] == "diagnostic:no-json-object"
+                                    && super::direct::diagnostic(&src[start + k])))
+                                && s["document"] == src[start + k]["id"]
+                                && s["start"] == src[start + k]["start"]
+                                && s["text"] == src[start + k]["text"]))),
+                "invalid interval"
+            );
+            ensure!(partial.range(start..end).next().is_none(), "held slot already accepted");
+            previous = end;
+        }
+        return Ok(Some(Replay { src, refs, intervals, partial }));
+    }
+    Ok(None)
+}
+
 fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>)> {
     let _guard = writer_lock(root)?;
     let (m, ledger) = active(root)?;
@@ -947,71 +1033,15 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
     let mut direct_intervals = 0;
     let mut partial_claims = 0;
     let mut partial_positions = 0;
-    let mut direct = HashMap::<String, Vec<V>>::new();
-    for result in super::direct::accepted(root)? {
-        direct
-            .entry(
-                result["digest"]
-                    .as_str()
-                    .context("direct digest")?
-                    .to_owned(),
-            )
-            .or_default()
-            .push(result);
-    }
+    let mut direct = direct_index(root)?;
     for (i, p) in m.packets.iter().enumerate() {
         let watching = live == Some(i + 1);
-        let dir = root.join("direct");
-        let legacy = dir
-            .join("legacy")
-            .join(&p.digest)
-            .join("ready")
-            .try_exists()?;
-        if watching || legacy || dir.join("waves").join(&p.digest).try_exists()? {
-            direct.entry(p.digest.clone()).or_default();
-        }
         let job = &queue["jobs"][&p.digest];
-        if let Some(mut intervals) = direct.remove(&p.digest) {
-            ensure!(
-                job["phase"] != "verified",
-                "duplicate verified and direct receipts"
-            );
-            let (src, refs) = bound_parts(root, p, &entries, &labels)?;
-            let prefix = intervals
-                .last()
-                .and_then(|x| x["end"].as_u64())
-                .unwrap_or_default() as usize;
-            let serial = intervals.len();
-            if legacy {
-                ensure!(
-                    intervals.is_empty(),
-                    "overlapping legacy and regular entries"
-                );
-                intervals.extend(direct::stream::repair::legacy_rows(&dir, p, i + 1, job)?);
-            } else {
-                intervals.extend(direct::stream::replay(&dir, &p.digest, prefix, &src)?);
-            }
-            let partial = direct::stream::repair::partial_rows(root, p)?;
-            let mut previous = 0;
-            for (idx, x) in intervals.into_iter().enumerate() {
+        if let Some(Replay { src, refs, intervals, partial }) =
+            direct_packet(root, i, p, job, &entries, &labels, &mut direct, watching)? {
+            for x in intervals {
                 let start = x["start"].as_u64().context("missing start")? as usize;
                 let end = x["end"].as_u64().context("missing end")? as usize;
-                ensure!(
-                    (start == previous || (idx >= serial && start > previous))
-                        && start < end
-                        && end <= src.len()
-                        && x["knowledge"]["skipped"]
-                            .as_array()
-                            .is_some_and(|v| v.iter().all(|s| contract::index(s, end - start)
-                                .is_ok_and(|k| (s["reason"] == "structural:markdown-heading"
-                                    || (s["reason"] == "diagnostic:no-json-object"
-                                        && super::direct::diagnostic(&src[start + k])))
-                                    && s["document"] == src[start + k]["id"]
-                                    && s["start"] == src[start + k]["start"]
-                                    && s["text"] == src[start + k]["text"]))),
-                    "invalid interval"
-                );
-                ensure!(partial.range(start..end).next().is_none(), "held slot already accepted");
                 n += pages.accept(
                     &src[start..end],
                     &x["knowledge"],
@@ -1024,7 +1054,6 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
                     replayed.insert(sha(x.to_string()));
                     seen.extend((start..end).map(|k| (p.digest.clone(), k)));
                 }
-                previous = end;
             }
             // Keep the source incomplete: no change to direct_parts, seen,
             // replayed, payment decisions or the immutable repair verdict.

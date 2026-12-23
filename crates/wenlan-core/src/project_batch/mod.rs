@@ -59,6 +59,7 @@ fn read<T: serde::de::DeserializeOwned>(p: &Path) -> Result<T> {
     ))?)
 }
 fn save(p: &Path, v: &impl Serialize) -> Result<()> {
+    ensure!(!trace::read_only(), "trace cannot create a missing receipt");
     let mut f = NamedTempFile::new_in(p.parent().context("no parent")?)?;
     {
         let mut w = BufWriter::new(&mut f);

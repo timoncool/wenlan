@@ -502,6 +502,16 @@ part number and state, also for exact copies split across inputs. It
 does not print the text or private paths. Without a document, it reports
 inventory counts and byte coverage by state across the project.
 
+For ordinary Responses imports, trace reuses the publisher's interval
+validation and correction replay (including mixed Batch history). It
+will not create a missing verdict. `parts_by_state` distinguishes checked
+parts, explicit structural/diagnostic skips, incomplete sources with
+verified partial evidence, exact duplicate reservations and unresolved
+positions. A duplicate records its original input position and text
+digest, not a second checked claim. Located topics from partial answers
+remain partial. The request and part locator refers to the planned input;
+it is not an assertion that a Batch job was submitted.
+
 Unique bytes plus exact reuse must equal reconstructed bytes. This equality
 only covers ready documents. Held and local records have separate counts.
 An API completion is not a checked response. Even a checked response

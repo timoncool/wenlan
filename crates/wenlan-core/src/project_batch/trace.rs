@@ -40,6 +40,62 @@ fn reuse(source: &[Range], a: usize, b: usize, at: usize) -> Result<Vec<Range>> 
     ensure!(tail == b, "unresolved reuse trace");
     Ok(copy)
 }
+fn locate(src: &[V], result: &V, out: &mut [Receipt<'_>]) -> Result<()> {
+    contract::validate(src, result)?;
+    ensure!(src.len() == out.len(), "wrong citation interval");
+    for item in result["items"].as_array().context("claims")? {
+        let topic = item["topic"].as_str().context("topic")?.trim();
+        let article = knowledge::page_id("topic", topic);
+        for ev in item["evidence"].as_array().context("citations")? {
+            let k = contract::index(ev, src.len())?;
+            let t = src[k]["text"].as_str().context("text")?;
+            let q = ev["quote"].as_str().context("quote")?;
+            let a = t.find(q).context("quote mismatch")?;
+            if t.rfind(q) == Some(a) {
+                out[k].refs.push((a, a + q.len(), article.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn replay_receipts(data: &knowledge::Replay) -> Result<Vec<Receipt<'static>>> {
+    let mut out: Vec<_> = data
+        .src
+        .iter()
+        .map(|_| Receipt {
+            state: "unresolved",
+            refs: Vec::new(),
+        })
+        .collect();
+    for row in &data.intervals {
+        let a = row["start"].as_u64().context("start")? as usize;
+        let b = row["end"].as_u64().context("end")? as usize;
+        ensure!(a < b && b <= out.len(), "invalid receipt interval");
+        for receipt in &mut out[a..b] {
+            ensure!(receipt.state == "unresolved", "overlap");
+            receipt.state = "checked";
+        }
+        let v = &row["knowledge"];
+        locate(&data.src[a..b], v, &mut out[a..b])?;
+        for skip in v["skipped"].as_array().context("skipped")? {
+            out[a + contract::index(skip, b - a)?].state = "structural_or_diagnostic";
+        }
+    }
+    for (&pos, rows) in &data.partial {
+        ensure!(
+            pos < out.len() && out[pos].state == "unresolved",
+            "bad partial source"
+        );
+        out[pos].state = "partial";
+        for row in rows {
+            let v = json!({"items":[row["checked"]],"skipped":[]});
+            locate(&data.src[pos..=pos], &v, &mut out[pos..=pos])?;
+        }
+    }
+    Ok(out)
+}
+
 fn grounded(root: &Path, p: &Packet, job: &V) -> Result<Vec<Receipt<'static>>> {
     let bytes = fs::read(root.join(format!("{}.checked.json", p.digest)))?;
     ensure!(
@@ -59,7 +115,6 @@ fn grounded(root: &Path, p: &Packet, job: &V) -> Result<Vec<Receipt<'static>>> {
     provider::visit_inputs(root, p, |r, src| {
         ensure!(rows[i]["id"] == r.key, "wrong request id in receipt");
         let result = &rows[i]["knowledge"];
-        contract::validate(&src, result)?;
         ensure!(
             result["skipped"] == json!([]),
             "skipped material marked verified"
@@ -69,25 +124,40 @@ fn grounded(root: &Path, p: &Packet, job: &V) -> Result<Vec<Receipt<'static>>> {
             state: "checked",
             refs: vec![],
         }));
-        for item in result["items"].as_array().context("claims")? {
-            let topic = item["topic"].as_str().context("topic")?.trim();
-            let article = knowledge::page_id("topic", topic);
-            for ev in item["evidence"].as_array().context("citations")? {
-                let k = contract::index(ev, src.len())?;
-                let t = src[k]["text"].as_str().context("text")?;
-                let q = ev["quote"].as_str().context("quote")?;
-                let a = t.find(q).context("quote mismatch")?;
-                if t.rfind(q) == Some(a) {
-                    out[base + k].refs.push((a, a + q.len(), article.clone()));
-                }
-            }
-        }
+        locate(&src, result, &mut out[base..])?;
         i += 1;
         Ok(())
     })?;
     Ok(out)
 }
+// Replay normally persists missing local reviews. A trace must fail closed
+// instead, including for nested parallel replay and without affecting writers.
+thread_local! {
+    static AUDIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+pub(super) fn read_only() -> bool {
+    AUDIT.with(|flag| flag.get())
+}
+fn audit_pool() -> Result<rayon::ThreadPool> {
+    Ok(rayon::ThreadPoolBuilder::new()
+        .start_handler(|_| AUDIT.with(|flag| flag.set(true)))
+        .build()?)
+}
+#[test]
+fn nested_trace_cannot_create_verdicts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("review.v3");
+    audit_pool()?.install(|| {
+        assert!(save(&path, &true).is_err());
+        assert!((0..64).into_par_iter().all(|_| read_only()));
+    });
+    assert!(!path.exists() && !read_only());
+    Ok(())
+}
 pub fn trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<V> {
+    audit_pool()?.install(|| inspect_trace(root, id, prefix))
+}
+fn inspect_trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<V> {
     let now = std::time::Instant::now();
     let qpath = root.join("queue.json");
     let queue = if qpath.exists() {
@@ -123,7 +193,13 @@ pub fn trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<V> {
     let mut pointers = vec![];
     let mut paid = Counts::new();
     let mut by_kind = BTreeMap::<String, Counts>::new();
-    for p in &plan.packets {
+    let profile = frozen_profile(root, &plan)?;
+    let labels = plan::label_rules(&profile)?;
+    let mut index = knowledge::direct_index(root)?;
+    let mut hashes = HashMap::new();
+    let mut duplicates = HashMap::new();
+    let mut parts_by_state = Counts::new();
+    for (ordinal, p) in plan.packets.iter().enumerate() {
         let job = &queue["jobs"][&p.digest];
         let state = if job.is_null() {
             "unsubmitted"
@@ -135,7 +211,55 @@ pub fn trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<V> {
                 job["phase"].as_str().context("missing job state")?
             }
         };
-        let mut part_receipts = if state == "verified" {
+        let replay =
+            knowledge::direct_packet(root, ordinal, p, job, &entries, &labels, &mut index, false)?;
+        if replay.is_none() && state != "unsubmitted" {
+            let mut n = 0;
+            provider::visit_inputs(root, p, |_, units| {
+                for unit in units {
+                    n += 1;
+                    hashes.insert(
+                        (p.digest.clone(), n),
+                        sha(unit["text"].as_str().context("batch text")?),
+                    );
+                }
+                Ok(())
+            })?;
+        }
+        let mut part_receipts = if let Some(data) = &replay {
+            let mut rows = replay_receipts(data)?;
+            for (pos, unit) in data.src.iter().enumerate() {
+                hashes.insert(
+                    (p.digest.clone(), pos + 1),
+                    sha(unit["text"].as_str().context("part text")?),
+                );
+            }
+            for (pos, lane) in direct::stream::lanes(&root.join("direct"), &p.digest, 0)? {
+                if !lane.join("local-hold").try_exists()? {
+                    continue;
+                }
+                let hold: V = read(&lane.join("local-hold"))?;
+                if hold["status"] != "duplicate" {
+                    continue;
+                }
+                let req: V = read(&lane.join("input"))?;
+                let target = &hold["duplicate_of"];
+                ensure!(
+                    pos < rows.len()
+                        && rows[pos].state == "unresolved"
+                        && direct::stream::bounds(&req, &p.digest, pos, rows.len())? == pos + 1
+                        && hold["first"] == pos + 1
+                        && hold["end"] == pos + 1
+                        && req["work_id"] == hold["work_id"]
+                        && req["duplicate_of"] == *target
+                        && target["text_sha"] == hashes[&(p.digest.clone(), pos + 1)],
+                    "bad duplicate"
+                );
+                rows[pos].state = "duplicate";
+                duplicates.insert(receipts.len() + pos, target.clone());
+            }
+            rows
+        } else if state == "verified" {
             grounded(root, p, job)?
         } else {
             vec![]
@@ -143,7 +267,7 @@ pub fn trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<V> {
         .into_iter();
         for r in &p.requests {
             for (k, part) in r.parts.iter().enumerate() {
-                let rc = if state == "verified" {
+                let rc = if replay.is_some() || state == "verified" {
                     part_receipts.next().context("missing verified part")?
                 } else {
                     Receipt {
@@ -152,6 +276,7 @@ pub fn trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<V> {
                     }
                 };
                 let len = part.end - part.start;
+                count(&mut parts_by_state, rc.state, 1);
                 count(&mut paid, rc.state, len);
                 count(
                     by_kind
@@ -178,6 +303,18 @@ pub fn trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<V> {
             }
         }
         ensure!(part_receipts.next().is_none(), "unexpected verified part");
+    }
+    ensure!(index.is_empty(), "direct receipts outside manifest");
+    for target in duplicates.values() {
+        let id = target["digest"]
+            .as_str()
+            .context("original digest")?
+            .to_owned();
+        let pos = target["part"].as_u64().context("original position")? as usize;
+        ensure!(
+            target["text_sha"] == *hashes.get(&(id, pos)).context("unknown original")?,
+            "changed original"
+        );
     }
     ensure!(
         accounted == jobs.map_or(0, |j| j.len()),
@@ -240,7 +377,7 @@ pub fn trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<V> {
                 let (p, r, n, src) = pointers[s.part];
                 links.push(json!({"range":[s.at,s.at+s.len],"state":rc.state,"packet":p,"request":r,"part":n,
                     "within_part":[s.offset,s.offset+s.len],"original_document":entries[src.doc].hash,
-                    "checked_quote_topics":topics}));
+                    "duplicate_of":duplicates.get(&s.part),"checked_quote_topics":topics}));
             }
         }
         checked += usize::from(complete);
@@ -257,7 +394,7 @@ pub fn trace(root: &Path, id: Option<&str>, prefix: Option<&str>) -> Result<V> {
     );
     Ok(
         json!({"ledger":plan.ledger,"jobs":accounted,"documents":inventory,"origins":occurrence,
-        "unique_bytes_by_state":paid,"reconstructed_bytes_by_state":states,"exact_reuse_bytes":reused,
+        "parts_by_state":parts_by_state,"unique_bytes_by_state":paid,"reconstructed_bytes_by_state":states,"exact_reuse_bytes":reused,
         "unique_bytes_by_kind_and_state":by_kind,"documents_all_parts_checked":checked,
         "documents_containing_located_quote":attested,"document":selected,
         "workers":rayon::current_num_threads(),"elapsed_ms":now.elapsed().as_millis()}),
@@ -290,6 +427,43 @@ fn nested_copy_crosses_requests_but_preserves_offsets() -> Result<()> {
         vec![(0, 1, 0, 7), (1, 2, 1, 0)]
     );
     assert!(reuse(&original, 0, 13, 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn replay_does_not_promote_partial_or_repeated_evidence() -> Result<()> {
+    let quote = "const MIN: usize = 96;";
+    let item = json!({"topic":"FastCDC","claim":"MIN: 96","state":"observed",
+        "evidence":[{"part":1,"quote":quote}],"edges":[]});
+    let src = json!({"text":quote,"role":"source","kind":"code"});
+    let mut data = knowledge::Replay {
+        src: vec![
+            src.clone(),
+            src.clone(),
+            src,
+            json!({"text":format!("{quote} {quote}")}),
+        ],
+        refs: vec![],
+        intervals: vec![json!({"start":1,"end":2,"knowledge":{"items":[item],"skipped":[]}})],
+        partial: BTreeMap::from([
+            (2, vec![json!({"checked":item})]),
+            (3, vec![json!({"checked":item})]),
+        ]),
+    };
+    let rows = replay_receipts(&data)?;
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.state, r.refs.len()))
+            .collect::<Vec<_>>(),
+        [
+            ("unresolved", 0),
+            ("checked", 1),
+            ("partial", 1),
+            ("partial", 0)
+        ]
+    );
+    data.partial.insert(1, vec![json!({"checked":item})]);
+    assert!(replay_receipts(&data).is_err());
     Ok(())
 }
 
