@@ -93,21 +93,48 @@ fn get_str<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a
 }
 
 pub fn bigram_jaccard(a: &str, b: &str) -> f64 {
-    let a_lower = a.to_lowercase();
-    let b_lower = b.to_lowercase();
-    let a_bigrams: std::collections::HashSet<(char, char)> =
-        a_lower.chars().zip(a_lower.chars().skip(1)).collect();
-    let b_bigrams: std::collections::HashSet<(char, char)> =
-        b_lower.chars().zip(b_lower.chars().skip(1)).collect();
-    if a_bigrams.is_empty() && b_bigrams.is_empty() {
-        return 1.0;
+    Bigrams::new(a).similarity(&Bigrams::new(b))
+}
+
+pub(crate) struct Bigrams(std::collections::HashSet<(char, char)>);
+
+impl Bigrams {
+    pub(crate) fn new(text: &str) -> Self {
+        let lower = text.to_lowercase();
+        Self(lower.chars().zip(lower.chars().skip(1)).collect())
     }
-    let intersection = a_bigrams.intersection(&b_bigrams).count();
-    let union = a_bigrams.union(&b_bigrams).count();
-    if union == 0 {
-        0.0
-    } else {
-        intersection as f64 / union as f64
+
+    fn similarity(&self, other: &Self) -> f64 {
+        let common = self.0.intersection(&other.0).count();
+        let union = self.0.len() + other.0.len() - common;
+        if union == 0 { 1.0 } else { common as f64 / union as f64 }
+    }
+
+    pub(crate) fn above(&self, other: &Self, floor: f64) -> bool {
+        let (a,b) = (self.0.len(), other.0.len());
+        // Even a proper subset cannot exceed min/max. Preserve the original
+        // convention that two empty bigram sets have similarity 1.
+        if a.max(b) != 0 && a.min(b) as f64 / a.max(b) as f64 <= floor {
+            return false;
+        }
+        self.similarity(other) > floor
+    }
+}
+
+#[test]
+fn cached_bigram_cutoffs_match_union_definition() {
+    let cases = ["","x","ab","abc","аБв","Абв","abcab","abcabc","👋🏾  Ωß","abcdefghijklmnopqrstuvwxy","abcdefghijklmnopqrstuvwxyz"];
+    for x in cases {
+        for y in cases {
+            let a = Bigrams::new(x);
+            let b = Bigrams::new(y);
+            let n = a.0.union(&b.0).count();
+            let old = if n == 0 { 1.0 } else { a.0.intersection(&b.0).count() as f64 / n as f64 };
+            assert_eq!(bigram_jaccard(x,y),old);
+            for floor in [0.5,0.92,old] {
+                assert_eq!(a.above(&b,floor),old>floor);
+            }
+        }
     }
 }
 

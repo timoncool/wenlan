@@ -30753,6 +30753,10 @@ impl MemoryDB {
             final_results.retain(|r| seen_sources.insert(r.source_id.clone()));
         }
 
+        // Build once per candidate, keeping the two original greedy passes
+        // and their order. A retained row can participate in both passes.
+        let mut bigrams: Vec<_> = final_results.iter()
+            .map(|r| crate::contradiction::Bigrams::new(&r.content)).collect();
         // Content-based dedup: if a recap overlaps heavily with an original, drop the recap.
         // Uses bigram Jaccard similarity (0.5 threshold — lower than capture dedup because
         // recaps reformulate content rather than copy it verbatim).
@@ -30770,17 +30774,19 @@ impl MemoryDB {
                     if !final_results[i].is_recap && !final_results[j].is_recap {
                         continue;
                     }
-                    let sim = crate::contradiction::bigram_jaccard(
-                        &final_results[i].content,
-                        &final_results[j].content,
-                    );
-                    if sim > 0.5 {
+                    if bigrams[i].above(&bigrams[j], 0.5) {
                         // Drop the lower-scoring one (j, since results are sorted by score desc)
                         drop_indices.insert(j);
                     }
                 }
             }
             if !drop_indices.is_empty() {
+                let mut bi = 0;
+                bigrams.retain(|_| {
+                    let keep = !drop_indices.contains(&bi);
+                    bi += 1;
+                    keep
+                });
                 let mut idx = 0;
                 final_results.retain(|_| {
                     let keep = !drop_indices.contains(&idx);
@@ -30803,11 +30809,7 @@ impl MemoryDB {
                     if drop_indices.contains(&j) {
                         continue;
                     }
-                    let sim = crate::contradiction::bigram_jaccard(
-                        &final_results[i].content,
-                        &final_results[j].content,
-                    );
-                    if sim > 0.92 {
+                    if bigrams[i].above(&bigrams[j], 0.92) {
                         // Drop the lower-scoring one (j, since results are sorted by score desc)
                         drop_indices.insert(j);
                     }
