@@ -284,6 +284,25 @@ async fn one(
     let lane = wave::slot(dir, m)?;
     let first = m["first"].as_u64().context("first")? as usize - 1;
     let end = m["end"].as_u64().context("end")? as usize;
+    if let Some(original) = r.get("duplicate_of") {
+        ensure!(
+            end == first + 1
+                && original["text_sha"]
+                    == sha(src[first]["text"].as_str().context("exact repeat")?),
+            "duplicate interval mismatch"
+        );
+        fs::create_dir(&lane)?;
+        save(&lane.join("input"), r)?;
+        save(
+            &lane.join("local-hold"),
+            &json!({"work_id":r["work_id"],"status":"duplicate","first":first+1,"end":end,"duplicate_of":original}),
+        )?;
+        eprintln!(
+            "{}",
+            json!({"exact_duplicate":true,"first":first+1,"sent":false})
+        );
+        return Ok(false);
+    }
     // A local privacy hold owns its exact interval but is NEVER posted.
     if pipeline::outbound(&src[first..end]).is_err() {
         fs::create_dir(&lane)?;

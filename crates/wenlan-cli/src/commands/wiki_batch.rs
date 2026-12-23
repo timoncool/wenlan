@@ -76,6 +76,9 @@ enum Action {
         /// Fresh work to schedule through the sliding window. Default: one window.
         #[arg(long)]
         requests: Option<usize>,
+        /// Process the entire inclusive range of fresh packets with one local writer.
+        #[arg(long, requires = "fresh_wave", conflicts_with = "requests")]
+        through_packet: Option<usize>,
         #[arg(long)]
         target_space: Option<String>,
         #[arg(long)]
@@ -202,6 +205,7 @@ pub async fn run(args: Batch) -> Result<()> {
             fresh_wave,
             repair_reviewed,
             requests,
+            through_packet,
             target_space,
             packet,
             key_file,
@@ -213,7 +217,11 @@ pub async fn run(args: Batch) -> Result<()> {
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("live sync requires --target-space"))?;
                 let width = usize::from(parallel);
-                let planned = requests.unwrap_or(if repair_reviewed { usize::MAX } else { width });
+                let planned = requests.unwrap_or(if repair_reviewed || through_packet.is_some() {
+                    usize::MAX
+                } else {
+                    width
+                });
                 anyhow::ensure!(
                     width > 1
                         && planned > 0
@@ -224,27 +232,49 @@ pub async fn run(args: Batch) -> Result<()> {
                 // A validated result can occupy at most one slot per source.
                 // Bound memory by this packet, not by the HTTP window: slow OKF
                 // persistence must not stop the network when all slots are busy.
-                let (tx, rx) = tokio::sync::mpsc::channel(writer.source_count().max(1));
-                let flow =
-                    project_batch::StreamWindow::new(writer.digest(), planned, tx, repair_reviewed);
-                let (api, local) = tokio::join!(
-                    project_batch::run_direct(
-                        &root,
-                        packet,
-                        &key_file,
-                        &through,
-                        group_tokens,
-                        width,
-                        Some(flow)
-                    ),
-                    async {
-                        let r = publish_ready(&root, space, writer, rx).await;
-                        if let Err(e) = &r {
-                            eprintln!("local writer stopped; draining paid requests: {e}");
-                        }
-                        r
+                let route = writer.route(packet, through_packet.unwrap_or(packet))?;
+                let capacity = route.iter().map(|p| p.2).max().unwrap_or(1).max(width);
+                let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+                let network = async {
+                    let tx = tx;
+                    let mut stats = Vec::new();
+                    for (n, digest, count) in route {
+                        anyhow::ensure!(!tx.is_closed(), "local writer stopped");
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"starting_packet":n,"source_parts":count})
+                        );
+                        let flow = project_batch::StreamWindow::new(
+                            digest,
+                            planned,
+                            tx.clone(),
+                            repair_reviewed,
+                        );
+                        let result = project_batch::run_direct(
+                            &root,
+                            n,
+                            &key_file,
+                            &through,
+                            group_tokens,
+                            width,
+                            Some(flow),
+                        )
+                        .await?;
+                        stats.push(serde_json::json!({"packet":n,"result":result}));
                     }
-                );
+                    Ok::<_, anyhow::Error>(if through_packet.is_some() {
+                        serde_json::json!({"packets":stats})
+                    } else {
+                        stats[0]["result"].take()
+                    })
+                };
+                let (api, local) = tokio::join!(network, async {
+                    let r = publish_ready(&root, space, writer, rx).await;
+                    if let Err(e) = &r {
+                        eprintln!("local writer stopped; draining paid requests: {e}");
+                    }
+                    r
+                });
                 let complete = local?;
                 serde_json::json!({"stream":api?,"full_replay":complete})
             } else {

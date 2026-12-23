@@ -469,7 +469,7 @@ pub struct ProjectWriter {
     refs: Vec<Part>,
     digest: String,
     manifest: String,
-    seen: HashSet<usize>,
+    seen: HashSet<(String, usize)>,
     stats: V,
     generation: V,
 }
@@ -488,6 +488,50 @@ impl ProjectWriter {
     pub fn source_count(&self) -> usize {
         self.src.len()
     }
+    pub fn route(&self, first: usize, last: usize) -> Result<Vec<(usize, String, usize)>> {
+        let (m, _) = active(&self.root)?;
+        ensure!(
+            first > 0
+                && first <= last
+                && last <= m.packets.len()
+                && m.packets[first - 1].digest == self.digest,
+            "invalid packet range"
+        );
+        let queue = queue_snapshot(&self.root)?;
+        ensure!(queue["projection"] == self.generation, "changed projection");
+        let mut route = Vec::new();
+        for n in first..=last {
+            let p = &m.packets[n - 1];
+            ensure!(
+                first == last || queue["jobs"][&p.digest].is_null(),
+                "range includes legacy paid packet"
+            );
+            route.push((
+                n,
+                p.digest.clone(),
+                p.requests.iter().map(|r| r.parts.len()).sum(),
+            ));
+        }
+        Ok(route)
+    }
+    fn move_to(&mut self, digest: &str) -> Result<()> {
+        if digest == self.digest {
+            return Ok(());
+        }
+        let (m, _) = active(&self.root)?;
+        let p = m
+            .packets
+            .iter()
+            .find(|p| p.digest == digest)
+            .context("unknown packet")?;
+        let profile = frozen_profile(&self.root, &m)?;
+        let labels = plan::label_rules(&profile)?;
+        let (src, refs) = bound_parts(&self.root, p, &self.entries, &labels)?;
+        self.src = src;
+        self.refs = refs;
+        self.digest = digest.to_owned();
+        Ok(())
+    }
     pub fn publish(&mut self, updates: Vec<Verified>) -> Result<V> {
         let _guard = writer_lock(&self.root)?;
         ensure!(
@@ -498,13 +542,14 @@ impl ProjectWriter {
         let mut claims = 0;
         let mut parts = 0;
         for Verified(row) in &updates {
+            self.move_to(row["digest"].as_str().context("missing digest")?)?;
             let start = row["start"].as_u64().context("missing start")? as usize;
             let end = row["end"].as_u64().context("missing end")? as usize;
             ensure!(
                 row["digest"] == self.digest
                     && start < end
                     && end <= self.src.len()
-                    && (start..end).all(|i| self.seen.insert(i)),
+                    && (start..end).all(|i| self.seen.insert((self.digest.clone(), i))),
                 "overlap or stale result"
             );
             claims += self.pages.accept(
@@ -552,6 +597,38 @@ fn writer_lock(root: &Path) -> Result<fs::File> {
     fs2::FileExt::lock_exclusive(&f)?;
     Ok(f)
 }
+fn bound_parts(
+    root: &Path,
+    p: &Packet,
+    entries: &[Entry],
+    labels: &[(&String, Regex)],
+) -> Result<(Vec<V>, Vec<Part>)> {
+    let mut src = vec![];
+    let mut refs = vec![];
+    provider::visit_inputs(root, p, |r, mut items| {
+        ensure!(items.len() == r.parts.len(), "wrong source count");
+        for (wire, part) in items.iter_mut().zip(&r.parts) {
+            let e = entries.get(part.doc).context("orphan direct evidence")?;
+            ensure!(
+                e.decision == "ready"
+                    && e.hash.get(..16).is_some_and(|s| wire["id"] == s)
+                    && wire["start"] == part.start,
+                "changed direct evidence"
+            );
+            let o = e.origins.first().context("missing direct source")?;
+            let path = if o.target.is_empty() {
+                &o.path
+            } else {
+                &o.target
+            };
+            plan::annotate(labels, &path.replace('\\', "/"), wire);
+            refs.push(part.clone());
+        }
+        src.extend(items);
+        Ok(())
+    })?;
+    Ok((src, refs))
+}
 fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>)> {
     let _guard = writer_lock(root)?;
     let (m, ledger) = active(root)?;
@@ -570,6 +647,7 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
         .collect::<Result<_>>()?;
     drop(bytes);
     let mut cache = None;
+    let mut seen = HashSet::new();
     let mut pages = Pages::default();
     let mut n = 0;
     let mut packets = 0;
@@ -599,36 +677,13 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
                 job["phase"] != "verified",
                 "duplicate verified and direct receipts"
             );
-            let mut src = vec![];
-            let mut refs = vec![];
-            provider::visit_inputs(root, p, |r, mut items| {
-                for (wire, part) in items.iter_mut().zip(&r.parts) {
-                    let e = entries.get(part.doc).context("orphan direct evidence")?;
-                    ensure!(
-                        e.decision == "ready"
-                            && e.hash.get(..16).is_some_and(|s| wire["id"] == s)
-                            && wire["start"] == part.start,
-                        "changed direct evidence"
-                    );
-                    let o = e.origins.first().context("missing direct source")?;
-                    let path = if o.target.is_empty() {
-                        &o.path
-                    } else {
-                        &o.target
-                    };
-                    plan::annotate(&labels, &path.replace('\\', "/"), wire);
-                    refs.push(part.clone());
-                }
-                src.extend(items);
-                Ok(())
-            })?;
+            let (src, refs) = bound_parts(root, p, &entries, &labels)?;
             let prefix = intervals
                 .last()
                 .and_then(|x| x["end"].as_u64())
                 .unwrap_or_default() as usize;
             let serial = intervals.len();
             intervals.extend(direct::stream::replay(&dir, &p.digest, prefix, &src)?);
-            let mut seen = HashSet::new();
             let mut previous = 0;
             for (idx, x) in intervals.into_iter().enumerate() {
                 let start = x["start"].as_u64().context("missing start")? as usize;
@@ -656,13 +711,13 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
                 )?;
                 direct_parts += end - start;
                 direct_intervals += 1;
-                if watching {
-                    seen.extend(start..end);
+                if live.is_some() {
+                    seen.extend((start..end).map(|k| (p.digest.clone(), k)));
                 }
                 previous = end;
             }
             if watching {
-                cache = Some((p.digest.clone(), src, refs, seen));
+                cache = Some((p.digest.clone(), src, refs));
             }
             continue;
         }
@@ -713,7 +768,7 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
     let stats = json!({"claims":n,"okf_pages":count,"verified_packets":packets,"total_packets":m.packets.len(),"direct_parts":direct_parts,"direct_intervals":direct_intervals});
     pages.2.clear();
     let manifest = sha(fs::read(root.join("knowledge-map.json"))?);
-    let writer = cache.map(|(digest, src, refs, seen)| ProjectWriter {
+    let writer = cache.map(|(digest, src, refs)| ProjectWriter {
         root: root.into(),
         project: m.project,
         pages,

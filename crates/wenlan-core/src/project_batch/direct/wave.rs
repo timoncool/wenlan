@@ -6,8 +6,13 @@ use std::time::Instant;
 
 // Check exact wire content, not names. A pre-paid fragment elsewhere in
 // the project is not allowed to consume another benchmark slot.
-pub(super) fn fresh(root: &Path, m: &Manifest, q: &V, cursor: &V, next: &[V]) -> Result<()> {
-    let mut seen = HashSet::new();
+pub(super) fn prior_inputs(
+    root: &Path,
+    m: &Manifest,
+    q: &V,
+    cursor: &V,
+) -> Result<HashMap<String, (String, usize)>> {
+    let mut seen = HashMap::new();
     for p in &m.packets {
         let prior = if !q["jobs"][&p.digest].is_null() {
             usize::MAX
@@ -21,20 +26,15 @@ pub(super) fn fresh(root: &Path, m: &Manifest, q: &V, cursor: &V, next: &[V]) ->
         provider::visit_inputs(root, p, |_, rows| {
             for r in rows {
                 if i < prior {
-                    seen.insert(sha(r["text"].as_str().context("previous input")?));
+                    seen.entry(sha(r["text"].as_str().context("previous input")?))
+                        .or_insert_with(|| (p.digest.clone(), i + 1));
                 }
                 i += 1;
             }
             Ok(())
         })?;
     }
-    for f in next {
-        ensure!(
-            seen.insert(sha(f["text"].as_str().context("fresh input")?)),
-            "already processed or repeated source in speed measurement"
-        );
-    }
-    Ok(())
+    Ok(seen)
 }
 
 pub(super) fn slot(dir: &Path, meta: &V) -> Result<PathBuf> {

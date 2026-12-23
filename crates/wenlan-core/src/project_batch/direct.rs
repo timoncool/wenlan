@@ -797,20 +797,6 @@ async fn respond_ordered(
             .par_iter()
             .map(|s| plan::tokens(&s.to_string()))
             .collect::<Vec<_>>();
-        let mut ranges = vec![];
-        let mut offset = first;
-        while ranges.len() < window.requests && offset < parts.len() {
-            let lo = offset;
-            offset = group_end(lo, &mut costs[lo - first..].iter().copied());
-            ranges.push((lo, offset));
-        }
-        let rows = ranges
-            .par_iter()
-            .map(|&(lo, hi)| -> Result<V> {
-                let (_, meta, body) = prepare(lo, Some(hi))?;
-                Ok(json!({"metadata":meta,"body":body}))
-            })
-            .collect::<Result<Vec<_>>>()?;
         let mut known = cursor.clone();
         for packet in &m.packets {
             let n = known["packets"][&packet.digest]
@@ -820,11 +806,68 @@ async fn respond_ordered(
             let occupied = stream::reserved_end(&dir, &packet.digest, n, total)?;
             known["packets"][&packet.digest] = json!(occupied);
         }
-        if !window.repair_reviewed {
-            wave::fresh(root, &m, &q, &known, &parts[first..offset])?;
+        ensure!(known["packets"][&p.digest] == first, "overlapping recovery");
+        let mut prior = if window.repair_reviewed {
+            HashMap::new()
         } else {
-            ensure!(known["packets"][&p.digest] == first, "overlapping recovery");
+            wave::prior_inputs(root, &m, &q, &known)?
+        };
+        let flags = parts[first..]
+            .par_iter()
+            .map(|v| -> Result<_> {
+                Ok((
+                    sha(v["text"].as_str().context("fresh input")?),
+                    pipeline::outbound(std::slice::from_ref(v)).is_err(),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut local = Vec::with_capacity(flags.len());
+        for (i, (hash, private)) in flags.into_iter().enumerate() {
+            let duplicate = if window.repair_reviewed || private {
+                None
+            } else {
+                match prior.entry(hash.clone()) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert((p.digest.clone(), first + i + 1));
+                        None
+                    }
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        Some(json!({"digest":e.get().0,"part":e.get().1,"text_sha":hash}))
+                    }
+                }
+            };
+            local.push((private, duplicate));
         }
+        let mut ranges = vec![];
+        let mut offset = first;
+        while ranges.len() < window.requests && offset < parts.len() {
+            let lo = offset;
+            let at = lo - first;
+            offset = if local[at].0 || local[at].1.is_some() {
+                lo + 1
+            } else {
+                group_end(
+                    lo,
+                    &mut costs[at..]
+                        .iter()
+                        .zip(&local[at..])
+                        .take_while(|(_, f)| !f.0 && f.1.is_none())
+                        .map(|(cost, _)| *cost),
+                )
+            };
+            ranges.push((lo, offset));
+        }
+        let rows = ranges
+            .par_iter()
+            .map(|&(lo, hi)| -> Result<V> {
+                let (_, meta, body) = prepare(lo, Some(hi))?;
+                let mut row = json!({"metadata":meta,"body":body});
+                if let Some(link) = &local[lo - first].1 {
+                    row["duplicate_of"] = link.clone();
+                }
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>>>()?;
         return stream::pump(
             &dir,
             rows,
