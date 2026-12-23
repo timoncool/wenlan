@@ -6,6 +6,7 @@ mod legacy;
 mod pack;
 mod audit;
 pub use audit::audit_repairs;
+pub(in crate::project_batch) use audit::partial_rows;
 pub(in crate::project_batch) fn legacy_rows(
     dir: &Path,
     p: &Packet,

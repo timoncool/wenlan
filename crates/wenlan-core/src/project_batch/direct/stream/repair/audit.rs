@@ -232,6 +232,26 @@ fn packet(root: &Path, p: &Packet, pass: usize) -> Result<(Stats, Vec<V>)> {
     Ok((stats, items))
 }
 
+// Rebuild from the immutable inputs and verified response hashes, never
+// from an editable held-review export. Keep position and attempt distinct
+// from accepted intervals. No payment or queue mutation is possible here.
+pub(in crate::project_batch) fn partial_rows(
+    root: &Path,
+    p: &Packet,
+) -> Result<BTreeMap<usize, Vec<V>>> {
+    let (_, items) = packet(root, p, OPERATOR_PASS)?;
+    let mut by_position = BTreeMap::<usize, Vec<V>>::new();
+    for item in items {
+        let pos = item["origin"]["position"]
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| i.checked_sub(1))
+            .context("invalid held position")?;
+        by_position.entry(pos).or_default().push(item);
+    }
+    Ok(by_position)
+}
+
 fn group(items: impl Iterator<Item = V>) -> Result<BTreeMap<String, Vec<V>>> {
     let mut groups = BTreeMap::<String, Vec<V>>::new();
     for item in items {
@@ -357,6 +377,10 @@ fn separate_evidence_does_not_relax_a_held_source() -> Result<()> {
     report(&src, &req, reply.clone(), &mut stats, &mut accepted)?;
     assert_eq!(accepted.len(), 1);
     assert_eq!(accepted[0]["ordinal"], 1);
+    let single = json!({"items":[accepted[0]["checked"]],"skipped":[]});
+    contract::validate(&src, &single)?;
+    let changed = [json!({"id":"src","start":0,"kind":"code","revision":"current","text":"const N: usize = 43;"})];
+    assert!(contract::validate(&changed, &single).is_err());
     let mut other = accepted[0].clone();
     other["checked"]["state"] = json!("proposed");
     let groups = group(vec![accepted[0].clone(), other, accepted.pop().unwrap()].into_iter())?;

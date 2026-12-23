@@ -88,6 +88,9 @@ impl Pages {
         self.2.insert(key);
     }
     fn accept(&mut self, src: &[V], v: &V, refs: &[Part], entries: &[Entry]) -> Result<usize> {
+        self.accept_with_origin(src, v, refs, entries, None)
+    }
+    fn accept_with_origin(&mut self, src: &[V], v: &V, refs: &[Part], entries: &[Entry], partial: Option<&str>) -> Result<usize> {
         contract::validate(src, v)?;
         let items = v["items"].as_array().context("invalid claims")?;
         for item in items {
@@ -139,7 +142,11 @@ impl Pages {
                     quote
                 ));
             }
-            let evidence = notes.into_iter().collect::<Vec<_>>().join("; ");
+            let mut evidence = notes.into_iter().collect::<Vec<_>>().join("; ");
+            if let Some(proof) = partial {
+                evidence.push_str(" · частичный разбор, ответ ");
+                evidence.push_str(proof);
+            }
             let qualifier = if dated_notes_only {
                 "запись на дату источника · "
             } else {
@@ -938,6 +945,8 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
     let mut packets = 0;
     let mut direct_parts = 0;
     let mut direct_intervals = 0;
+    let mut partial_claims = 0;
+    let mut partial_positions = 0;
     let mut direct = HashMap::<String, Vec<V>>::new();
     for result in super::direct::accepted(root)? {
         direct
@@ -982,6 +991,7 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
             } else {
                 intervals.extend(direct::stream::replay(&dir, &p.digest, prefix, &src)?);
             }
+            let partial = direct::stream::repair::partial_rows(root, p)?;
             let mut previous = 0;
             for (idx, x) in intervals.into_iter().enumerate() {
                 let start = x["start"].as_u64().context("missing start")? as usize;
@@ -1001,6 +1011,7 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
                                     && s["text"] == src[start + k]["text"]))),
                     "invalid interval"
                 );
+                ensure!(partial.range(start..end).next().is_none(), "held slot already accepted");
                 n += pages.accept(
                     &src[start..end],
                     &x["knowledge"],
@@ -1014,6 +1025,23 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
                     seen.extend((start..end).map(|k| (p.digest.clone(), k)));
                 }
                 previous = end;
+            }
+            // Keep the source incomplete: no change to direct_parts, seen,
+            // replayed, payment decisions or the immutable repair verdict.
+            for (pos, rows) in partial {
+                let unit = src.get(pos).context("held source outside packet")?;
+                for row in rows {
+                    let origin = &row["origin"];
+                    let proof = origin["reply"].as_str().context("held receipt")?;
+                    ensure!(origin["digest"] == p.digest.as_str() && origin["document"] == unit["id"]
+                        && origin["start"] == unit["start"] && proof.len() == 64
+                        && proof.bytes().all(|b| b.is_ascii_hexdigit()), "unbound held claim");
+                    let answer = json!({"items":[row["checked"]],"skipped":[]});
+                    partial_claims += pages.accept_with_origin(
+                        std::slice::from_ref(unit), &answer, &refs[pos..=pos], &entries, Some(proof),
+                    )?;
+                }
+                partial_positions += 1;
             }
             if watching {
                 cache = Some((p.digest.clone(), src, refs));
@@ -1064,7 +1092,8 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
     ensure!(direct.is_empty(), "direct receipts outside manifest");
     ensure!(n > 0, "no validated knowledge");
     let count = pages.write(root, &m.project)?;
-    let stats = json!({"claims":n,"okf_pages":count,"verified_packets":packets,"total_packets":m.packets.len(),"direct_parts":direct_parts,"direct_intervals":direct_intervals});
+    let stats = json!({"claims":n,"partial_claims":partial_claims,"partial_positions":partial_positions,
+        "okf_pages":count,"verified_packets":packets,"total_packets":m.packets.len(),"direct_parts":direct_parts,"direct_intervals":direct_intervals});
     pages.2.clear();
     let manifest = sha(fs::read(root.join("knowledge-map.json"))?);
     let writer = cache.map(|(digest, src, refs)| ProjectWriter {
