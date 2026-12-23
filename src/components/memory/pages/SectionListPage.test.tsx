@@ -90,6 +90,11 @@ async function openToolsLine() {
   return screen.findByTestId("rules-tools");
 }
 
+/** Waits until the page has asked the daemon for this. */
+function calledWith(command: string) {
+  return waitFor(() => expect(vi.mocked(invoke).mock.calls.some(([name]) => name === command)).toBe(true));
+}
+
 async function rulesTileSection(readySelector = ".skills-list-tile:not([data-page-id]) .rules-tile-count") {
   const list = await screen.findByTestId("section-list");
   return waitFor(() => {
@@ -104,7 +109,7 @@ describe("personal rules setup in the section lists", () => {
     enabled: true, adopted: true, can_adopt: true, can_restore: true, in_sync: true, proposals: [], review_tools: {},
   };
 
-  it.each(["rules", "skills"] as const)("summarizes only delivered tools in %s status", async (section) => {
+  it.each(["rules"] as const)("summarizes only delivered tools in %s status", async (section) => {
     const counts = { rules: 2, skills: 0, commands: 0, subagents: 0, mcp: 0 };
     const status = { ...synced, last_checked_at: 1700000000, tools: [
       { id: "cursor", name: "Cursor", state: "up_to_date" as const, counts },
@@ -190,7 +195,24 @@ describe("personal rules setup in the section lists", () => {
     expect(screen.queryByText(/is up to date|are up to date/)).toBeNull();
   });
 
-  it.each(["rules", "skills"] as const)("lists only problem tools in %s status", async (section) => {
+  it("UX-SKILL-42: the Skills tab shows no tools line or pill above its tiles", async () => {
+    const counts = { rules: 2, skills: 0, commands: 0, subagents: 0, mcp: 0 };
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "rules_setup_status") return { ...synced, tools: [
+        { id: "cursor", name: "Cursor", state: "up_to_date", counts },
+        { id: "codex", name: "Codex", state: "needs_review", counts },
+      ] };
+      if (command === "rules_setup_review_list") return { items: [], review_tools: {} };
+      return undefined;
+    });
+    setup({ section: "skills" });
+    await screen.findByRole("button", { name: "More skills actions" });
+    await calledWith("rules_setup_review_list");
+    expect(document.querySelector(".rules-setup-line-toggle")).toBeNull();
+    expect(screen.queryByText(/Used by|need you|needs you/)).toBeNull();
+  });
+
+  it.each(["rules"] as const)("lists only problem tools in %s status", async (section) => {
     const counts = { rules: 2, skills: 0, commands: 0, subagents: 0, mcp: 0 };
     vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === "rules_setup_status") return { ...synced, tools: [
@@ -210,7 +232,7 @@ describe("personal rules setup in the section lists", () => {
     expect(screen.queryByText(/0 skills|0 commands|0 subagents|0 MCP/)).toBeNull();
   });
 
-  it.each(["rules", "skills"] as const)("shows managed tools and only real other connections on %s", async (section) => {
+  it.each(["rules"] as const)("shows managed tools and only real other connections on %s", async (section) => {
     const row = (id: string, display_name = id) => ({ id, display_name, connected: true, method: "mcp", state: "on_request", rule_count: 0 });
     vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === "rules_setup_status") return synced;
@@ -232,7 +254,7 @@ describe("personal rules setup in the section lists", () => {
     expect(header.querySelector(".rules-tools-list")).not.toHaveTextContent(/wenlan|web-ai|remote-mcp|codex-ulw|01a10ab0/i);
   });
 
-  it.each(["rules", "skills"] as const)("hides the other connections link when %s has only internal clients", async (section) => {
+  it.each(["rules"] as const)("hides the other connections link when %s has only internal clients", async (section) => {
     vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === "rules_setup_status") return synced;
       if (command === "rules_setup_review_list") return { items: [], review_tools: {} };
@@ -292,7 +314,9 @@ describe("personal rules setup in the section lists", () => {
     expect(screen.getByRole("button", { name: "Codex" }).querySelector('.rules-tools-dot')).toBeNull();
     cleanup();
     setup({ section: "skills" });
-    expect(await openToolsLine()).not.toHaveTextContent("1 change to review");
+    await screen.findByRole("button", { name: "More skills actions" });
+    await calledWith("rules_setup_review_list");
+    expect(screen.queryByText("1 change to review")).toBeNull();
     expect(screen.queryByRole("article")).not.toBeInTheDocument();
   });
 
@@ -315,7 +339,6 @@ describe("personal rules setup in the section lists", () => {
     setup({ section: "skills" });
     const list = await screen.findByRole("region", { name: "To review" });
     expect(await within(list).findByText("1 skill has a new version")).toBeInTheDocument();
-    expect(screen.getByText("1 needs you")).toBeInTheDocument();
     const page = screen.getByRole("button", { name: "Open Release notes" });
     expect(page).not.toHaveTextContent("New version");
     // The old list of updates is not read: the review list carries them.
@@ -494,22 +517,18 @@ describe("section list page", () => {
     expect(screen.getAllByText("ELI5")).toHaveLength(1);
   });
 
-  it("UX-SKILL-42: a skill tile ends at the last sentence that fits and keeps the full description on hover", ({ onTestFinished }) => {
-    const first = "Sorts moonstones.";
-    const description = `${first} Groups them by colour.`;
-    onTestFinished(() => { vi.restoreAllMocks(); });
-    vi.spyOn(HTMLSpanElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLSpanElement) {
-      return this.classList.contains("skills-tile-description") ? 40 : 0;
-    });
-    vi.spyOn(HTMLSpanElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLSpanElement) {
-      return this.textContent === description ? 60 : this.clientHeight;
-    });
+  it("UX-SKILL-42: a skill tile shows its name and one line, and keeps its description for screen readers only", () => {
+    const description = "Sorts moonstones. Groups them by colour.";
     render(<QueryClientProvider client={new QueryClient()}>
       <SkillsList reviewEnabled={false} onOpen={vi.fn()} held={[
-        { name: "moonstone-sorter", description, store: "personal", scope: { kind: "every" } },
+        { name: "moonstone-sorter", description, store: "personal", scope: { kind: "tools", tools: ["codexcli"] }, setBy: { kind: "person_in_tool", tool: "codexcli" } },
       ]} />
     </QueryClientProvider>);
-    expect(screen.getByTitle(description).textContent).toBe(first);
+    const tile = screen.getByRole("button", { name: "Open moonstone-sorter" });
+    expect(tile).toHaveAccessibleDescription(expect.stringContaining(description));
+    expect(screen.getByText(description)).toHaveClass("sr-only");
+    expect(tile.querySelector(".skills-tile-description")).toBeNull();
+    expect(tile.querySelector(".skills-tile-line")).toHaveTextContent("Added by you in Codex");
   });
 
   it("UX-SKILL-42: ready skills appear while the library pages are still loading", async () => {
@@ -1055,7 +1074,7 @@ describe("rules every tool gets on the Rules page", () => {
   it("does not show the store list on Skills", async () => {
     mockRules();
     setup({ section: "skills" });
-    await openToolsLine();
+    await screen.findByRole("button", { name: "More skills actions" });
     expect(screen.getByTestId("section-list").querySelector(".rules-tiles")).toBeNull();
     expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "rules_setup_personal_overview")).toBe(false);
   });
