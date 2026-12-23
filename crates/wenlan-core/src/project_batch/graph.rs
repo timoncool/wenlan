@@ -302,6 +302,9 @@ async fn insert(
         "edge not in cited line"
     );
     let rt = predicate(db, relation).await?;
+    if rt == "calls" && db.product_space(space).await? {
+        return Ok(());
+    }
     let left = entity(db, space, &resource(a, &rt, false), ids).await?;
     let right = entity(db, space, &resource(b, &rt, true), ids).await?;
     ensure!(left != right, "alias collision");

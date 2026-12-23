@@ -677,9 +677,10 @@ export default function AtlasView({ documented, onPickKnowledge, topicsFirst, on
   // The group the map was opened on (a page or topic handed off to it) is
   // never tucked either: the reader came to see it.
   const tucked = useMemo(() => {
+    if (documented) return new Set<string>();
     const anchors = effectiveFocusId ? new Set([...thingAnchors, effectiveFocusId]) : thingAnchors;
     return tuckedNodeIds(visibleModel, smallGroupIds(baseModel, anchors));
-  }, [visibleModel, baseModel, thingAnchors, effectiveFocusId]);
+  }, [visibleModel, baseModel, thingAnchors, effectiveFocusId, documented]);
   const tuckedRef = useRef(tucked);
   tuckedRef.current = tucked;
   const hasThings = visibleModel.nodes.some((node) => node.kind === "thing");
@@ -1354,8 +1355,8 @@ export default function AtlasView({ documented, onPickKnowledge, topicsFirst, on
     const keptAtStart = (() => {
       if (!undoing && layoutVariant !== "r0" && readLayoutVersion(spaceFilter) < ATLAS_LAYOUT_VERSION) return null;
       const prior = viewpointRef.current;
-      const stored = undoing ? readPreviousPositions(spaceFilter) : prior?.scope === spaceFilter ? prior.body : readStoredPositions(spaceFilter);
-      if (stored.size === 0) return null;
+      const stored = documented ? null : undoing ? readPreviousPositions(spaceFilter) : prior?.scope === spaceFilter ? prior.body : readStoredPositions(spaceFilter);
+      if (!stored || stored.size === 0) return null;
       const apartNow = readThingsApart();
       let bodies = 0;
       let missing = 0;

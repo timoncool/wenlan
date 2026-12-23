@@ -909,7 +909,6 @@ impl MemoryDB {
         // already-scoped id set above rather than re-joining
         // `entity_page_map`/`pages` twice more here.
         let (clause, value) = super::scoped_pages::page_scope_clause(scope, "p.workspace", 1);
-        let names: HashMap<_, _> = entities.iter().map(|e| (e.id.as_str(), e.name.as_str())).collect();
         let mut checked = 0;
         let mut evidence = std::collections::BTreeMap::new();
         let sql = if documented {
@@ -921,12 +920,12 @@ impl MemoryDB {
             format!("SELECT e.edge_id,e.src_id,e.dst_id,e.semantic_type,
                 json_extract(e.payload,'$.source_agent'),
                 COALESCE(json_extract(e.payload,'$.asserted_at'),e.created_at),
-                p.id,p.title,p.content,p.space,p.last_modified
+                p.id,p.title,p.space,p.last_modified
                 FROM edges e {hint} CROSS JOIN okf_concepts c INDEXED BY idx_okf_concepts_source_concept ON c.source_id='okf-knowledge'
                 AND c.concept_id=substr(json_extract(e.payload,'$.source_memory_id'),-41,38)
                 CROSS JOIN pages p ON p.id=c.page_id AND p.space IS e.space
                 WHERE e.edge_type='relates' AND e.src_kind='entity' AND e.dst_kind='entity' AND e.valid_until IS NULL AND p.status='active'
-                AND e.semantic_type IS NOT NULL AND e.semantic_type!='calls'
+                AND e.semantic_type IS NOT NULL
                 AND json_extract(e.payload,'$.source_agent')='wenlan-catalog-exact'
                 {clause}")
         } else {
@@ -968,13 +967,10 @@ impl MemoryDB {
             if checked % 64 == 0 { meter(3, checked); }
             let evidence_page_id = if documented {
                 let get = |n| row.get::<String>(n).map_err(|e| WenlanError::VectorDb(e.to_string()));
-                if !crate::project_batch::documented_relation(&get(8)?, names[from_entity.as_str()], &get(3)?, names[to_entity.as_str()]) {
-                    continue;
-                }
                 let id = get(6)?;
                 evidence.insert(id.clone(), wenlan_types::GraphPageNode {
-                    id: id.clone(), title: get(7)?, last_modified: get(10)?,
-                    space: row.get(9).unwrap_or(None), creation_kind: "source".into(), entity_id: None,
+                    id: id.clone(), title: get(7)?, last_modified: get(9)?,
+                    space: row.get(8).unwrap_or(None), creation_kind: "source".into(), entity_id: None,
                 });
                 Some(id)
             } else { None };

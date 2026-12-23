@@ -6029,6 +6029,11 @@ impl MemoryDB {
             db.execute_batch("PRAGMA wal_autocheckpoint=16384;")
                 .await.map_err(|e| WenlanError::VectorDb(format!("import WAL: {e}")))?;
         }
+        if let Ok(space) = std::env::var("WENLAN_PRODUCT_SPACE") {
+            if !space.trim().is_empty() {
+                instance.retire_project_calls(&space).await?;
+            }
+        }
         if recovery == MemoryEmbeddingRecovery::AtOpen {
             instance
                 .recover_null_memory_embeddings(emitter.as_ref())
@@ -66938,4 +66943,52 @@ fn lock_passes(edited_by: &str) -> bool {
 /// that have any topic, is a hub: too common to tell memories apart.
 pub(crate) fn is_hub_entity(links: i64, total: i64) -> bool {
     links >= HUB_MIN_LINKS && links * 100 >= total * HUB_MIN_SHARE_PERCENT
+}
+
+// Opt-in per Space. The product projection must not recreate software call
+// graphs. Keep native historical edges and advance the community generation
+// in the same transaction; do not touch user assertions or other projects.
+impl MemoryDB {
+    pub(crate) async fn product_space(&self, space: &str) -> Result<bool, WenlanError> {
+        Ok(self.get_app_metadata(&format!("product_space.v1:{space}")).await?.as_deref() == Some("1"))
+    }
+
+    async fn retire_project_calls(&self, space: &str) -> Result<(), WenlanError> {
+        let conn = self.conn.lock().await;
+        let err = |e: libsql::Error| WenlanError::VectorDb(format!("retire project calls: {e}"));
+        conn.execute("BEGIN IMMEDIATE", ()).await.map_err(err)?;
+        let write = async {
+            let mut rows = conn.query(
+                "SELECT edge_id FROM edges WHERE space=?1 AND edge_type='relates'
+                 AND src_kind='entity' AND dst_kind='entity' AND valid_until IS NULL
+                 AND semantic_type='calls' AND json_extract(payload,'$.source_agent')='wenlan-catalog-exact'
+                 AND json_extract(payload,'$.source_memory_id') GLOB 'okf-*::*.md'",
+                libsql::params![space]).await?;
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next().await? { ids.push(row.get::<String>(0)?); }
+            drop(rows);
+            let mut changes = Vec::new();
+            for id in &ids {
+                if let Some(change) = Self::dual_write_invalidate_edge(&conn, id, None).await? {
+                    changes.push(change);
+                }
+            }
+            let updates = Self::bump_community_graph_generations(&conn, changes).await?;
+            conn.execute("INSERT INTO app_metadata(key,value) VALUES(?1,'1') ON CONFLICT(key) DO UPDATE SET value='1'",
+                libsql::params![format!("product_space.v1:{space}")]).await?;
+            Ok::<_,libsql::Error>((ids.len(), updates))
+        }.await;
+        match write {
+            Ok((count, updates)) => {
+                commit_or_rollback(&conn).await.map_err(err)?;
+                self.record_community_dirty_nodes(updates);
+                log::info!("project graph retired {count} call edges");
+                Ok(())
+            }
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(err(e))
+            }
+        }
+    }
 }

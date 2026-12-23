@@ -460,7 +460,7 @@ pub async fn handle_get_knowledge_graph(
         let s = state.read().await;
         s.db.clone().ok_or(ServerError::DbNotInitialized)?
     };
-    let scope = crate::read_scope::effective_read_scope(&db, None, header_space.as_deref()).await?;
+    let scope = db.with_project_reader(crate::read_scope::effective_read_scope(&db, None, header_space.as_deref())).await?;
     let local = crate::team_actor::can_read_private_memories(&headers);
     let meter: Meter = Default::default();
     let mut ticket = Ticket(None);
@@ -488,12 +488,12 @@ pub async fn handle_get_knowledge_graph(
     .map_err(|e| ServerError::SearchFailed(e.to_string()))?;
 
     if let Ok(mut status) = meter.lock() { *status = (9, graph.pages.len()); }
-    graph.pages = wenlan_core::truth_adapter::filter_page_refs(
+    graph.pages = db.with_project_reader(wenlan_core::truth_adapter::filter_page_refs(
         &db,
         &view.grant,
         std::mem::take(&mut graph.pages),
         |page| page.id.as_str(),
-    )
+    ))
     .await
     .map_err(|e| ServerError::SearchFailed(e.to_string()))?;
     let visible: std::collections::HashSet<&str> =
