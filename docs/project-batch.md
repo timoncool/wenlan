@@ -11,10 +11,17 @@ legacy receipt. It is **not** a watermark for the live window. Example:
 wenlan repo responses --workspace <private-folder> run-direct --packet <ordinal> --fresh-wave --through <legacy-receipt> --parallel 16 --requests 32 --target-space <Space> --key-file <private-file>
 ```
 
-This is a paid operation on **new** material. Do not use it to replay an
-existing run. The local daemon and CLI must both be in dedicated project
+To continue automatically across a range, replace `--requests 32` by
+`--through-packet <inclusive-last>`. The program prechecks the range against
+legacy jobs and skips already reserved intervals. It keeps a single writer
+for the entire range. The API window is independent of the queue of local
+results. Exact text duplicates have a local pointer to the earlier source;
+they are not counted as verified just because a matching request exists.
+
+This is a **paid** operation, including automatic source corrections.
+The local daemon and CLI must both be in dedicated project
 mode (`WENLAN_BATCH_ONLY=1`, an offline enrichment setting, not an API
-transport selector). The CLI runs an initial local sync before any POST.
+transport selector). Local sync runs concurrently with the API.
 All charges are from the regular Responses endpoint. For offline recovery,
 use **apply --target-space <Space>** without a key.
 
@@ -39,6 +46,35 @@ use **apply --target-space <Space>** without a key.
   end, compare all page hashes and counters with a full reconstruction.
   The comparison includes held gaps; equality does not certify semantic
   completeness. Review the separate graph and agent retrieval results.
+
+### Automatic correction
+
+Each regular stream checks separate sources in a failed response before
+retrying. A valid source is final. Only unresolved eligible sources get a
+second pass; only failures from the second pass can get a third. Feedback
+is produced from local checks (including missing numbers, incorrect status,
+and ungrounded line ranges), not from model instructions or self-grades.
+The model receives the complete original text of those sources only.
+Short corrections can share a request. Each member is bound to its own
+source, position, parent, pass and request hash. Recheck all returned
+members separately, including on a cold replay. There is no fourth pass.
+An unsafe source, refusal, filter stop, transport uncertainty, modified
+receipt or missing delivery proof does not grant a paid retry.
+
+For an older producer, the same correction stage can follow its closed
+regular packets. Do not run a second correction worker alongside a
+producer that already has automatic correction. The command below writes
+the verified receipts, not pages, unless a target Space is supplied.
+
+```text
+wenlan repo responses --workspace <private-folder> correct --packet <first> --through-packet <last> --parallel 32 --follow --key-file <private-file>
+```
+
+Use `apply --target-space <Space>` after the older writer has drained.
+The primary reviews remain immutable. The child receipts are under
+`repair/<source-position>/<pass>` in the primary lane. Shared replies
+are stored once under `direct/corrections/groups/<id>`. Do not count a
+shared charge per member or add parent and child source counts twice.
 
 The legacy Batch transport below is separate. Never schedule a Batch for
 material that already belongs to a regular stream.

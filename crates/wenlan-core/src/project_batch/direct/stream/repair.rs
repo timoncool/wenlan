@@ -1,6 +1,7 @@
 //! Bounded, evidence-driven correction of individual failed source slots.
 //! A receipt is immutable. A child never borrows its neighbour's text or trust.
 use super::*;
+mod pack;
 const LAST: usize = 3;
 type Ready = Option<mpsc::Sender<Verified>>;
 struct Task {
@@ -173,13 +174,13 @@ fn chain(
         }
         let mut prev = &parent;
         let mut last = &original;
+        let mut index = pos - first;
         let (mut r, mut out);
         for pass in 2..=LAST {
             let dir = unit.join(pass.to_string());
             if !plan && !dir.try_exists()? {
                 break;
             }
-            let index = if pass == 2 { pos - first } else { 0 };
             let reason = if privacy && pass == 2 {
                 "Отдельный безопасный источник: обработай без данных соседних фрагментов.".into()
             } else if let Some(reason) = feedback(last, index, &src[pos])? {
@@ -201,10 +202,22 @@ fn chain(
                 read::<V>(&dir.join("input"))? == input,
                 "changed repair request"
             );
-            if !dir.join("receipt").try_exists()? {
-                break;
-            } // Unknown attempt: never rebill.
-            let mut found = inspect(&dir, digest, pos, src)?;
+            let mut found = if dir.join("group").try_exists()? {
+                let Some((rows, raw, member)) = pack::read_member(&dir, &input, src, pos)? else {
+                    break;
+                };
+                out = raw;
+                index = member;
+                rows
+            } else {
+                if !dir.join("receipt").try_exists()? {
+                    break;
+                }
+                let v = inspect(&dir, digest, pos, src)?;
+                out = read(&dir.join("response"))?;
+                index = 0;
+                v
+            };
             if !found.is_empty() {
                 ensure!(
                     pass == LAST || !unit.join("3").exists(),
@@ -218,7 +231,6 @@ fn chain(
                 break;
             }
             r = input;
-            out = read(&dir.join("response"))?;
             prev = &r;
             last = &out;
         }
@@ -361,28 +373,33 @@ pub async fn correct(
         })?;
         for pass in 2..=LAST {
             let (todo, exhausted) = tasks(&dir, p, &src)?;
-            let mut jobs = todo.into_iter().filter(|t| t.round == pass);
+            let jobs = todo
+                .into_iter()
+                .filter(|t| t.round == pass)
+                .collect::<Vec<_>>();
+            let mut jobs = pack::group(jobs).into_iter();
             let mut active = FuturesUnordered::new();
+            let mut parts = 0;
             let (mut sent, mut fixed) = (0, 0);
             let mut error = None;
             loop {
                 while error.is_none() && active.len() < width {
                     let Some(task) = jobs.next() else { break };
-                    active.push(send(task, &client, &src, &tx));
+                    parts += task.len();
+                    active.push(pack::dispatch(task, &client, &src, &tx));
                     sent += 1;
                 }
                 let Some(done) = active.next().await else {
                     break;
                 };
                 match done {
-                    Ok(true) => fixed += 1,
-                    Ok(false) => {}
+                    Ok(n) => fixed += n,
                     Err(e) => {
                         error.get_or_insert(e);
                     }
                 }
             }
-            let stat = json!({"repair_packet":n,"round":pass,"sent":sent,"corrected":fixed,"exhausted_before":exhausted});
+            let stat = json!({"repair_packet":n,"round":pass,"sent":sent,"parts":parts,"corrected":fixed,"exhausted_before":exhausted});
             eprintln!("{stat}");
             report.push(stat);
             if let Some(e) = error {
