@@ -52,7 +52,11 @@ No network is required for prepare, stage, verify, delta or audit.
 REST issue numbers are reconciled with the separate GraphQL issue and PR
 totals. Each discussion's expected comment count is checked. Include PR
 review bodies, review comments, references to closing issues in the same
-repo, merge commit IDs, and published releases. Unpublished releases and
+repo, merge commit IDs, and published releases. The separate GraphQL
+lifecycle inventory must exactly match the REST issue numbers. Retain
+closed, reopened and duplicate transitions with dates and explicit
+same-repository links. A closure is not evidence of a successful fix.
+Unpublished releases and
 pending reviews aren't public evidence. The importer stores association,
 not a login, puts the repository and issue number in context and leaves
 the current-source graph unchanged by historic reports. Distinguish PR
@@ -288,7 +292,10 @@ in-scope changes, map the exact SHA-256 to the exact set of public names
 matched by `other_topics` under `reviewed_references` in the local project
 profile. The covered payload is the version heading + LF + original list
 item, or "commit " + revision + LF + subject. Changing even the release
-heading requires a fresh review. Neither whole files nor keyword matches
+heading requires a fresh review. For public GitHub entries the unit is
+the individual report, release, comment or PR with its repository, number
+or tag and date included. A reviewed integration name does not approve
+the referenced application's data. Neither whole files nor keyword matches
 are approved. Provenance and the previous partial section stay intact.
 The added record is a reference or draft, not proof of a current feature.
 All secret, path and noise checks still apply. Use stage and trace to

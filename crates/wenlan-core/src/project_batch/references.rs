@@ -3,6 +3,9 @@
 use super::*;
 
 pub(in crate::project_batch::input) fn reviewed_document(d: &Document, p: &Policy) -> bool {
+    if reviewed_public_source(d, p) {
+        return approved(&d.digest, &d.text, p) && sha(&d.text) == d.digest;
+    }
     d.origins.iter().any(|o| {
         o.reason.starts_with("review-unit:")
             && matches!(
@@ -16,6 +19,16 @@ pub(in crate::project_batch::input) fn reviewed_document(d: &Document, p: &Polic
     }) && approved(&d.digest, &d.text, p)
         && sha(&d.text) == d.digest
 }
+fn reviewed_public_source(d: &Document, p: &Policy) -> bool {
+    !d.origins.is_empty()
+        && d.origins.iter().all(|o| {
+            o.reason == "public-github"
+                && o.scope == "history"
+                && o.target.is_empty()
+                && o.path.starts_with("https://github.com/")
+                && !p.other.is_match(&o.path)
+        })
+}
 pub(super) fn approved(id: &str, body: &str, p: &Policy) -> bool {
     p.reviewed.get(id).is_some_and(|names| {
         let hits: BTreeSet<_> = p.other.find_iter(body).map(|m| m.as_str()).collect();
@@ -27,6 +40,20 @@ pub(in crate::project_batch::input) fn review_candidates(
     d: &Document,
     p: &Policy,
 ) -> Vec<(String, String)> {
+    if reviewed_public_source(d, p)
+        && p.other.is_match(&d.text)
+        && !unsafe_text(&d.text)
+        && !github::diagnostic(&d.text)
+        && crate::quality_gate::check_credentials(&d.text).is_none()
+        && !approved(&d.digest, &d.text, p)
+        && p.other.find_iter(&d.text).all(|m| {
+            m.as_str()
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == ' ' || c == '-')
+        })
+    {
+        return vec![(d.digest.clone(), format!("github:{}", d.origins[0].kind))];
+    }
     let rows = units(d, p);
     from_sections(d, &rows, p)
         .into_iter()

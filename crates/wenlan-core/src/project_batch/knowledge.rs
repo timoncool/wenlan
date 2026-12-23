@@ -60,8 +60,13 @@ impl Pages {
                 } else {
                     format!("{names} · ")
                 };
+                let origin = if o.reason == "public-github" {
+                    format!(" · {} ({})", plain(&o.path), plain(&o.actor))
+                } else {
+                    String::new()
+                };
                 notes.insert(format!(
-                    "{label}{} {} · {}:{}–{} «{}»",
+                    "{label}{} {}{origin} · {}:{}–{} «{}»",
                     plain(&o.kind),
                     plain(&o.stamp),
                     &e.hash[..16],

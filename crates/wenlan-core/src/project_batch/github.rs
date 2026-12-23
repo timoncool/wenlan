@@ -137,6 +137,103 @@ fn counts(snapshot: &Snapshot) -> BTreeMap<String, usize> {
     }
     c
 }
+const TIMELINE: &str = r#"query($owner:String!,$name:String!,$endCursor:String){repository(owner:$owner,name:$name){nameWithOwner isPrivate issues(first:50,after:$endCursor){totalCount pageInfo{hasNextPage endCursor} nodes{number timelineItems(first:100,itemTypes:[CLOSED_EVENT,REOPENED_EVENT,MARKED_AS_DUPLICATE_EVENT,UNMARKED_AS_DUPLICATE_EVENT]){totalCount nodes{__typename ... on ClosedEvent{createdAt closer{__typename ... on Commit{oid repository{nameWithOwner}} ... on PullRequest{number repository{nameWithOwner}}}} ... on ReopenedEvent{createdAt} ... on MarkedAsDuplicateEvent{createdAt canonical{... on Issue{number repository{nameWithOwner}} ... on PullRequest{number repository{nameWithOwner}}}} ... on UnmarkedAsDuplicateEvent{createdAt}}}}}}}"#;
+
+fn lifecycle(repo: &str, n: u64, events: &[V]) -> Result<Option<(String, String)>> {
+    if events.is_empty() {
+        return Ok(None);
+    }
+    let mut body = format!("{repo} issue #{n}: status history (not proof of a fix or regression)");
+    let mut last = String::new();
+    for event in events {
+        let stamp = s(&event["createdAt"]);
+        ensure!(
+            !stamp.is_empty() && stamp >= last.as_str(),
+            "out-of-order or undated issue history"
+        );
+        last = stamp.to_owned();
+        let action = s(&event["__typename"]);
+        ensure!(
+            matches!(
+                action,
+                "ClosedEvent"
+                    | "ReopenedEvent"
+                    | "MarkedAsDuplicateEvent"
+                    | "UnmarkedAsDuplicateEvent"
+            ),
+            "unexpected issue event"
+        );
+        body.push_str(&format!("\n{stamp} {action}"));
+        for (field, rel) in [("closer", "closed by"), ("canonical", "duplicate of")] {
+            let target = &event[field];
+            if !target.is_object() {
+                continue;
+            }
+            if !s(&target["repository"]["nameWithOwner"]).eq_ignore_ascii_case(repo) {
+                body.push_str(" (external reference withheld)");
+                continue;
+            }
+            if let Some(sha) = target["oid"].as_str() {
+                ensure!(
+                    crate::code_basis_recheck::is_git_blob_id(sha),
+                    "invalid closing commit"
+                );
+                body.push_str(&format!(" {rel} commit {sha}"));
+            } else {
+                body.push_str(&format!(" {rel} {repo} #{}", num(&target["number"])?));
+            }
+        }
+    }
+    Ok(Some((last, body)))
+}
+fn add_history(snapshot: &mut Snapshot, expected: &BTreeSet<u64>) -> Result<()> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let repo = snapshot.repo.clone();
+    let (owner, name) = slug(&repo)?;
+    let graph = api(&[
+        "graphql",
+        "--paginate",
+        "--slurp",
+        "-f",
+        &format!("owner={owner}"),
+        "-f",
+        &format!("name={name}"),
+        "-f",
+        &format!("query={TIMELINE}"),
+    ])?;
+    let mut seen = BTreeSet::new();
+    for page in graph.as_array().context("timeline pages")? {
+        ensure!(page["errors"].is_null(), "partial timeline");
+        let v = &page["data"]["repository"];
+        public(v, &repo)?;
+        ensure!(
+            v["issues"]["totalCount"] == expected.len(),
+            "issue inventory changed"
+        );
+        for row in v["issues"]["nodes"].as_array().context("issues")? {
+            let n = num(&row["number"])?;
+            ensure!(seen.insert(n), "duplicate issue timeline");
+            let events = pages(&row["timelineItems"], "issue timeline")?;
+            if let Some((stamp, text)) = lifecycle(&repo, n, events)? {
+                snapshot.add(
+                    format!("timeline/{n}"),
+                    "issue-history",
+                    &n.to_string(),
+                    &stamp,
+                    "GITHUB",
+                    text,
+                )?;
+            }
+        }
+    }
+    ensure!(
+        &seen == expected,
+        "issue timeline identities differ from REST inventory"
+    );
+    Ok(())
+}
 fn capture(repo: &str) -> Result<Snapshot> {
     let (owner, name) = slug(repo)?;
     let graph = api(&[
@@ -340,6 +437,14 @@ fn capture(repo: &str) -> Result<Snapshot> {
         comments.values().all(|n| *n == 0),
         "incomplete comment history"
     );
+    add_history(
+        &mut snapshot,
+        &parents
+            .iter()
+            .filter(|n| !prs.contains_key(n))
+            .copied()
+            .collect(),
+    )?;
     let releases = list(repo, "releases")?;
     ensure!(
         first["releases"]["totalCount"] == releases.len(),
@@ -457,9 +562,20 @@ pub(super) fn load_pins(root: &Path, repo: &str, pins: &[String]) -> Result<Vec<
             if !seen.insert((id.clone(), digest.clone())) {
                 continue;
             }
+            let (k, key) = id.split_once('/').context("invalid public identity")?;
+            let n = &r.subject;
+            let link = match k {
+                "thread" if r.kind.starts_with("pr") => format!("pull/{n}"),
+                "thread" | "timeline" => format!("issues/{n}"),
+                "comment" => format!("issues/{n}#issuecomment-{key}"),
+                "review-comment" => format!("pull/{n}#discussion_r{key}"),
+                "review" => format!("pull/{n}#reviews"),
+                "release" => format!("releases/tag/{n}"),
+                _ => anyhow::bail!("unexpected github entry"),
+            };
             let o = Origin {
                 kind: r.kind,
-                path: format!("https://github.com/{repo}/{id}"),
+                path: format!("https://github.com/{repo}/{link}"),
                 pos: r.subject,
                 actor: r.role,
                 scope: "history".into(),
@@ -476,6 +592,23 @@ pub(super) fn load_pins(root: &Path, repo: &str, pins: &[String]) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closure_is_not_proof_of_resolution() -> Result<()> {
+        let data = json!([
+            {"createdAt":"2026-02-01","__typename":"ClosedEvent","closer":{"number":2,"repository":{"nameWithOwner":"demo/music"}}},
+            {"createdAt":"2026-02-02","__typename":"ReopenedEvent"},
+            {"createdAt":"2026-02-03","__typename":"MarkedAsDuplicateEvent","canonical":{"number":85,"repository":{"nameWithOwner":"demo/other"}}}
+        ]);
+        let (stamp, text) = lifecycle("demo/music", 1, data.as_array().unwrap())?.unwrap();
+        assert_eq!(stamp, "2026-02-03");
+        assert!(
+            text.contains("closed by demo/music #2")
+                && text.contains("ReopenedEvent")
+                && !text.contains("#85")
+                && !text.contains("demo/other")
+        );
+        Ok(())
+    }
     #[test]
     fn public_scope_and_parent_match_are_exact() -> Result<()> {
         assert!(slug("team/code").is_ok());
