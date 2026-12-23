@@ -223,6 +223,54 @@ fn available(q: &Queue) -> Result<usize> {
     Ok(SLOTS - active)
 }
 
+/// The collector only validates response structure. A separate offline review
+/// reconciles the downloaded data, per-item evidence and reported token usage.
+/// Bind that work to immutable receipts, not to the position in a staged plan.
+fn not_reviewed(root: &Path, q: &Queue) -> Result<usize> {
+    let path = root.join("reviewed-wave.json");
+    let index: V = if path.is_file() {
+        read(&path)?
+    } else {
+        V::Null
+    };
+    let ids = q
+        .jobs
+        .iter()
+        .filter(|(_, j)| j.phase == "verified")
+        .collect::<Vec<_>>();
+    let missing = ids
+        .par_iter()
+        .map(|(digest, j)| -> Result<usize> {
+            ensure!(
+                digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
+                "bad packet id"
+            );
+            let entry = &index["packets"][digest.as_str()];
+            if index["plan"] != q.plan
+                || entry["checked"] != j.checked_hash
+                || entry["batch"].as_str() != j.batch.as_deref()
+                || j.batch.is_none()
+                || entry["input"] != j.input
+                || entry["output"] != j.output
+                || entry["requests"] != j.verified
+            {
+                return Ok(1);
+            }
+            let checked = root.join(format!("{digest}.checked.json"));
+            let report = root.join(format!("{digest}.review.json"));
+            if !report.is_file()
+                || !checked.is_file()
+                || sha(fs::read(checked)?) != j.checked_hash
+                || entry["report"] != sha(fs::read(report)?)
+            {
+                return Ok(1);
+            }
+            Ok(0)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(missing.iter().sum())
+}
+
 /// Offline summary. A poll, download, accepted request, and usable piece
 /// of knowledge are different milestones. Never infer one from another.
 pub fn status(root: &Path) -> Result<V> {
@@ -274,6 +322,7 @@ pub fn status(root: &Path) -> Result<V> {
     };
     Ok(
         json!({"project":m.project,"active_projection":q.projection,"packet_states":counts,
+        "verified_without_current_review":not_reviewed(root,&q)?,
         "live_plan":{"packets":m.packets.len(),"requests":requests,"unreserved":requests-reserved},
         "requests":{"reserved":reserved,"provider_completed":done,"provider_failed":failed,"structurally_valid":accepted,"skipped_parts_in_valid_responses":skipped},
         "usage_in_downloads":{"input":input,"output":output},"staged":draft}),
@@ -480,6 +529,10 @@ pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
     let mut submitted = 0;
     if !collect_only && checked == 0 && !q.jobs.values().any(|j| j.phase == "review") {
         ensure!(
+            not_reviewed(root, &q)? == 0,
+            "run review and inspect the returned wave before another upload"
+        );
+        ensure!(
             !root.join("staged.json").exists()
                 || (q.projection.is_some()
                     && read::<V>(&root.join("staged.json"))?["projection"] == json!(q.projection)),
@@ -526,4 +579,43 @@ pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
     Ok(
         json!({"packets":m.packets.len(),"submitted_now":submitted,"collected_now":checked,"billed_usage_reported":{"input":input,"output":output},"jobs":q.jobs}),
     )
+}
+
+#[test]
+fn current_wave_requires_its_own_evidence_and_usage_review() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let mut q = Queue::default();
+    let digest = sha("batch-a");
+    assert_eq!(not_reviewed(root, &q)?, 0);
+    q.jobs.insert(
+        digest.clone(),
+        Job {
+            phase: "verified".into(),
+            batch: Some("a".into()),
+            input: 100,
+            output: 20,
+            verified: 1,
+            checked_hash: sha("ok"),
+            ..Default::default()
+        },
+    );
+    fs::write(root.join(format!("{digest}.checked.json")), "ok")?;
+    let review = root.join(format!("{digest}.review.json"));
+    fs::write(&review, "inspected")?;
+    assert_eq!(not_reviewed(root, &q)?, 1);
+    save(
+        &root.join("reviewed-wave.json"),
+        &json!({"plan":"","packets":{(digest.clone()):{"input":100,"output":20,
+        "requests":1,"checked":sha("ok"),"report":sha("inspected"),"batch":"a"}}}),
+    )?;
+    assert_eq!(not_reviewed(root, &q)?, 0);
+    q.projection = Some("new-delta".to_string());
+    assert_eq!(not_reviewed(root, &q)?, 0);
+    q.jobs.get_mut(&digest).unwrap().input += 1;
+    assert_eq!(not_reviewed(root, &q)?, 1);
+    q.jobs.get_mut(&digest).unwrap().input -= 1;
+    fs::write(&review, "stale")?;
+    assert_eq!(not_reviewed(root, &q)?, 1);
+    Ok(())
 }

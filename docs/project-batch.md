@@ -111,6 +111,10 @@ Codex approval mirrors are not conversation sources.
    this is recorded, not silently accepted. Structural candidate counts
    are not proof of factual validity or full coverage. Review never changes
    queue status, overwrites the raw answers or sends a retry.
+   Running review records the receipt hashes, provider IDs, and usage
+   in reviewed-wave.json. A verified packet without a matching review
+   prevents the next upload, not collection. Status shows this separately
+   as verified_without_current_review. Review is not semantic approval.
 6. **apply --target-space <name>** only projects verified packets into native
    OKF concepts. It connects to an existing loopback daemon, checks the
    source Space, and requests a sync. Check the sync counters and the

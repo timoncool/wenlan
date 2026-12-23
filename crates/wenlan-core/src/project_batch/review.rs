@@ -299,14 +299,27 @@ pub fn review(root: &Path) -> Result<V> {
                 Some("review" | "verified")
             )
         })
-        .map(|p| packet(root, p, &q["jobs"][&p.digest]))
+        .map(|p| -> Result<_> {
+            let job = &q["jobs"][&p.digest];
+            let counts = packet(root, p, job)?;
+            let report = sha(fs::read(root.join(format!("{}.review.json", p.digest)))?);
+            let receipt = json!({"batch":job["batch"],"checked":job["checked_hash"],"report":report,
+                "requests":p.requests.len(),"input":job["input"],"output":job["output"]});
+            Ok((p.digest.clone(), counts, receipt))
+        })
         .collect::<Result<Vec<_>>>()?;
     let mut all = Counts::new();
-    for c in &finished {
+    let mut reviewed = BTreeMap::new();
+    for (id, c, receipt) in &finished {
+        reviewed.insert(id, receipt);
         for (k, n) in c {
             add(&mut all, k, *n)
         }
     }
+    save(
+        &root.join("reviewed-wave.json"),
+        &json!({"plan":q["plan"],"packets":reviewed}),
+    )?;
     Ok(json!({"completed_packets":finished.len(),"diagnostic":all}))
 }
 #[test]
