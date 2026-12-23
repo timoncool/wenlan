@@ -21,13 +21,13 @@ pub(super) fn link(kind: &str, name: &str) -> String {
 struct Pages(
     BTreeMap<(String, String), BTreeSet<String>>,
     BTreeMap<String, BTreeSet<Edge>>,
+    BTreeSet<(String, String)>,
 );
 impl Pages {
     fn add(&mut self, k: &str, name: &str, line: String) {
-        self.0
-            .entry((k.into(), name.into()))
-            .or_default()
-            .insert(line);
+        let key = (k.into(), name.into());
+        self.0.entry(key.clone()).or_default().insert(line);
+        self.2.insert(key);
     }
     fn accept(&mut self, src: &[V], v: &V, refs: &[Part], entries: &[Entry]) -> Result<usize> {
         contract::validate(src, v)?;
@@ -128,6 +128,9 @@ impl Pages {
         Ok(items.len())
     }
     fn write(&self, root: &Path, project: &str) -> Result<usize> {
+        self.flush(root, project, false)
+    }
+    fn flush(&self, root: &Path, project: &str, incremental: bool) -> Result<usize> {
         let dir = root.join("knowledge");
         fs::create_dir_all(&dir)?;
         let mut manifest = BTreeMap::new();
@@ -138,7 +141,17 @@ impl Pages {
             BTreeMap::new()
         };
         let mut work = Vec::new();
-        for ((kind, name), lines) in &self.0 {
+        if incremental {
+            manifest.clone_from(&previous);
+        }
+        let keys = if incremental {
+            self.2.iter().collect::<Vec<_>>()
+        } else {
+            self.0.keys().collect::<Vec<_>>()
+        };
+        for key in keys {
+            let (kind, name) = key;
+            let lines = &self.0[key];
             let id = page_id(kind, name);
             let file = dir.join(format!("{id}.md"));
             let edges = if kind == "topic" {
@@ -199,7 +212,7 @@ impl Pages {
             "OKF source inventory mismatch"
         );
         save(&receipt, &manifest)?;
-        Ok(work.len())
+        Ok(manifest.len())
     }
 }
 
@@ -443,6 +456,89 @@ async fn real_rust_calls_reach_the_native_directed_graph_without_a_model() -> Re
     Ok(())
 }
 pub fn materialize(root: &Path) -> Result<V> {
+    Ok(rebuild(root, None)?.0)
+}
+// A single writer owns the native OKF projection. The in-memory index is
+// disposable; recovery replays pinned receipts with the current validator.
+pub struct ProjectWriter {
+    root: PathBuf,
+    project: String,
+    pages: Pages,
+    entries: Vec<Entry>,
+    src: Vec<V>,
+    refs: Vec<Part>,
+    digest: String,
+    manifest: String,
+    seen: HashSet<usize>,
+    stats: V,
+    generation: V,
+}
+impl ProjectWriter {
+    pub fn open(root: &Path, ordinal: usize) -> Result<Self> {
+        rebuild(root, Some(ordinal))?
+            .1
+            .context("stream packet not found")
+    }
+    pub fn stats(&self) -> V {
+        self.stats.clone()
+    }
+    pub fn digest(&self) -> String {
+        self.digest.clone()
+    }
+    pub fn publish(&mut self, updates: Vec<Verified>) -> Result<V> {
+        let _guard = lock(&self.root)?;
+        ensure!(
+            self.generation == queue_snapshot(&self.root)?["projection"]
+                && self.manifest == sha(fs::read(self.root.join("knowledge-map.json"))?),
+            "project changed during sync"
+        );
+        let mut claims = 0;
+        let mut parts = 0;
+        for Verified(row) in &updates {
+            let start = row["start"].as_u64().context("missing start")? as usize;
+            let end = row["end"].as_u64().context("missing end")? as usize;
+            ensure!(
+                row["digest"] == self.digest
+                    && start < end
+                    && end <= self.src.len()
+                    && (start..end).all(|i| self.seen.insert(i)),
+                "overlap or stale result"
+            );
+            claims += self.pages.accept(
+                &self.src[start..end],
+                &row["knowledge"],
+                &self.refs[start..end],
+                &self.entries,
+            )?;
+            parts += end - start;
+        }
+        let dirty = self.pages.2.len();
+        let count = self.pages.flush(&self.root, &self.project, true)?;
+        self.manifest = sha(fs::read(self.root.join("knowledge-map.json"))?);
+        self.pages.2.clear();
+        for (k, n) in [
+            ("claims", claims),
+            ("direct_parts", parts),
+            ("direct_intervals", updates.len()),
+        ] {
+            self.stats[k] = json!(self.stats[k].as_u64().context("counter")? + n as u64);
+        }
+        self.stats["okf_pages"] = json!(count);
+        let mut result = self.stats();
+        result["dirty"] = json!(dirty);
+        Ok(result)
+    }
+    pub fn audit(self) -> Result<V> {
+        let full = materialize(&self.root)?;
+        ensure!(
+            self.stats == full
+                && self.manifest == sha(fs::read(self.root.join("knowledge-map.json"))?),
+            "incremental and full validation differ"
+        );
+        Ok(full)
+    }
+}
+fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>)> {
     let _guard = lock(root)?;
     let (m, ledger) = active(root)?;
     let profile = frozen_profile(root, &m)?;
@@ -452,10 +548,14 @@ pub fn materialize(root: &Path) -> Result<V> {
         queue["plan"] == sha(fs::read(root.join("plan.json"))?),
         "wrong queue"
     );
-    let entries: Vec<Entry> = BufReader::new(fs::File::open(ledger)?)
-        .lines()
-        .map(|s| Ok(serde_json::from_str(&s?)?))
+    let bytes = fs::read(ledger)?;
+    let entries: Vec<Entry> = bytes
+        .par_split(|&b| b == b'\n')
+        .filter(|s| !s.is_empty())
+        .map(|s| Ok(serde_json::from_slice(s)?))
         .collect::<Result<_>>()?;
+    drop(bytes);
+    let mut cache = None;
     let mut pages = Pages::default();
     let mut n = 0;
     let mut packets = 0;
@@ -473,9 +573,14 @@ pub fn materialize(root: &Path) -> Result<V> {
             .or_default()
             .push(result);
     }
-    for p in &m.packets {
+    for (i, p) in m.packets.iter().enumerate() {
+        let watching = live == Some(i + 1);
+        let dir = root.join("direct");
+        if watching || dir.join("waves").join(&p.digest).try_exists()? {
+            direct.entry(p.digest.clone()).or_default();
+        }
         let job = &queue["jobs"][&p.digest];
-        if let Some(intervals) = direct.remove(&p.digest) {
+        if let Some(mut intervals) = direct.remove(&p.digest) {
             ensure!(
                 job["phase"] != "verified",
                 "duplicate verified and direct receipts"
@@ -503,11 +608,19 @@ pub fn materialize(root: &Path) -> Result<V> {
                 src.extend(items);
                 Ok(())
             })?;
-            let mut start = 0;
-            for x in intervals {
+            let prefix = intervals
+                .last()
+                .and_then(|x| x["end"].as_u64())
+                .unwrap_or_default() as usize;
+            let serial = intervals.len();
+            intervals.extend(direct::stream::replay(&dir, &p.digest, prefix, &src)?);
+            let mut seen = HashSet::new();
+            let mut previous = 0;
+            for (idx, x) in intervals.into_iter().enumerate() {
+                let start = x["start"].as_u64().context("missing start")? as usize;
                 let end = x["end"].as_u64().context("missing end")? as usize;
                 ensure!(
-                    x["start"] == start
+                    (start == previous || (idx >= serial && start > previous))
                         && start < end
                         && end <= src.len()
                         && x["knowledge"]["skipped"]
@@ -529,7 +642,13 @@ pub fn materialize(root: &Path) -> Result<V> {
                 )?;
                 direct_parts += end - start;
                 direct_intervals += 1;
-                start = end;
+                if watching {
+                    seen.extend(start..end);
+                }
+                previous = end;
+            }
+            if watching {
+                cache = Some((p.digest.clone(), src, refs, seen));
             }
             continue;
         }
@@ -577,7 +696,21 @@ pub fn materialize(root: &Path) -> Result<V> {
     ensure!(direct.is_empty(), "direct receipts outside manifest");
     ensure!(n > 0, "no validated knowledge");
     let count = pages.write(root, &m.project)?;
-    Ok(
-        json!({"claims":n,"okf_pages":count,"verified_packets":packets,"total_packets":m.packets.len(),"direct_parts":direct_parts,"direct_intervals":direct_intervals}),
-    )
+    let stats = json!({"claims":n,"okf_pages":count,"verified_packets":packets,"total_packets":m.packets.len(),"direct_parts":direct_parts,"direct_intervals":direct_intervals});
+    pages.2.clear();
+    let manifest = sha(fs::read(root.join("knowledge-map.json"))?);
+    let writer = cache.map(|(digest, src, refs, seen)| ProjectWriter {
+        root: root.into(),
+        project: m.project,
+        pages,
+        entries,
+        src,
+        refs,
+        digest,
+        manifest,
+        seen,
+        stats: stats.clone(),
+        generation: queue["projection"].clone(),
+    });
+    Ok((stats, writer))
 }

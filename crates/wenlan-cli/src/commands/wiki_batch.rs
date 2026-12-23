@@ -62,14 +62,19 @@ enum Action {
         #[arg(long)]
         supplement: Vec<String>,
     },
-    /// Sequential regular Responses; validate each reply before the next POST. Never submit Batch jobs.
+    /// Regular Responses. Use --fresh-wave --target-space to publish as results arrive.
     RunDirect {
-        /// Bounded waves. Later results wait on disk for prior verification.
+        /// Maximum active requests (never the number of accepted results).
         #[arg(long,default_value_t=1, value_parser=clap::value_parser!(u8).range(1..=32))]
         parallel: u8,
         /// One wave of fresh sources. No repeat of any previous Batch or direct input.
         #[arg(long)]
         fresh_wave: bool,
+        /// Fresh work to schedule through the sliding window. Default: one window.
+        #[arg(long, requires = "fresh_wave")]
+        requests: Option<usize>,
+        #[arg(long, requires = "fresh_wave")]
+        target_space: Option<String>,
         #[arg(long)]
         packet: usize,
         #[arg(long)]
@@ -192,21 +197,56 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::RunDirect {
             parallel,
             fresh_wave,
+            requests,
+            target_space,
             packet,
             key_file,
             through,
             group_tokens,
         } => {
-            project_batch::run_direct(
-                &root,
-                packet,
-                &key_file,
-                &through,
-                group_tokens,
-                parallel.into(),
-                fresh_wave,
-            )
-            .await?
+            if fresh_wave {
+                let space = target_space
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("live sync requires --target-space"))?;
+                let width = usize::from(parallel);
+                let planned = requests.unwrap_or(width);
+                anyhow::ensure!(
+                    width > 1
+                        && planned > 0
+                        && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1"),
+                    "use the dedicated model-free server"
+                );
+                let writer = project_batch::ProjectWriter::open(&root, packet)?;
+                let initial = sync_snapshot(&root, space, writer.stats()).await?;
+                eprintln!("{}", serde_json::json!({"initial":initial}));
+                let (tx, rx) = tokio::sync::mpsc::channel(width);
+                let flow = project_batch::StreamWindow::new(writer.digest(), planned, tx);
+                let (api, local) = tokio::join!(
+                    project_batch::run_direct(
+                        &root,
+                        packet,
+                        &key_file,
+                        &through,
+                        group_tokens,
+                        width,
+                        Some(flow)
+                    ),
+                    publish_ready(&root, space, writer, rx)
+                );
+                let complete = local?;
+                serde_json::json!({"stream":api?,"full_replay":complete})
+            } else {
+                project_batch::run_direct(
+                    &root,
+                    packet,
+                    &key_file,
+                    &through,
+                    group_tokens,
+                    parallel.into(),
+                    None,
+                )
+                .await?
+            }
         }
         Action::Direct {
             packet,
@@ -307,9 +347,43 @@ pub async fn run(args: Batch) -> Result<()> {
 // Consume the atomic accepted head only. This local reader never touches the
 // key file, sends provider requests or reads a partially written response.
 async fn apply_once(root: &std::path::Path, space: &str) -> Result<serde_json::Value> {
+    sync_snapshot(root, space, project_batch::materialize(root)?).await
+}
+async fn publish_ready(
+    root: &std::path::Path,
+    space: &str,
+    mut writer: project_batch::ProjectWriter,
+    mut rx: tokio::sync::mpsc::Receiver<project_batch::Verified>,
+) -> Result<serde_json::Value> {
+    while let Some(first) = rx.recv().await {
+        let now = std::time::Instant::now();
+        let mut batch = vec![first];
+        while let Ok(next) = rx.try_recv() {
+            batch.push(next)
+        }
+        let n = batch.len();
+        let (next, stats) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let result = writer.publish(batch)?;
+            Ok((writer, result))
+        })
+        .await??;
+        writer = next;
+        let pages_ms = now.elapsed().as_millis();
+        let emitted = sync_snapshot(root, space, stats).await?;
+        eprintln!(
+            "{}",
+            serde_json::json!({"published":n,"pages_ms":pages_ms,"sync_ms":now.elapsed().as_millis()-pages_ms,"pending":rx.len(),"local":emitted})
+        );
+    }
+    tokio::task::spawn_blocking(move || writer.audit()).await?
+}
+async fn sync_snapshot(
+    root: &std::path::Path,
+    space: &str,
+    mut result: serde_json::Value,
+) -> Result<serde_json::Value> {
     anyhow::ensure!(!space.trim().is_empty(), "empty Space");
     let client = crate::client::WenlanClient::for_project_import(space)?;
-    let mut result = project_batch::materialize(root)?;
     let dir = root.join("knowledge").canonicalize()?;
     let source = super::ingest::register_source(
         &client,

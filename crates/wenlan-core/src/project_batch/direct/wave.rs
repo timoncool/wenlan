@@ -70,8 +70,8 @@ pub(super) fn attach(lane: &Path, record: &V, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_slots(rows: &[V]) -> Result<()> {
-    ensure!((1..=32).contains(&rows.len()), "invalid wave");
+pub(super) fn check_slots(rows: &[V]) -> Result<()> {
+    ensure!(!rows.is_empty(), "empty wave");
     let first = &rows[0]["metadata"];
     let mut offset = first["first"]
         .as_u64()
@@ -101,7 +101,7 @@ fn check_slots(rows: &[V]) -> Result<()> {
     Ok(())
 }
 
-async fn fetch(client: &reqwest::Client, lane: &Path, r: &V) -> Result<()> {
+pub(super) async fn fetch(client: &reqwest::Client, lane: &Path, r: &V) -> Result<()> {
     let m = &r["metadata"];
     let attempt = sha(format!("{}:{:?}", m, std::time::SystemTime::now()));
     let request = client
@@ -156,6 +156,7 @@ async fn fetch(client: &reqwest::Client, lane: &Path, r: &V) -> Result<()> {
 }
 
 pub(super) async fn submit(dir: &Path, rows: &[V], key: &Path) -> Result<usize> {
+    ensure!(rows.len() <= 32, "too many concurrent requests");
     check_slots(rows)?;
     let client = provider::connect(key)?;
     let paths = rows
@@ -209,7 +210,7 @@ mod tests {
                     r
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(check_slots(&inputs).is_ok(), n <= 32);
+            assert!(check_slots(&inputs).is_ok());
         }
     }
     #[test]

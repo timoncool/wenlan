@@ -277,8 +277,10 @@ fn error_evidence_is_not_a_generic_discard_filter() {
     assert!(!diagnostic(&s));
 }
 mod pipeline;
+pub(super) mod stream;
 mod wave;
 pub use pipeline::run_direct;
+pub use stream::StreamWindow;
 fn supported(check: &V, src: &[V]) -> Result<V> {
     let report = &check["report"];
     ensure!(check["invalid"] == json!([]), "invalid source or line");
@@ -559,7 +561,7 @@ pub async fn respond(
         recover_unknown,
         budget,
         1,
-        false,
+        None,
     )
     .await
 }
@@ -574,7 +576,7 @@ async fn respond_ordered(
     recover_unknown: Option<&str>,
     budget: usize,
     parallel: usize,
-    fresh_wave: bool,
+    stream: Option<StreamWindow>,
 ) -> Result<V> {
     ensure!((1..=32).contains(&parallel), "parallel must be 1..=32");
     ensure!(
@@ -587,7 +589,7 @@ async fn respond_ordered(
     let (m, _) = active(root)?;
     let p = m.packets.get(ordinal - 1).context("unknown packet")?;
     let job = &q["jobs"][&p.digest];
-    if fresh_wave {
+    if stream.is_some() {
         ensure!(
             job.is_null() && !retry && parallel > 1,
             "fresh wave cannot replay a paid packet"
@@ -707,6 +709,9 @@ async fn respond_ordered(
     } else {
         ensure!(after.is_none() && !retry, "no previous receipt")
     }
+    if stream.is_some() {
+        first = stream::reserved_end(&dir, &p.digest, first, parts.len())?;
+    }
     if first == parts.len() {
         return Ok(json!({"finished_transport":true,"packet":ordinal,"parts":first,"sent":0}));
     }
@@ -751,6 +756,41 @@ async fn respond_ordered(
         }
         Ok((end, meta, body))
     };
+    if let Some(window) = stream {
+        ensure!(
+            window.digest == p.digest
+                && !dir.join("pending.json").exists()
+                && send.is_none()
+                && after == last,
+            "stale stream or unresolved request"
+        );
+        let mut rows = Vec::new();
+        let mut offset = first;
+        while rows.len() < window.requests && offset < parts.len() {
+            let (next, meta, body) = prepare(offset, None)?;
+            rows.push(json!({"metadata":meta,"body":body}));
+            offset = next;
+        }
+        let mut known = cursor.clone();
+        for packet in &m.packets {
+            let n = known["packets"][&packet.digest]
+                .as_u64()
+                .unwrap_or_default() as usize;
+            let total = packet.requests.iter().map(|r| r.parts.len()).sum();
+            let occupied = stream::reserved_end(&dir, &packet.digest, n, total)?;
+            known["packets"][&packet.digest] = json!(occupied);
+        }
+        wave::fresh(root, &m, &q, &known, &parts[first..offset])?;
+        return stream::pump(
+            &dir,
+            rows,
+            key.context("missing key file")?,
+            parallel,
+            window,
+            parts,
+        )
+        .await;
+    }
     let (end, meta, body) = prepare(first, replace_end)?;
     let source = &parts[first..end];
     let id = sha(meta.to_string());
@@ -784,10 +824,6 @@ async fn respond_ordered(
                 ensure!(next > offset, "wave did not advance");
                 slots.push(json!({"metadata":meta,"body":body}));
                 offset = next;
-            }
-            if fresh_wave {
-                ensure!(slots.len() == parallel, "insufficient fresh inputs");
-                wave::fresh(root, &m, &q, &cursor, &parts[first..offset])?;
             }
             sent = wave::submit(&dir, &slots, key.context("missing key file")?).await?;
             wave::attach(&lane, &record, &response)?;

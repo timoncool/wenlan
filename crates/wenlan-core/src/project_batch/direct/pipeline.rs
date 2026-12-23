@@ -43,6 +43,9 @@ pub(super) fn outbound(src: &[V]) -> Result<()> {
 fn screened(dir: &Path, tip: &str) -> Result<()> {
     let check: V = read(&dir.join(format!("{tip}.checked")))?;
     let req: V = read(&dir.join(format!("{tip}.request")))?;
+    screen(&check, &req)
+}
+pub(super) fn screen(check: &V, req: &V) -> Result<()> {
     let slots: V = serde_json::from_str(
         req["body"]["input"]
             .as_str()
@@ -75,21 +78,36 @@ pub async fn run_direct(
     through: &str,
     budget: usize,
     parallel: usize,
-    fresh_wave: bool,
+    stream: Option<StreamWindow>,
 ) -> Result<V> {
     let dir = root.join("direct");
     let _single = lock(&dir.join("runner"))?;
     let mut tip = through.to_owned();
     ensure!(hash_id(&json!(tip))? == through, "invalid starting receipt");
     let mut calls = 0;
-    let mut submitted = 0;
+    if let Some(flow) = stream {
+        // The pre-stream checkpoint remains immutable. It is not a completion
+        // counter for any requests made by this window.
+        screened(&dir, &tip)?;
+        accept_direct(root, &tip, &[], &[])?;
+        return respond_ordered(
+            root,
+            ordinal,
+            Some(key),
+            None,
+            Some(&tip),
+            false,
+            None,
+            budget,
+            parallel,
+            Some(flow),
+        )
+        .await;
+    }
     loop {
         let started = std::time::Instant::now();
         screened(&dir, &tip)?;
         let summary = accept_direct(root, &tip, &[], &[])?;
-        if fresh_wave && submitted > 0 && calls >= submitted {
-            return Ok(json!({"packet":ordinal,"accepted":summary,"calls":calls,"fresh_wave":true}));
-        }
         let inspect_ms = started.elapsed().as_millis();
         let preview = respond(root, ordinal, None, None, Some(&tip), false, None, budget).await?;
         if preview["finished_transport"] == true {
@@ -116,7 +134,7 @@ pub async fn run_direct(
             None,
             budget,
             parallel,
-            fresh_wave,
+            None,
         )
         .await?;
         ensure!(
@@ -124,7 +142,6 @@ pub async fn run_direct(
             "check response before continuing"
         );
         calls += 1;
-        submitted += response["sent"].as_u64().context("unknown request count")?;
         tip = expected.to_owned();
         eprintln!(
             "{}",

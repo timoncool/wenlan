@@ -1,0 +1,254 @@
+//! A reservation owns a source interval, not a place in a completion queue.
+//! Never infer payment, acceptance or publication from the largest offset.
+use super::*;
+use futures::{stream::FuturesUnordered, StreamExt};
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+pub struct StreamWindow {
+    pub(in crate::project_batch) digest: String,
+    pub(super) requests: usize,
+    pub(in crate::project_batch) ready: mpsc::Sender<Verified>,
+}
+pub struct Verified(pub(in crate::project_batch) V);
+impl StreamWindow {
+    pub fn new(digest: String, requests: usize, ready: mpsc::Sender<Verified>) -> Self {
+        Self {
+            digest,
+            requests,
+            ready,
+        }
+    }
+}
+fn work_id(m: &V) -> String {
+    sha(json!([m["digest"], m["first"], m["end"], m["body_sha"]]).to_string())
+}
+fn bounds(r: &V, digest: &str, first: usize, total: usize) -> Result<usize> {
+    let m = &r["metadata"];
+    let end = m["end"].as_u64().context("end")? as usize;
+    ensure!(
+        m["digest"] == digest
+            && m["first"] == first + 1
+            && m["packet_parts"] == total
+            && end > first
+            && end <= total
+            && m["body_sha"] == sha(r["body"].to_string())
+            && r["work_id"] == work_id(m),
+        "changed stream reservation"
+    );
+    Ok(end)
+}
+fn lanes(dir: &Path, digest: &str, after: usize) -> Result<Vec<(usize, PathBuf)>> {
+    let root = dir.join("waves").join(digest);
+    let mut all = vec![];
+    if root.try_exists()? {
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let start = entry
+                .file_name()
+                .to_string_lossy()
+                .parse::<usize>()?
+                .checked_sub(1)
+                .context("zero reservation")?;
+            if start >= after {
+                all.push((start, entry.path()));
+            }
+        }
+    }
+    all.sort_unstable_by_key(|x| x.0);
+    Ok(all)
+}
+// Allocation only. Includes held and unknown attempts. A missing receipt
+// never reopens an interval. Only an actual verified receipt contributes data.
+pub(super) fn reserved_end(
+    dir: &Path,
+    digest: &str,
+    mut pos: usize,
+    total: usize,
+) -> Result<usize> {
+    for (start, path) in lanes(dir, digest, pos)? {
+        ensure!(
+            pos == start,
+            "noncontiguous reservations; reconcile offline"
+        );
+        let r: V = read(&path.join("input"))?;
+        pos = bounds(&r, digest, start, total)?;
+    }
+    Ok(pos)
+}
+
+fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Option<V>> {
+    let r: V = read(&lane.join("input"))?;
+    let end = bounds(&r, digest, first, src.len())?;
+    let m = &r["metadata"];
+    let id = work_id(m);
+    let receipt: V = read(&lane.join("receipt"))?;
+    let attempt: V = read(&lane.join("attempt"))?;
+    let raw = fs::read(lane.join("response"))?;
+    ensure!(
+        receipt["http"] == 200
+            && receipt["attempt"] == hash_id(&attempt["id"])?
+            && receipt["request"] == sha(r.to_string())
+            && receipt["reply"] == sha(&raw),
+        "stream receipt mismatch"
+    );
+    let source = &src[first..end];
+    preflight(source, &r["body"])?;
+    let parsed: V = serde_json::from_slice(&raw)?;
+    let checked = evaluate(source, &parsed)?;
+    let review = lane.join("review");
+    let valid = (|| -> Result<V> {
+        pipeline::screen(&checked, &r)?;
+        let answer = supported(&checked, source)?;
+        contract::validate(source, &answer)?;
+        Ok(
+            json!({"id":id,"digest":digest,"start":first,"end":end,"knowledge":answer,"held_edges":checked["report"]["issues"]}),
+        )
+    })();
+    let verdict = match &valid {
+        Ok(row) => {
+            json!({"work_id":id,"status":"accepted","result":sha(row.to_string()),"reply":receipt["reply"],"claims":row["knowledge"]["items"].as_array().unwrap().len(),"held_edges":row["held_edges"].as_array().unwrap().len()})
+        }
+        Err(e) => {
+            json!({"work_id":id,"status":"held","reply":receipt["reply"],"reason":e.to_string(),"issues":checked["report"]["issues"],"gaps":checked["report"]["gaps"],"invalid":checked["invalid"]})
+        }
+    };
+    if review.try_exists()? {
+        ensure!(
+            read::<V>(&review)? == verdict,
+            "stream verification changed; inspect before publishing"
+        );
+    } else {
+        save(&review, &verdict)?
+    }
+    Ok(valid.ok())
+}
+
+pub(in crate::project_batch) fn replay(
+    dir: &Path,
+    digest: &str,
+    start: usize,
+    src: &[V],
+) -> Result<Vec<V>> {
+    let pending = lanes(dir, digest, start)?;
+    let checked = pending
+        .par_iter()
+        .map(|(first, path)| -> Result<Option<V>> {
+            if !path.join("receipt").try_exists()? {
+                ensure!(
+                    !path.join("review").try_exists()?,
+                    "missing reviewed receipt"
+                );
+                return Ok(None);
+            }
+            let r: V = read(&path.join("input"))?;
+            if r.get("work_id").is_none() {
+                return Ok(None);
+            } // ordered legacy receipt
+            inspect(path, digest, *first, src)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(checked.into_iter().flatten().collect())
+}
+async fn one(
+    dir: &Path,
+    r: &V,
+    client: &reqwest::Client,
+    src: std::sync::Arc<Vec<V>>,
+    tx: &mpsc::Sender<Verified>,
+) -> Result<bool> {
+    ensure!(!tx.is_closed(), "local writer stopped");
+    let m = &r["metadata"];
+    let lane = wave::slot(dir, m)?;
+    fs::create_dir(&lane).context("interval reserved; never resend")?;
+    save(&lane.join("input"), r)?;
+    wave::fetch(client, &lane, r).await?;
+    let now = Instant::now();
+    let first = m["first"].as_u64().context("first")? as usize - 1;
+    let digest = hash_id(&m["digest"])?.to_owned();
+    let result =
+        tokio::task::spawn_blocking(move || inspect(&lane, &digest, first, &src)).await??;
+    let accepted = result.is_some();
+    let verify_ms = now.elapsed().as_millis();
+    if let Some(row) = result {
+        tx.send(Verified(row))
+            .await
+            .context("ready result retained on disk; writer stopped")?
+    }
+    eprintln!(
+        "{}",
+        json!({"work_id":r["work_id"],"first":first+1,"end":m["end"],"accepted":accepted,"verify_ms":verify_ms,"publish_wait_ms":now.elapsed().as_millis()-verify_ms})
+    );
+    Ok(accepted)
+}
+pub(super) async fn pump(
+    dir: &Path,
+    mut rows: Vec<V>,
+    key: &Path,
+    width: usize,
+    window: StreamWindow,
+    src: Vec<V>,
+) -> Result<V> {
+    ensure!((1..=32).contains(&width), "invalid stream width");
+    wave::check_slots(&rows)?;
+    for r in &mut rows {
+        r["work_id"] = json!(work_id(&r["metadata"]));
+        ensure!(
+            !wave::slot(dir, &r["metadata"])?.try_exists()?,
+            "overlapping stream input"
+        );
+    }
+    fs::create_dir_all(dir.join("waves").join(&window.digest))?;
+    let src = std::sync::Arc::new(src);
+    let client = provider::connect(key)?;
+    let started = Instant::now();
+    let mut jobs = rows.iter();
+    let mut running = FuturesUnordered::new();
+    let mut held = 0;
+    let mut accepted = 0;
+    let mut failure = None;
+    loop {
+        while failure.is_none() && running.len() < width {
+            let Some(r) = jobs.next() else { break };
+            running.push(one(dir, r, &client, src.clone(), &window.ready));
+        }
+        let Some(done) = running.next().await else {
+            break;
+        };
+        match done {
+            Ok(true) => accepted += 1,
+            Ok(false) => held += 1,
+            Err(e) => {
+                failure.get_or_insert(e);
+            }
+        }
+    }
+    let stats = json!({"parallel":width,"planned":rows.len(),"elapsed_ms":started.elapsed().as_millis(),"accepted_requests":accepted,"held_requests":held,"failed":failure.is_some()});
+    eprintln!("{stats}");
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    Ok(stats)
+}
+#[test]
+fn identity_tracks_work_not_queue_position() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let digest = sha("packet");
+    let mut m = json!({"first":1,"end":2,"packet_parts":7,"digest":digest,"body_sha":sha("{}"),"after":"previous"});
+    let key = work_id(&m);
+    m["after"] = json!("corrected");
+    assert_eq!(work_id(&m), key);
+    let lane = wave::slot(d.path(), &m)?;
+    fs::create_dir_all(&lane)?;
+    save(
+        &lane.join("input"),
+        &json!({"metadata":m,"body":{},"work_id":key}),
+    )?;
+    assert_eq!(reserved_end(d.path(), &digest, 0, 7)?, 2);
+    assert!(replay(d.path(), &digest, 0, &[])?.is_empty());
+    m["first"] = json!(4);
+    assert_ne!(key, work_id(&m));
+    fs::create_dir_all(wave::slot(d.path(), &m)?)?;
+    assert!(reserved_end(d.path(), &digest, 0, 7).is_err());
+    Ok(())
+}

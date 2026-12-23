@@ -24,7 +24,7 @@ pub use source_audit::audit_chats;
 mod context_scope;
 mod diagnostics;
 mod direct;
-pub use direct::{accept_direct, respond, run_direct};
+pub use direct::{accept_direct, respond, run_direct, StreamWindow};
 mod github;
 mod graph;
 pub use github::sync_github;
@@ -33,7 +33,8 @@ pub(crate) use graph::{check_receipt, import_project_page, is_rechecked_project_
 pub use input::audit_holds;
 pub(crate) const PAGE_AGENT: &str = "wenlan-batch";
 mod knowledge;
-pub use knowledge::materialize;
+pub use direct::stream::Verified;
+pub use knowledge::{materialize, ProjectWriter};
 mod pinned;
 mod plan;
 mod provider;
