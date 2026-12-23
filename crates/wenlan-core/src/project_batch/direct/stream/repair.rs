@@ -35,6 +35,7 @@ pub(in crate::project_batch) fn unresolved_reason(
             unit.clone()
         };
         if physical.join("transport-hold").try_exists()? { return Ok("payment_unknown"); }
+        if missing_receipt(&physical)? { return Ok("attempt_without_receipt"); }
         if unit.join("provider-hold").try_exists()? { return Ok("provider_refused"); }
         if unit.join("incomplete").try_exists()? { return Ok("incomplete"); }
         if unit.join("format-hold").try_exists()? { return Ok("format_hold"); }
@@ -56,6 +57,7 @@ pub(in crate::project_batch) fn unresolved_reason(
         });
     }
     if lane.join("transport-hold").try_exists()? { return Ok("payment_unknown"); }
+    if missing_receipt(lane)? { return Ok("attempt_without_receipt"); }
     if lane.join("provider-hold").try_exists()? { return Ok("provider_refused"); }
     if lane.join("local-hold").try_exists()? {
         let marker: V = read(&lane.join("local-hold"))?;
@@ -67,6 +69,12 @@ pub(in crate::project_batch) fn unresolved_reason(
     Ok("no_repair_record")
 }
 
+// A crash after reserving work can leave neither a receipt nor an explicit
+// transport hold. Keep this distinct from a confirmed provider rejection.
+fn missing_receipt(path: &Path) -> Result<bool> {
+    Ok(path.join("attempt").try_exists()? && !path.join("receipt").try_exists()?)
+}
+
 #[test]
 fn diagnostic_uses_last_attempt_and_never_discloses_raw_errors() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -75,9 +83,13 @@ fn diagnostic_uses_last_attempt_and_never_discloses_raw_errors() -> Result<()> {
     fs::create_dir_all(b.join("2"))?;
     save(&b.join("2/review.v3"), &json!({"status":"held","reason":"private details"}))?;
     let reason = || unresolved_reason(lane, 1, &V::Null);
+    save(&lane.join("attempt"), &json!({"id":"reserved"}))?;
+    assert_eq!(unresolved_reason(lane, 2, &V::Null)?, "attempt_without_receipt");
     assert_eq!(reason()?, "other_held");
     fs::create_dir_all(b.join("3"))?;
     assert_eq!(reason()?, "repair_without_verdict");
+    save(&b.join("3/attempt"), &json!({"id":"reserved"}))?;
+    assert_eq!(reason()?, "attempt_without_receipt");
     save(&b.join("3/transport-hold"), &V::Null)?;
     assert_eq!(reason()?, "payment_unknown");
     Ok(())
