@@ -27,6 +27,60 @@ fn key((a, b): (usize, usize)) -> String {
 pub(super) fn schema(txt: &str) -> V {
     schema_impl(txt, false)
 }
+pub(super) fn bind(txt: &str, numbered: &str) -> V {
+    let spans = ranges(txt);
+    if spans.len() == 1 {
+        return json!(numbered);
+    }
+    let lines = numbered.split('\n').collect::<Vec<_>>();
+    let mut fields = json!({});
+    for (start, end) in spans {
+        fields[key((start, end))] = json!(lines[start - 1..end].join("\n"));
+    }
+    fields
+}
+pub(super) fn restore(txt: &str, wire: &V) -> Result<String> {
+    if let Some(t) = wire.as_str() {
+        return Ok(t.to_owned());
+    }
+    let spans = ranges(txt);
+    ensure!(
+        spans.len() > 1 && wire.as_object().context("range inputs")?.len() == spans.len(),
+        "source range count"
+    );
+    let mut out = Vec::new();
+    for (start, end) in spans {
+        let chunk = wire[key((start, end))]
+            .as_str()
+            .context("missing input range")?;
+        ensure!(
+            chunk.split('\n').count() == end - start + 1,
+            "moved input boundary"
+        );
+        out.push(chunk);
+    }
+    Ok(out.join("\n"))
+}
+#[test]
+fn source_ranges_are_bound_to_the_response_keys_and_round_trip() -> Result<()> {
+    let text = "abc\n\n".repeat(350);
+    let numbered = text
+        .split('\n')
+        .enumerate()
+        .map(|(i, t)| format!("{}:{t}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut wire = bind(&text, &numbered);
+    assert_eq!(restore(&text, &wire)?, numbered);
+    let s = schema(&text);
+    for tag in s["required"].as_array().unwrap() {
+        assert!(wire[tag.as_str().unwrap()].is_string());
+    }
+    let first = s["required"][0].as_str().unwrap();
+    wire[first] = json!("1:abc");
+    assert!(restore(&text, &wire).is_err());
+    Ok(())
+}
 pub(super) fn matches_schema(s: &V, txt: &str) -> bool {
     *s == schema(txt) || *s == schema_impl(txt, true)
 }
