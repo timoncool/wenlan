@@ -83,6 +83,24 @@ shared charge per member or add parent and child source counts twice.
 
 ### Replaying a local projection after an interrupted publication
 
+If publication finished and only the local database import was interrupted,
+use the existing registered OKF source rather than extracting everything
+again. Check that the previous writer exited. On the dedicated local import
+profile (`WENLAN_BATCH_ONLY=1`), use the SHA-256 of the published
+`knowledge-map.json` recorded for this generation:
+
+```text
+wenlan repo batch --workspace <private-folder> apply --target-space <name> --resume-map <sha256>
+```
+
+This does not register a new source or call a model. It checks the same
+generation before and after sync, and requires the existing path and Space.
+Do not use this option to publish newer receipts: use normal apply for that.
+Startup returns unfinished document leases to the native queue. A drained
+queue is not proof that every page made it through the quality gate:
+compare each manifest ID and SHA against sync and the queue, then check the
+active nonempty page, its source references and the correct Space.
+
 Build the CLI on its own (`cargo build --release -p wenlan --bin wenlan`).
 Build `-p wenlan-server --bin wenlan-server` in a separate invocation.
 The server enables serde_json's preserve_order feature. Unifying those
@@ -526,6 +544,17 @@ the full source slot. By default it emits counters only. An individually valid i
 is a candidate, not an accepted source or proof of semantic correctness.
 Unanchored ranges, unsupported neighbours and rejected edges stay held.
 The command does not alter the verdict, coverage, original files or pages.
+
+Normal local materialization also rechecks individual claims from held
+fourth attempts, directly from the original request and paid receipt. It
+never trusts an exported review file. Claims that pass independently carry
+a partial-source label and reply digest in their evidence. Adjacent rejected
+claims and unsupported links do not inherit that verdict. An accepted
+interval must not overlap a partial source. `partial_positions` is a
+subset of the unresolved positions, **not** an increment to `direct_parts`.
+`partial_claims` counts additional validated occurrences separately from
+`claims`; repeated evidence may render on a single page. Neither count
+measures how often the prompt hook finds the answer.
 
 Add `--save-review` to retain a private local review manifest in
 `held-review/<sha256>.json`, never in the published knowledge tree.
