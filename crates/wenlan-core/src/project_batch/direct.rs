@@ -581,7 +581,10 @@ async fn respond_ordered(
     parallel: usize,
     stream: Option<StreamWindow>,
 ) -> Result<V> {
-    ensure!((1..=32).contains(&parallel), "parallel must be 1..=32");
+    ensure!(
+        (1..=if stream.is_some() { 128 } else { 32 }).contains(&parallel),
+        "invalid parallelism"
+    );
     ensure!(
         (256..=65536).contains(&budget) && ordinal > 0,
         "invalid size or packet"

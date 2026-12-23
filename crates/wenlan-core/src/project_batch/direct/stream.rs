@@ -386,7 +386,7 @@ pub(super) async fn pump(
     window: StreamWindow,
     src: Vec<V>,
 ) -> Result<V> {
-    ensure!((1..=32).contains(&width), "invalid stream width");
+    ensure!((1..=128).contains(&width), "invalid stream width");
     wave::check_slots(&rows)?;
     for r in &mut rows {
         r["work_id"] = json!(work_id(&r["metadata"]));

@@ -85,7 +85,7 @@ enum Action {
     /// Regular Responses. Use --fresh-wave --target-space to publish as results arrive.
     RunDirect {
         /// Maximum active requests (never the number of accepted results).
-        #[arg(long,default_value_t=1, value_parser=clap::value_parser!(u8).range(1..=32))]
+        #[arg(long,default_value_t=1, value_parser=clap::value_parser!(u8).range(1..=128))]
         parallel: u8,
         /// One wave of fresh sources. No repeat of any previous Batch or direct input.
         #[arg(long)]
@@ -276,30 +276,38 @@ pub async fn run(args: Batch) -> Result<()> {
                         && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1"),
                     "use the dedicated model-free server"
                 );
-                let publication_root = root.clone();
-                let publisher = tokio::task::spawn_blocking(move || {
-                    project_batch::ProjectWriter::exclusive(&publication_root)
-                });
-                let cut = tokio::sync::Mutex::new(());
-                // A validated result can occupy at most one slot per source.
-                // Bound memory by this packet, not by the HTTP window: slow OKF
-                // persistence must not stop the network when all slots are busy.
                 let route = project_batch::ProjectWriter::planned_route(
                     &root,
                     packet,
                     through_packet.unwrap_or(packet),
                 )?;
-                let capacity = route.iter().map(|p| p.2).max().unwrap_or(1).max(width);
-                let (tx, mut rx) = tokio::sync::mpsc::channel(capacity);
+                // A slot can produce at most one accepted result. This also bounds
+                // the backlog when the (independent) local database is offline.
+                let capacity = route.iter().map(|p| p.2).sum::<usize>().max(width);
+                let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+                let (complete_tx, mut complete_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<usize>();
+                let project = root.clone();
+                let _exclusive = tokio::task::spawn_blocking(move || {
+                    project_batch::ProjectWriter::exclusive(&project)
+                })
+                .await??;
+                let project = root.clone();
+                let writer = tokio::task::spawn_blocking(move || {
+                    project_batch::ProjectWriter::open(&project, packet)
+                })
+                .await??;
+                let pinned = writer.route(packet, through_packet.unwrap_or(packet))?;
+                anyhow::ensure!(pinned == route, "route changed before start");
+                let fix_tx = tx.clone();
                 let network = async {
                     let tx = tx;
+                    let complete_tx = complete_tx;
                     let mut stats = Vec::new();
                     for (n, digest, count) in route {
-                        let _packet = cut.lock().await;
-                        anyhow::ensure!(!tx.is_closed(), "local writer stopped");
                         eprintln!(
                             "{}",
-                            serde_json::json!({"starting_packet":n,"source_parts":count})
+                            serde_json::json!({"starting_packet":n,"source_parts":count,"parallel":width})
                         );
                         let flow = project_batch::StreamWindow::new(
                             digest,
@@ -317,56 +325,52 @@ pub async fn run(args: Batch) -> Result<()> {
                             Some(flow),
                         )
                         .await?;
-                        let correction = project_batch::correct(
+                        complete_tx
+                            .send(n)
+                            .map_err(|_| anyhow::anyhow!("validation worker closed"))?;
+                        stats.push(serde_json::json!({"packet":n,"result":result}));
+                    }
+                    Ok::<_, anyhow::Error>(stats)
+                };
+                let fixes = async {
+                    let tx = fix_tx;
+                    let mut stats = Vec::new();
+                    let mut failure = None;
+                    while let Some(n) = complete_rx.recv().await {
+                        match project_batch::correct(
                             &root,
                             &key_file,
                             n,
                             n,
-                            width,
+                            width.min(32),
                             false,
                             false,
                             Some(tx.clone()),
                         )
-                        .await?;
-                        stats.push(
-                            serde_json::json!({"packet":n,"result":result,"correction":correction}),
-                        );
-                    }
-                    Ok::<_, anyhow::Error>(if through_packet.is_some() {
-                        serde_json::json!({"packets":stats})
-                    } else {
-                        let mut r = stats[0]["result"].take();
-                        r["correction"] = stats[0]["correction"].take();
-                        r
-                    })
-                };
-                let (api, local) = tokio::join!(network, async {
-                    // Every update is already on disk before tx.send. While an older
-                    // writer drains, keep the paid stream moving. Take over between
-                    // packets, replay all receipts up to that cut, then consume deltas.
-                    let _exclusive = publisher.await??;
-                    let boundary = cut.lock();
-                    tokio::pin!(boundary);
-                    let mut open = true;
-                    let guard = loop {
-                        tokio::select! {
-                            biased;
-                            g = &mut boundary => break g,
-                            row = rx.recv(), if open => open = row.is_some(),
+                        .await
+                        {
+                            Ok(value) => stats.push(value),
+                            Err(e) => {
+                                eprintln!("repair packet {n} retained for recovery: {e}");
+                                failure.get_or_insert(e);
+                            }
                         }
-                    };
-                    while rx.try_recv().is_ok() {}
-                    let path = root.clone();
-                    let writer = tokio::task::spawn_blocking(move || {
-                        project_batch::ProjectWriter::open(&path, packet)
-                    })
-                    .await??;
-                    drop(guard);
-                    let r = publish_ready(&root, space, writer, rx).await;
-                    if let Err(e) = &r {
-                        eprintln!("local writer stopped; draining paid requests: {e}");
                     }
-                    r
+                    if let Some(e) = failure {
+                        return Err(e);
+                    }
+                    Ok::<_, anyhow::Error>(stats)
+                };
+                let (api, repaired, local) =
+                    tokio::join!(network, fixes, publish_ready(&root, space, writer, rx));
+                let api = api?;
+                let repaired = repaired?;
+                let api = Ok::<_, anyhow::Error>(if through_packet.is_some() {
+                    serde_json::json!({"packets":api,"corrections":repaired})
+                } else {
+                    let mut value = api[0]["result"].clone();
+                    value["correction"] = repaired[0].clone();
+                    value
                 });
                 let complete = local?;
                 serde_json::json!({"stream":api?,"full_replay":complete})
@@ -494,29 +498,52 @@ async fn publish_ready(
     mut writer: project_batch::ProjectWriter,
     mut rx: tokio::sync::mpsc::Receiver<project_batch::Verified>,
 ) -> Result<serde_json::Value> {
-    let initial = sync_snapshot(root, space, writer.stats()).await?;
-    eprintln!("{}", serde_json::json!({"initial":initial}));
-    while let Some(first) = rx.recv().await {
-        let now = std::time::Instant::now();
-        let mut batch = vec![first];
-        while let Ok(next) = rx.try_recv() {
-            batch.push(next)
+    // Immutable receipts are the durable queue. The DB consumer gets a
+    // coalesced generation notification, never ownership of the producer.
+    let (dirty, mut events) = tokio::sync::watch::channel(writer.stats());
+    let publish = async {
+        let dirty = dirty;
+        while let Some(first) = rx.recv().await {
+            let now = std::time::Instant::now();
+            let mut batch = vec![first];
+            while let Ok(next) = rx.try_recv() {
+                batch.push(next);
+            }
+            let n = batch.len();
+            let (next, stats) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let stats = writer.publish(batch)?;
+                Ok((writer, stats))
+            })
+            .await??;
+            writer = next;
+            eprintln!(
+                "{}",
+                serde_json::json!({"published":n,"pages_ms":now.elapsed().as_millis(),"pending":rx.len(),"local":stats})
+            );
+            dirty.send_replace(stats);
         }
-        let n = batch.len();
-        let (next, stats) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let result = writer.publish(batch)?;
-            Ok((writer, result))
-        })
-        .await??;
-        writer = next;
-        let pages_ms = now.elapsed().as_millis();
-        let emitted = sync_snapshot(root, space, stats).await?;
-        eprintln!(
-            "{}",
-            serde_json::json!({"published":n,"pages_ms":pages_ms,"sync_ms":now.elapsed().as_millis()-pages_ms,"pending":rx.len(),"local":emitted})
-        );
-    }
-    tokio::task::spawn_blocking(move || writer.audit()).await?
+        let final_stats = tokio::task::spawn_blocking(move || writer.audit()).await??;
+        dirty.send_replace(final_stats.clone());
+        Ok::<_, anyhow::Error>(final_stats)
+    };
+    let ingest = async {
+        loop {
+            let stats = events.borrow_and_update().clone();
+            match sync_snapshot(root, space, stats).await {
+                Ok(v) => eprintln!("{}", serde_json::json!({"synced":v})),
+                Err(e) => {
+                    eprintln!("local sync behind; receipts retained, retrying: {e}");
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    continue;
+                }
+            }
+            if events.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+    let (result, _) = tokio::join!(publish, ingest);
+    result
 }
 async fn sync_snapshot(
     root: &std::path::Path,
@@ -550,9 +577,12 @@ async fn sync_snapshot(
         }
         let next = client.sync_source(&source.id).await?;
         let after = next.queued_files.unwrap_or(0) + next.waiting_files.unwrap_or(0);
-        anyhow::ensure!(
-            after < remaining,
-            "no import progress: {after} remaining; check daemon and source"
+        if after >= remaining && next.ingested == 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        eprintln!(
+            "{}",
+            serde_json::json!({"sync_pending":after,"previous":remaining,"ingested":next.ingested,"round":rounds})
         );
         ingested += next.ingested;
         rounds += 1;
