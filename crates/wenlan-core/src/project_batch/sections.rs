@@ -3,6 +3,8 @@
 use super::*;
 use pulldown_cmark::{Event, Parser, Tag};
 type Unit = (String, String, Origin);
+#[path = "release_sections.rs"]
+mod release_sections;
 
 fn sections(t: &str, policy: &Policy) -> Vec<std::ops::Range<usize>> {
     let mut stack: Vec<(pulldown_cmark::HeadingLevel, (usize, usize, bool))> = vec![];
@@ -89,7 +91,9 @@ fn units(d: &Document, p: &Policy) -> Vec<Unit> {
             "memory" | "rules" | "docs" | "research" | "files"
         ) && o.path.to_ascii_lowercase().ends_with(".md");
         let change = o.kind == "data" && o.reason == "research" && o.scope == "review";
-        if !md && !change {
+        let changelog =
+            o.kind == "changelog" && o.path.to_ascii_lowercase().ends_with("changelog.md");
+        if !md && !change && !changelog {
             continue;
         }
         let path = o.path.replace('\\', "/");
@@ -98,8 +102,12 @@ fn units(d: &Document, p: &Policy) -> Vec<Unit> {
             || p.other.is_match(&path)
             || p.local.as_ref().is_some_and(|r| r.is_match(&key))
             || !o.target.is_empty()
-            || !p.other.is_match(&d.text)
+            || !(p.other.is_match(&d.text) || (changelog && d.text.contains('\u{fffd}')))
         {
+            continue;
+        }
+        if changelog {
+            release_sections::split(d, o, p, &mut out);
             continue;
         }
         if unsafe_text(&d.text) || crate::quality_gate::check_credentials(&d.text).is_some() {

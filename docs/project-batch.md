@@ -248,6 +248,14 @@ and positions. Titles matching the other-topic rule remain local; explicit
 markers and zero-based indices in the ledger disclose those gaps. Neither
 projection is evidence that its entire parent was processed.
 
+Within the project roots, versioned CHANGELOG.md files flagged for inspection
+can yield release sections. The source map identifies the parent digest,
+the original byte range, any whole cross-project items kept locally and
+the positions of U+FFFD already in the original. Its marker is not a guess
+at the missing character. Unreleased sections are drafts. Check section
+coverage against the original headings: unsupported layouts and residual
+foreign markers are not automatically approved.
+
 Component labels on earlier jobs which did not include them can be
 recovered locally when rendering, using the adopted profile and the
 original document reference. Labels describe provenance, not an inferred
