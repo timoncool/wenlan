@@ -36585,16 +36585,17 @@ impl MemoryDB {
         for edge_id in edge_ids {
             if let Some(change) = Self::dual_write_invalidate_edge(conn, &edge_id, None).await? {
                 graph_changes.push(change);
-                // A source refresh is distinct from a user retirement. Only
-                // that exact generated source may re-assert its current facts.
-                if source_id.starts_with("okf-") {
-                    conn.execute(
+            }
+            // The graph-change option only reports grounded community
+            // members. A plain assertion is retired by the same update.
+            // edge_ids holds only live rows from this source in this tx.
+            if source_id.starts_with("okf-") {
+                conn.execute(
                         "UPDATE edges SET payload=json_set(payload,'$.project_refresh',valid_until) \
                          WHERE edge_id=?1 AND valid_until IS NOT NULL AND superseded_by IS NULL \
                          AND json_extract(payload,'$.source_agent')='wenlan-catalog-exact' \
                          AND json_extract(payload,'$.source_memory_id')=?2",
                         libsql::params![edge_id.as_str(),source_id]).await?;
-                }
             }
         }
         let generation_updates =
