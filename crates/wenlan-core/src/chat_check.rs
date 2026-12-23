@@ -553,10 +553,17 @@ pub async fn fact_context(
     if !matches!(scope, ReadScope::Space(_)) || prompt.trim().is_empty() {
         return Ok(Vec::new());
     }
+    let fusion = db.reading_project_snapshot() && floor == FACT_FLOOR && max > 0
+        && std::env::var("WENLAN_PROJECT_FUSION").as_deref() == Ok("1");
+    let width = if fusion {
+        RECALL_DEFAULT_LIMIT.max(crate::retrieval::fact_channel::fact_channel_limit())
+    } else {
+        RECALL_DEFAULT_LIMIT
+    };
     let hits = db
         .search_memory(
             prompt,
-            RECALL_DEFAULT_LIMIT.max(max),
+            width.max(max),
             None,
             scope,
             None,
@@ -569,7 +576,8 @@ pub async fn fact_context(
         .into_iter()
         .filter(|hit| !leave_out.contains(&hit.source_id))
         .collect();
-    let mut picked: Vec<String> = pick_facts(prompt, &hits, floor, max)
+    let ordinary = if fusion { &hits[..hits.len().min(RECALL_DEFAULT_LIMIT.max(max))] } else { &hits[..] };
+    let mut picked: Vec<String> = pick_facts(prompt, ordinary, floor, max)
         .into_iter()
         .map(|hit| hit.source_id.clone())
         .collect();
@@ -594,6 +602,21 @@ pub async fn fact_context(
     let memories = db.get_memories_by_source_ids_scoped(&picked, scope).await?;
     let mut out = Vec::new();
     let query = tokens(prompt);
+    // Fuse the existing document order with matches in claims themselves.
+    // Only project rows move, never a normal memory, and every candidate
+    // still passes live topic, scope, citation and evidence checks below.
+    if fusion {
+        let ranks: Vec<_> = picked.iter().filter_map(|id| {
+            let item = memories.iter().find(|m| &m.source_id == id)?;
+            if item.source_agent.as_deref() != Some(crate::project_batch::PAGE_AGENT) {
+                return None;
+            }
+            let weight = ranked_statement(&item.content, &item.title, &query, floor)
+                .map(|(weight, _)| weight);
+            Some((id.clone(), weight))
+        }).collect();
+        fuse_project_order(&mut picked, ranks);
+    }
     for id in &picked {
         let Some(memory) = memories.iter().find(|m| &m.source_id == id) else {
             continue;
@@ -660,12 +683,39 @@ pub async fn fact_context(
 }
 
 // Do not include raw evidence, filenames, logs or graph markup in prompts.
+fn fuse_project_order(picked: &mut [String], mut ranks: Vec<(String, Option<usize>)>) {
+    let base: Vec<_> = ranks.iter().map(|(id, _)| id.clone()).collect();
+    let slots: Vec<_> = picked.iter().enumerate().filter_map(|(i,id)| base.contains(id).then_some(i)).collect();
+    ranks.sort_by_key(|(_,score)| std::cmp::Reverse(*score));
+    let claims = ranks.into_iter().filter_map(|(id,score)| score.map(|_| id)).collect();
+    let fused = crate::retrieval::fact_channel::rrf_merge_ids(&[base, claims], slots.len());
+    for (i,id) in slots.into_iter().zip(fused) {
+        picked[i] = id;
+    }
+}
+
+#[test]
+fn fusion_keeps_nonproject_positions_and_all_candidates() {
+    let mut ids = ["quoted","ordinary","partial","best"].map(String::from);
+    fuse_project_order(&mut ids, vec![("quoted".into(),None),("partial".into(),Some(3)),("best".into(),Some(6))]);
+    assert_eq!(ids, ["best","ordinary","partial","quoted"]);
+}
+
 fn project_statement(
     body: &str,
     title: &str,
     query: &HashSet<String>,
     floor: FactFloor,
 ) -> Option<String> {
+    ranked_statement(body, title, query, floor).map(|(_, text)| text)
+}
+
+fn ranked_statement(
+    body: &str,
+    title: &str,
+    query: &HashSet<String>,
+    floor: FactFloor,
+) -> Option<(usize, String)> {
     let subject = tokens(title);
     body.lines()
         .filter_map(|line| {
@@ -697,7 +747,6 @@ fn project_statement(
             Some((shared, format!("[{kind}] {title}: {claim}")))
         })
         .max_by_key(|x| x.0)
-        .map(|x| x.1)
 }
 
 #[test]

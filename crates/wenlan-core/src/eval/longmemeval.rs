@@ -1626,24 +1626,7 @@ fn load_subquery_fixture(path: &Path) -> Result<HashMap<String, Vec<String>>, We
     Ok(map)
 }
 
-/// Equal-weight RRF merge of per-stream ranked id lists, truncated to `k`
-/// (score = Σ 1/(60+rank)), with a stable id tiebreak.
-fn rrf_merge_ids(streams: &[Vec<String>], k: usize) -> Vec<String> {
-    let mut scores: HashMap<&str, f32> = HashMap::new();
-    for ranked in streams {
-        for (rank, id) in ranked.iter().enumerate() {
-            *scores.entry(id.as_str()).or_default() += 1.0 / (60.0 + rank as f32);
-        }
-    }
-    let mut merged: Vec<(&str, f32)> = scores.into_iter().collect();
-    merged.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(b.0))
-    });
-    merged.truncate(k);
-    merged.into_iter().map(|(id, _)| id.to_string()).collect()
-}
+use crate::retrieval::fact_channel::rrf_merge_ids;
 
 /// Decompose-recall probe over the base `search_memory` path (Step 1 of the
 /// decompose probe ladder). Consumes a pre-generated subquery fixture

@@ -240,7 +240,7 @@ struct ProjectReader {
 tokio::task_local! { static PROJECT_READER: ProjectReader; }
 
 impl MemoryDB {
-    pub(super) fn reading_project_snapshot(&self) -> bool {
+    pub(crate) fn reading_project_snapshot(&self) -> bool {
         PROJECT_READER.try_with(|r| r.owner.as_ptr() == Arc::as_ptr(&self.conn)).unwrap_or(false)
     }
 
