@@ -1,8 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Regression tests for relation writes that must preserve existing graph facts.
 
-use super::{tests::test_db, MemoryDB, WenlanError};
+use super::{MemoryDB, MemoryEmbeddingRecovery, WenlanError};
 use crate::sources::RawDocument;
+
+// Keep the normal fixture unchanged. Also exercise the identical protected
+// write regressions with the project daemon's model-free database.
+async fn test_db() -> (MemoryDB, tempfile::TempDir) {
+    if std::env::var("WENLAN_BATCH_ONLY").as_deref() != Ok("1") {
+        return super::tests::test_db().await;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let db = MemoryDB::new_with_embedding_recovery(
+        tmp.path(),
+        std::sync::Arc::new(crate::NoopEmitter),
+        MemoryEmbeddingRecovery::Deferred,
+    )
+    .await
+    .unwrap();
+    assert!(!db.embedder_ready());
+    (db, tmp)
+}
 
 async fn fixture(db: &MemoryDB) -> (String, String, String, String) {
     let from = db
