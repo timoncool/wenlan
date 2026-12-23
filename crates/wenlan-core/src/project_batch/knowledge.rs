@@ -591,7 +591,7 @@ impl ProjectWriter {
         Ok(full)
     }
 }
-fn writer_lock(root: &Path) -> Result<fs::File> {
+pub(super) fn writer_lock(root: &Path) -> Result<fs::File> {
     // A read-only legacy Batch poll can briefly hold this lock.
     let f = fs::OpenOptions::new()
         .read(true)
@@ -673,7 +673,12 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
     for (i, p) in m.packets.iter().enumerate() {
         let watching = live == Some(i + 1);
         let dir = root.join("direct");
-        if watching || dir.join("waves").join(&p.digest).try_exists()? {
+        let legacy = dir
+            .join("legacy")
+            .join(&p.digest)
+            .join("ready")
+            .try_exists()?;
+        if watching || legacy || dir.join("waves").join(&p.digest).try_exists()? {
             direct.entry(p.digest.clone()).or_default();
         }
         let job = &queue["jobs"][&p.digest];
@@ -688,7 +693,15 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
                 .and_then(|x| x["end"].as_u64())
                 .unwrap_or_default() as usize;
             let serial = intervals.len();
-            intervals.extend(direct::stream::replay(&dir, &p.digest, prefix, &src)?);
+            if legacy {
+                ensure!(
+                    intervals.is_empty(),
+                    "overlapping legacy and regular entries"
+                );
+                intervals.extend(direct::stream::repair::legacy_rows(&dir, p, i + 1, job)?);
+            } else {
+                intervals.extend(direct::stream::replay(&dir, &p.digest, prefix, &src)?);
+            }
             let mut previous = 0;
             for (idx, x) in intervals.into_iter().enumerate() {
                 let start = x["start"].as_u64().context("missing start")? as usize;

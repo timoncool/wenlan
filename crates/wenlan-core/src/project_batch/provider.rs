@@ -530,7 +530,11 @@ pub fn adopt(root: &Path, digest: &str) -> Result<V> {
     )
 }
 pub async fn advance(root: &Path, key: &Path, collect_only: bool) -> Result<V> {
-    let _guard = lock(root)?;
+    let _guard = if collect_only {
+        knowledge::writer_lock(root)?
+    } else {
+        lock(root)?
+    };
     let hash = sha(fs::read(root.join("plan.json"))?);
     let receipt: V = read(&root.join("verified.json"))?;
     ensure!(
