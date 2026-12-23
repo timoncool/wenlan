@@ -75,6 +75,9 @@ enum Action {
         /// Watch the primary producer without competing for its OKF writer.
         #[arg(long)]
         follow: bool,
+        /// Explicit one-time resubmission only for sources that failed all three rounds.
+        #[arg(long, conflicts_with = "follow")]
+        manual_retry: bool,
         /// Save verified corrections and publish after the live writer drains.
         #[arg(long)]
         target_space: Option<String>,
@@ -223,6 +226,7 @@ pub async fn run(args: Batch) -> Result<()> {
             through_packet,
             parallel,
             follow,
+            manual_retry,
             target_space,
         } => {
             let r = project_batch::correct(
@@ -232,6 +236,7 @@ pub async fn run(args: Batch) -> Result<()> {
                 through_packet,
                 parallel.into(),
                 follow,
+                manual_retry,
                 None,
             )
             .await?;
@@ -318,6 +323,7 @@ pub async fn run(args: Batch) -> Result<()> {
                             n,
                             n,
                             width,
+                            false,
                             false,
                             Some(tx.clone()),
                         )

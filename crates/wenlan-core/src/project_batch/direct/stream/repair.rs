@@ -12,6 +12,19 @@ pub(in crate::project_batch) fn legacy_rows(
     Ok(legacy::load(dir, p, n, job, false)?.0)
 }
 const LAST: usize = 3;
+const OPERATOR_PASS: usize = LAST + 1;
+fn passes(extra: bool) -> std::ops::RangeInclusive<usize> {
+    if extra {
+        OPERATOR_PASS..=OPERATOR_PASS
+    } else {
+        2..=LAST
+    }
+}
+#[test]
+fn operator_round_requires_separate_opt_in() {
+    assert_eq!(passes(false).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(passes(true).collect::<Vec<_>>(), [4]);
+}
 type Ready = Option<mpsc::Sender<Verified>>;
 struct Task {
     dir: PathBuf,
@@ -96,7 +109,7 @@ fn feedback(raw: &V, index: usize, part: &V) -> Result<Option<String>> {
     Ok(Some(notes.into_iter().collect::<Vec<_>>().join("\n")))
 }
 fn child(parent: &V, part: &V, pos: usize, pass: usize, reason: &str) -> Result<V> {
-    ensure!((2..=LAST).contains(&pass), "invalid repair pass");
+    ensure!((2..=OPERATOR_PASS).contains(&pass), "invalid repair pass");
     let m = &parent["metadata"];
     let first = m["first"].as_u64().context("start")? as usize - 1;
     ensure!(
@@ -121,13 +134,21 @@ fn child(parent: &V, part: &V, pos: usize, pass: usize, reason: &str) -> Result<
         .split("\n[WENLAN-RECHECK]")
         .next()
         .unwrap();
-    let extra = if pass == LAST {
+    let extra = if pass == OPERATOR_PASS {
+        "Это отдельный повтор по поручению оператора. Исправляй только по предоставленному источнику. Выбери самые простые проверяемые формулировки для всех частей. Точно указывай состояние: наблюдение, предложение, просьба или факт. Не придумывай сведения ради прохождения проверки. Если источник не несёт знания, укажи конкретную причину."
+    } else if pass == LAST {
         "Финальная попытка. Сначала сопоставь каждую исходную строку с утверждением, верни только результат. Если данных нет, не придумывай."
     } else {
         ""
     };
     body["instructions"]=json!(format!("{base}\n[WENLAN-RECHECK] Попытка {pass} из 3. Прошлый ответ отклонён автоматической проверкой. Исправь следующие ошибки:\n{reason}\nВерни полный исправленный ответ по исходному тексту p0001. Не цитируй замечания как факты; используй только пронумерованные строки входа. {extra}"));
     preflight(std::slice::from_ref(part), &body)?;
+    if pass == OPERATOR_PASS {
+        body["instructions"] = json!(body["instructions"]
+            .as_str()
+            .context("instructions")?
+            .replace("Попытка 4 из 3.", "Разовая повторная проверка."));
+    }
     let mut meta = m.clone();
     meta["first"] = json!(pos + 1);
     meta["end"] = json!(pos + 1);
@@ -186,7 +207,7 @@ fn chain(
         let mut last = &original;
         let mut index = pos - first;
         let (mut r, mut out);
-        for pass in 2..=LAST {
+        for pass in 2..=OPERATOR_PASS {
             let dir = unit.join(pass.to_string());
             if !plan && !dir.try_exists()? {
                 break;
@@ -232,7 +253,7 @@ fn chain(
             };
             if !found.is_empty() {
                 ensure!(
-                    pass == LAST || !unit.join("3").exists(),
+                    (pass + 1..=OPERATOR_PASS).all(|k| !unit.join(k.to_string()).exists()),
                     "repeated accepted source"
                 );
                 rows.append(&mut found);
@@ -240,6 +261,7 @@ fn chain(
             }
             if pass == LAST {
                 exhausted += 1;
+            } else if pass == OPERATOR_PASS {
                 break;
             }
             r = input;
@@ -354,6 +376,7 @@ pub async fn correct(
     last: usize,
     width: usize,
     follow: bool,
+    manual_retry: bool,
     tx: Ready,
 ) -> Result<V> {
     let dir = root.join("direct");
@@ -397,7 +420,7 @@ pub async fn correct(
             src.extend(parts);
             Ok(())
         })?;
-        for pass in 2..=LAST {
+        for pass in passes(manual_retry) {
             let (todo, exhausted) = if legacy {
                 ensure!(
                     tx.is_none(),
@@ -466,7 +489,13 @@ fn retry_uses_failed_slot_only_and_never_uses_free_text_as_instructions() -> Res
     assert_eq!(second["body"]["store"], false);
     let third = child(&second, &src[1], 1, 3, &reason)?;
     assert_ne!(second["work_id"], third["work_id"]);
-    assert!(child(&third, &src[1], 1, 4, &reason).is_err());
+    let last = child(&third, &src[1], 1, OPERATOR_PASS, &reason)?;
+    assert_eq!(last["metadata"]["parent"], third["work_id"]);
+    assert!(!last["body"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("4 из 3"));
+    assert!(child(&last, &src[1], 1, 5, &reason).is_err());
     assert!(feedback(
         &json!({"status":"incomplete","incomplete_details":{"reason":"content_filter"}}),
         0,
