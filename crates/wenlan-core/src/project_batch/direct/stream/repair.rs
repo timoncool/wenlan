@@ -46,7 +46,7 @@ pub(in crate::project_batch) fn unresolved_reason(
         return Ok(match verdict["status"].as_str() {
             Some("provider_refused") => "provider_refused",
             Some("held") => match verdict["reason"].as_str().unwrap_or_default() {
-                "unaccounted source part 1" => {
+                "unaccounted source part 1" | "invalid source or line" => {
                     let (request, index) = match member {
                         Some(pair) => pair,
                         None => (read::<V>(&unit.join("input"))?, 0),
@@ -58,9 +58,9 @@ pub(in crate::project_batch) fn unresolved_reason(
                     let (slots, _, _) = contract::decode(&json!({
                         "response":{"body":raw,"status_code":200},"error":null
                     }))?;
-                    gap_kind(slots.get(slot(index)).context("missing gap slot")?)
+                    replay_gap_kind(source, slots.get(slot(index)).context("missing gap slot")?)
                 },
-                "invalid source or line" => "invalid_evidence",
+
                 "incomplete response" => "incomplete",
                 "missing or contradictory section account" => "section_error",
                 "test presented as product" => "test_as_product",
@@ -83,6 +83,55 @@ pub(in crate::project_batch) fn unresolved_reason(
     Ok("no_repair_record")
 }
 
+// Diagnose the entire bound member, not just its first failed item.
+// Keep only fixed local labels: rejection text can contain source data.
+fn replay_gap_kind(source: &V, member: &V) -> &'static str {
+    let fallback = gap_kind(member);
+    if fallback == "explicit_skip" {
+        return fallback;
+    }
+    let Ok(report) = evaluate_slots(
+        std::slice::from_ref(source), json!({"p0001": member}), 0, 0,
+    ) else {
+        return "malformed_member";
+    };
+    let mut causes = std::collections::BTreeSet::new();
+    for issue in [&report["invalid"], &report["report"]["issues"]]
+        .into_iter().filter_map(V::as_array).flatten()
+    {
+        if issue["edge"].is_u64() {
+            continue; // edge rejection alone does not exclude its claim
+        }
+        causes.insert(match issue["reason"].as_str() {
+            Some("number missing from citation") => "number_not_cited",
+            Some("unverified implementation") => "unverified_status",
+            Some("invalid or missing lines") => "line_not_found",
+            Some("missing Russian text") => "missing_translation",
+            Some("line range lacks an anchored claim") => "unanchored_section",
+            Some("both claims and skip") => "contradictory_skip",
+            Some("empty or unsafe output") => "unsafe_or_empty_claim",
+            _ => "other_validation_failure",
+        });
+    }
+    match causes.len() {
+        0 => fallback,
+        1 => causes.into_iter().next().unwrap(),
+        _ => "multiple_validation_failures",
+    }
+}
+
+#[test]
+fn diagnosis_replays_every_claim_and_never_echoes_provider_text() {
+    let source = json!({"kind":"code","role":"source","text":"const N: usize = 42;"});
+    let claim = json!({"topic":"Число","claim_ru":"Значение 43","state":"observed","lines":[1],"edges":[]});
+    let mut member = json!({"items":[claim],"reason":""});
+    assert_eq!(replay_gap_kind(&source,&member), "number_not_cited");
+    member["items"][0]["lines"] = json!([99]);
+    assert_eq!(replay_gap_kind(&source,&member), "line_not_found");
+    member["items"].as_array_mut().unwrap().push(claim);
+    assert_eq!(replay_gap_kind(&source,&member), "multiple_validation_failures");
+    assert_eq!(replay_gap_kind(&source,&json!({"items":[],"reason":"private"})), "explicit_skip");
+}
 // A skip needs source context; re-sending an item rejected for grounding
 // needs different feedback. Neither is accepted coverage.
 fn gap_kind(value: &V) -> &'static str {
