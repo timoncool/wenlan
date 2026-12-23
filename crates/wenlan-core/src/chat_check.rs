@@ -597,6 +597,23 @@ pub async fn fact_context(
             }
         }
     }
+    let mut topics = Vec::new();
+    if fusion && std::env::var("WENLAN_PROJECT_TOPICS").as_deref() == Ok("1") {
+        match db.project_topic_candidates(prompt, scope, width * 3).await {
+            Ok(rows) => {
+                for (id, chunk) in rows {
+                    if leave_out.contains(&id) || topics.iter().any(|(k,_)| k == &id) {
+                        continue;
+                    }
+                    if !picked.contains(&id) {
+                        picked.push(id.clone());
+                    }
+                    topics.push((id,chunk));
+                }
+            }
+            Err(e) => log::warn!("whole-topic recall unavailable: {e}"),
+        }
+    }
     // The whole memory, read again in the same scope, for its full text and
     // version; one the scope does not hold is not handed out.
     let memories = db.get_memories_by_source_ids_scoped(&picked, scope).await?;
@@ -615,7 +632,8 @@ pub async fn fact_context(
                 .map(|(weight, _)| weight);
             Some((id.clone(), weight))
         }).collect();
-        fuse_project_order(&mut picked, ranks);
+        let chunk_ids = hits.iter().map(|h| h.source_id.as_str()).collect::<HashSet<_>>();
+        fuse_project_order(&mut picked, ranks, &chunk_ids, &topics);
     }
     for id in &picked {
         let Some(memory) = memories.iter().find(|m| &m.source_id == id) else {
@@ -636,8 +654,10 @@ pub async fn fact_context(
             };
             // OKF source pages can cite a particular chunk, not the document ID.
             let mut found = false;
-            for hit in hits.iter().filter(|h| &h.source_id == id) {
-                let mut pages = db.get_pages_for_memory(&hit.id).await?;
+            let locators = hits.iter().filter(|h| &h.source_id == id).map(|h| &h.id)
+                .chain(topics.iter().filter(|(k,_)| k == id).map(|(_,chunk)| chunk));
+            for locator in locators {
+                let mut pages = db.get_pages_for_memory(locator).await?;
                 if pages.is_empty() {
                     pages = db.get_pages_for_memory(id).await?;
                 }
@@ -683,12 +703,14 @@ pub async fn fact_context(
 }
 
 // Do not include raw evidence, filenames, logs or graph markup in prompts.
-fn fuse_project_order(picked: &mut [String], mut ranks: Vec<(String, Option<usize>)>) {
-    let base: Vec<_> = ranks.iter().map(|(id, _)| id.clone()).collect();
-    let slots: Vec<_> = picked.iter().enumerate().filter_map(|(i,id)| base.contains(id).then_some(i)).collect();
+fn fuse_project_order(picked: &mut [String], mut ranks: Vec<(String, Option<usize>)>,
+    chunk_ids: &HashSet<&str>, topics: &[(String,String)]) {
+    let slots: Vec<_> = picked.iter().enumerate().filter_map(|(i,id)| ranks.iter().any(|(r,_)| r == id).then_some(i)).collect();
+    let base: Vec<_> = ranks.iter().filter(|(id,_)| chunk_ids.contains(id.as_str())).map(|(id, _)| id.clone()).collect();
+    let pages = topics.iter().filter(|(k,_)| ranks.iter().any(|(id,_)| id==k)).map(|(k,_)| k.clone()).collect();
     ranks.sort_by_key(|(_,score)| std::cmp::Reverse(*score));
     let claims = ranks.into_iter().filter_map(|(id,score)| score.map(|_| id)).collect();
-    let fused = crate::retrieval::fact_channel::rrf_merge_ids(&[base, claims], slots.len());
+    let fused = crate::retrieval::fact_channel::rrf_merge_ids(&[base, claims, pages], slots.len());
     for (i,id) in slots.into_iter().zip(fused) {
         picked[i] = id;
     }
@@ -697,8 +719,13 @@ fn fuse_project_order(picked: &mut [String], mut ranks: Vec<(String, Option<usiz
 #[test]
 fn fusion_keeps_nonproject_positions_and_all_candidates() {
     let mut ids = ["quoted","ordinary","partial","best"].map(String::from);
-    fuse_project_order(&mut ids, vec![("quoted".into(),None),("partial".into(),Some(3)),("best".into(),Some(6))]);
+    let base = HashSet::from(["quoted","partial","best"]);
+    fuse_project_order(&mut ids, vec![("quoted".into(),None),("partial".into(),Some(3)),("best".into(),Some(6))], &base, &[]);
     assert_eq!(ids, ["best","ordinary","partial","quoted"]);
+    let mut ids = ["quoted","ordinary","whole"].map(String::from);
+    fuse_project_order(&mut ids, vec![("quoted".into(),None),("whole".into(),Some(4))],
+        &base, &[("whole".into(),"chunk".into())]);
+    assert_eq!(ids, ["whole","ordinary","quoted"]);
 }
 
 fn project_statement(

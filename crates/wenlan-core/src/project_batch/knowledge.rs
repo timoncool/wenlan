@@ -586,6 +586,10 @@ async fn real_rust_calls_reach_the_native_directed_graph_without_a_model() -> Re
     ] {
         for space in ["Wenlan", "Other"] {
             let scope = ReadScope::Space(space.into());
+            let topics = temp_env::async_with_vars([("WENLAN_BATCH_ONLY", Some("1"))],
+                db.with_project_reader(db.project_topic_candidates(q, &scope, 60))).await?;
+            assert_eq!(topics.is_empty(), space == "Other");
+            assert!(topics.iter().all(|(id,_)| id == &outcome.doc_source_id));
             let facts = chat_check::fact_context(
                 &db,
                 q,

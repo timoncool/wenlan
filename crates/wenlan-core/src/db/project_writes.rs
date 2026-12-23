@@ -240,6 +240,48 @@ struct ProjectReader {
 tokio::task_local! { static PROJECT_READER: ProjectReader; }
 
 impl MemoryDB {
+    // A sentence and its subject can straddle memory chunks. Search the
+    // existing whole-page index as a second ranking, never as prompt text.
+    // Resolve a current cited locator in the same snapshot as normal recall.
+    pub(crate) async fn project_topic_candidates(
+        &self,
+        prompt: &str,
+        scope: &crate::read_scope::ReadScope,
+        width: usize,
+    ) -> Result<Vec<(String, String)>, WenlanError> {
+        use crate::retrieval::fts_query as fts;
+        let crate::read_scope::ReadScope::Space(space) = scope else { return Ok(vec![]) };
+        if !self.reading_project_snapshot() || fts::fts_length_exceeded(prompt, 128) {
+            return Ok(vec![]);
+        }
+        let Some(q) = fts::project_focus(prompt)
+            .or_else(|| fts::build_relaxed_or(prompt, fts::stopwords())) else { return Ok(vec![]) };
+        let sql = format!(
+            "SELECT m.source_id, m.id
+             FROM pages_fts f
+             CROSS JOIN pages p ON p.rowid=f.rowid
+             CROSS JOIN okf_concepts k ON k.page_id=p.id
+             CROSS JOIN memories m ON m.id=json_extract(p.source_memory_ids,'$[0]')
+             WHERE pages_fts MATCH ?1 AND p.status='active' AND p.space=?2
+               AND COALESCE(p.kind,'concept')!='entity' AND COALESCE(p.user_edited,0)=0
+               AND k.concept_id GLOB 'topic-*' AND json_extract(k.frontmatter_json,'$.wenlan_batch.version')=1
+               AND m.source='memory' AND m.source_agent=?3 AND m.pending_revision=0 AND m.space=p.space
+               AND {} AND {} AND {} AND NOT ({})
+             ORDER BY f.rank LIMIT ?4",
+            super::not_held("m"), super::not_self_archived("m"),
+            super::not_hidden_by_superseder(scope,"m"), super::superseder_archives(scope,"m"),
+        );
+        let conn = self.context_read().await;
+        let mut rows = conn.query(&sql, libsql::params![
+            q, space.clone(), crate::project_batch::PAGE_AGENT, width as i64
+        ]).await.map_err(failed)?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().await.map_err(failed)? {
+            ids.push((row.get(0).map_err(failed)?, row.get(1).map_err(failed)?));
+        }
+        Ok(ids)
+    }
+
     pub(crate) fn reading_project_snapshot(&self) -> bool {
         PROJECT_READER.try_with(|r| r.owner.as_ptr() == Arc::as_ptr(&self.conn)).unwrap_or(false)
     }
@@ -657,6 +699,47 @@ async fn local_db() -> (MemoryDB, tempfile::TempDir) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Local A/B harness. Never run migrations or embedding recovery on the
+    // observed database. Expected answers are scored only AFTER fact_context.
+    #[tokio::test]
+    #[ignore = "requires a live read-only project and independent question sets"]
+    async fn compare_project_channels() -> anyhow::Result<()> {
+        use crate::{chat_check, read_scope::ReadScope};
+        let (mut db, _dir) = local_db().await;
+        db._db = libsql::Builder::new_local(std::env::var("WENLAN_QA_DB")?)
+            .flags(libsql::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .build().await?;
+        db.conn = Arc::new(tokio::sync::Mutex::new(db._db.connect()?));
+        let scope = ReadScope::Space(std::env::var("WENLAN_QA_SPACE")?);
+        let suites = std::env::var("WENLAN_QA_SUITES")?;
+        for path in std::env::split_paths(&suites) {
+            let data = std::fs::read_to_string(path)?;
+            let cases: Vec<serde_json::Value> = serde_json::from_str(data.trim_start_matches('\u{feff}'))?;
+            for (i, case) in cases.iter().enumerate() {
+                let prompt = case["prompt"].as_str().unwrap();
+                for flag in if i%2 == 0 { ["0","1"] } else { ["1","0"] } {
+                    let start = std::time::Instant::now();
+                    let facts = temp_env::async_with_vars([
+                        ("WENLAN_BATCH_ONLY",Some("1")), ("WENLAN_PROJECT_FUSION",Some("1")),
+                        ("WENLAN_PROJECT_FOCUS",Some("1")), ("WENLAN_PROJECT_TOPICS",Some(flag)),
+                    ], db.with_project_reader(async {
+                        assert!(db.reading_project_snapshot());
+                        chat_check::fact_context(&db, prompt, &scope, &Default::default(),
+                            chat_check::FACT_FLOOR, chat_check::FACTS_PER_PROMPT).await
+                    })).await?;
+                    let ms = start.elapsed().as_millis();
+                    let answer = facts.iter().map(|f| f.fact.as_str()).collect::<Vec<_>>().join("\n");
+                    let score = |k: &str| case[k].as_array().into_iter().flatten()
+                        .filter(|s| regex::Regex::new(s.as_str().unwrap()).unwrap().is_match(&answer)).count();
+                    let want = case["expect"].as_array().map_or(0, Vec::len);
+                    println!("qa {} channel={flag} {ms}ms facts={} hits={}/{want} forbidden={}",
+                        case["id"], facts.len(), score("expect"), score("forbidden"));
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn changed_edge_invalidates_both_live_pages_exactly_once_without_a_scan() {
