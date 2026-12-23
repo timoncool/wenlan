@@ -358,6 +358,14 @@ pub(super) async fn collect(p: &Project, root: &Path) -> Result<Vec<Document>> {
             docs[i].origins.push(origin);
         }
     }
+    if !p.github.is_empty() {
+        let imported = p
+            .github
+            .par_iter()
+            .map(|(repo, pins)| github::load_pins(root, repo, pins))
+            .collect::<Result<Vec<_>>>()?;
+        merge_units(&mut docs, imported);
+    }
     if p.structured_turns {
         let policy = Policy::new(p)?;
         supplement_turns(&mut docs, &policy);
@@ -610,8 +618,12 @@ impl Policy {
                 && o.scope == "review"
                 && self.research.as_ref().is_some_and(|r| r.is_match(&path))
                 && evidence::recognized(&d.text);
-            let trusted =
-                owned_edit || structured || self.allow.as_ref().is_some_and(|r| r.is_match(&key));
+            let trusted = owned_edit
+                || structured
+                || (o.reason == "public-github"
+                    && o.scope == "history"
+                    && path.starts_with("https://github.com/"))
+                || self.allow.as_ref().is_some_and(|r| r.is_match(&key));
             related |= project || trusted;
             if !self.other.is_match(&path)
                 && (trusted || o.scope == "direct" || (project && o.scope != "review"))
@@ -625,6 +637,9 @@ impl Policy {
         }
         if all_local {
             return "local:profile".into();
+        }
+        if d.origins.iter().any(|o| o.reason == "public-github") && github::diagnostic(&d.text) {
+            return "hold:noise".into();
         }
         if self.other.is_match(&d.text) && !sections::reviewed_document(d, self) {
             return "hold:mixed".into();
@@ -660,6 +675,9 @@ impl Policy {
                         | "rust-supplement"
                         | "codex-projection"
                         | "issue"
+                        | "release-note"
+                        | "pr-draft"
+                        | "review-comment"
                         | "comment"
                         | "pr"
                         | "memory"

@@ -60,6 +60,25 @@ fn wire(entry: &Entry, part: &Part, text: &str) -> V {
     if o.scope == "current" {
         v["revision"] = json!("current");
     }
+    if o.reason == "public-github" {
+        let repo = o
+            .path
+            .strip_prefix("https://github.com/")
+            .unwrap_or("")
+            .split('/')
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("/");
+        v["repository"] = json!(repo);
+        v["subject"] = json!(o.pos);
+        v["author_association"] = json!(o.actor);
+        v["revision"] = json!(if o.kind.contains("draft") {
+            "proposal"
+        } else {
+            "historical"
+        });
+        return v;
+    }
     if matches!(o.kind.as_str(), "issue" | "pr" | "comment")
         && o.pos.chars().all(|c| c.is_ascii_digit())
         && !o.pos.is_empty()
@@ -249,6 +268,7 @@ fn requests(
                     }
                     if v["revision"].is_null() {
                         v["revision"] = json!(match o.scope.as_str() {
+                            "history" if o.reason == "public-github" => "historical",
                             "reference" => "reference",
                             _ if o.kind.contains("draft") => "proposal",
                             _ if o.kind.contains("commit")

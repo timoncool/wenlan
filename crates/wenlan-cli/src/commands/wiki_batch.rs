@@ -13,6 +13,12 @@ pub struct Batch {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Fetch public GitHub evidence via gh, without sending knowledge or touching the paid queue.
+    SyncGithub {
+        /// Public owner/repository. Repeat once per repo.
+        #[arg(long, required = true)]
+        repo: Vec<String>,
+    },
     /// Reconstruct and check every document. No provider access.
     Audit,
     /// Re-open held originals and report local reason classes without printing data or sending.
@@ -106,6 +112,7 @@ enum Action {
 pub async fn run(args: Batch) -> Result<()> {
     let root = args.workspace.canonicalize()?;
     let stats = match args.action {
+        Action::SyncGithub { repo } => project_batch::sync_github(&root, &repo)?,
         Action::Audit => project_batch::prepare(&root, true).await?,
         Action::AuditHolds { projection } => {
             project_batch::audit_holds(&root, projection.as_deref()).await?

@@ -40,6 +40,26 @@ another pin to check the content. Binary objects and symlinks are inventoried,
 not executed. Pinned source is historical evidence. Working folders do not
 automatically include arbitrary older revisions or unpack archives.
 
+**Public GitHub history.** Run `sync-github --repo owner/name` with the
+already configured GitHub CLI. The action reads GitHub only; it does not
+submit to OpenAI, modify a repository, or change the active profile. It
+stores an immutable local snapshot in github/ and returns counts and a
+SHA-256. Pin it in the project's `github` map, for example
+`"github": {"owner/name": ["<full sha256>"]}`. Append the next snapshot
+to the list to preserve previous states. Existing jobs use delta/project.json.
+No network is required for prepare, stage, verify, delta or audit.
+
+REST issue numbers are reconciled with the separate GraphQL issue and PR
+totals. Each discussion's expected comment count is checked. Include PR
+review bodies, review comments, references to closing issues in the same
+repo, merge commit IDs, and published releases. Unpublished releases and
+pending reviews aren't public evidence. The importer stores association,
+not a login, puts the repository and issue number in context and leaves
+the current-source graph unchanged by historic reports. Distinguish PR
+review, merge, release and confirmation: one event does not imply another.
+Pinned snapshots are private material. Inspection and the same privacy,
+topic and noise checks are required before a new paid wave.
+
 `structured_turns` supplements a mixed Codex record with independently
 attributed user requests or annotated selections. A quoted agent passage
 remains separate from its correction. The parent digest and position are

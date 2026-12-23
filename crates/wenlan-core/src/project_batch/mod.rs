@@ -21,7 +21,9 @@ mod trace;
 pub use trace::trace;
 mod source_audit;
 pub use source_audit::audit_chats;
+mod github;
 mod graph;
+pub use github::sync_github;
 mod input;
 pub(crate) use graph::{check_receipt, import_project_page};
 pub use input::audit_holds;
@@ -98,6 +100,9 @@ struct Project {
     sources: Vec<Source>,
     #[serde(default)]
     git_trees: Vec<Pin>,
+    /// Local, immutable, public repository snapshots. History is append-only.
+    #[serde(default)]
+    github: BTreeMap<String, Vec<String>>,
     /// Positive attribution for local-only discovery. Never an implicit upload grant.
     roots: String,
     anchors: String,
