@@ -207,6 +207,28 @@ fn previous_evidence_is_not_a_second_vote() {
     assert_eq!(empty, vec![row(1,3)]);
 }
 
+// inspect() persists these instead of review.v3. They can establish
+// ancestry, but their payload is never a source of partial claims.
+fn held_ancestor(dir: &Path, digest: &str, pos: usize, pass: usize, src: &[V]) -> Result<(String, String)> {
+    ensure!(!dir.join("group").try_exists()? && !dir.join("review.v3").try_exists()?
+        && !dir.join("transport-hold").try_exists()?, "unexpected repair verdict");
+    let incomplete = dir.join("incomplete").try_exists()?;
+    ensure!(incomplete != dir.join("format-hold").try_exists()?, "missing or ambiguous hold");
+    let req: V = read(&dir.join("input"))?;
+    ensure!(bounds(&req, digest, pos, src.len())? == pos + 1
+        && req["metadata"]["round"] == pass, "wrong hold position");
+    preflight(&src[pos..=pos], &req["body"])?;
+    let (receipt, bytes) = verified_reply(dir, &req)?;
+    let raw: V = serde_json::from_slice(&bytes)?;
+    let (file, status) = if incomplete { ("incomplete", "incomplete") } else { ("format-hold", "held") };
+    let hold: V = read(&dir.join(file))?;
+    ensure!(receipt["http"] == 200 && receipt["reply"] == hold["reply"]
+        && hold["work_id"] == req["work_id"] && hold["status"] == status
+        && (raw["status"] == "incomplete") == incomplete, "changed hold");
+    Ok((req["work_id"].as_str().context("work id")?.to_owned(),
+        req["metadata"]["parent"].as_str().context("parent id")?.to_owned()))
+}
+
 fn packet(root: &Path, p: &Packet, pass: usize, history: bool) -> Result<(Stats, Vec<V>)> {
     let mut stats = Stats::new();
     let mut items = Vec::new();
@@ -258,9 +280,13 @@ fn packet(root: &Path, p: &Packet, pass: usize, history: bool) -> Result<(Stats,
             for prior in (2..pass).rev() {
                 let path = dir.with_file_name(prior.to_string());
                 let mut older = Vec::new();
-                let (work, next) = check_dir(
+                let link = check_dir(
                     &path, &p.digest, pos, prior, &src, &mut Stats::new(), &mut older,
-                )?.context("unverified earlier repair")?;
+                )?;
+                let (work, next) = match link {
+                    Some(ids) => ids,
+                    None => held_ancestor(&path, &p.digest, pos, prior, &src)?,
+                };
                 ensure!(work == parent, "unrelated earlier repair");
                 merge_previous(&mut rows, older);
                 parent = next;
