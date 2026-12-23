@@ -5987,6 +5987,20 @@ impl MemoryDB {
 
         // Run schema migrations for existing databases
         instance.run_migrations(emitter.as_ref()).await?;
+        if std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1") {
+            // The native refresh retires all live links *by source id*, not
+            // by (kind, id). idx_edges_src cannot seek without the kind.
+            // Preserve the exact retirement predicate, including legacy kinds.
+            let db = instance.conn.lock().await;
+            db.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_project_live_edges_by_source
+                   ON edges(src_id, edge_type) WHERE valid_until IS NULL;
+                 CREATE INDEX IF NOT EXISTS idx_project_open_documents
+                   ON document_enrichment_queue(source_id, file_path) WHERE status != 'done';",
+            )
+            .await
+            .map_err(|e| WenlanError::VectorDb(format!("project sync indexes: {e}")))?;
+        }
         if recovery == MemoryEmbeddingRecovery::AtOpen {
             instance
                 .recover_null_memory_embeddings(emitter.as_ref())
@@ -29212,6 +29226,7 @@ impl MemoryDB {
             // under the same write transaction as delete + insert. Fresh
             // sources begin at v1; semantic replacements advance old + 1.
             let mut replacement_versions: HashMap<(String, String), i64> = HashMap::new();
+            let mut replaced_sources = Vec::new();
             let mut replacement_open_questions: HashSet<String> = HashSet::new();
             let mut replacement_spaces: HashMap<(String, String), String> = HashMap::new();
             let explicit_replacement_spaces: HashSet<(String, String)> = docs
@@ -29263,6 +29278,12 @@ impl MemoryDB {
                 let total = row.get::<i64>(1).map_err(|e| {
                     WenlanError::VectorDb(format!("decode replacement row count: {e}"))
                 })?;
+                // The dependency query requires an existing (source, source_id).
+                // Reuse the count read in this transaction, including old rows
+                // with NULL version. Do not walk pages for a first-ever insert.
+                if total > 0 && source != "episode" {
+                    replaced_sources.push((source.clone(), source_id.clone()));
+                }
                 if source == "memory" {
                     let mut marker_rows = conn
                         .query(
@@ -29353,11 +29374,6 @@ impl MemoryDB {
                 }
             }
             stage[2] = timer.elapsed().as_micros();
-            let replaced_sources: Vec<(String, String)> = source_ids_to_delete
-                .iter()
-                .filter(|(source, _)| source != "episode")
-                .cloned()
-                .collect();
             Self::mark_pages_depending_on_memory_sources(&conn, &replaced_sources).await?;
 
             // Delete existing rows for these source_ids
