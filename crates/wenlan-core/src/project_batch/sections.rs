@@ -7,7 +7,7 @@ type Unit = (String, String, Origin);
 mod references;
 #[path = "release_sections.rs"]
 mod release_sections;
-pub(super) use references::{review_candidates, reviewed_document};
+pub(super) use references::{approved, review_candidates, reviewed_document};
 
 fn sections(t: &str, policy: &Policy) -> Vec<std::ops::Range<usize>> {
     let mut stack: Vec<(pulldown_cmark::HeadingLevel, (usize, usize, bool))> = vec![];

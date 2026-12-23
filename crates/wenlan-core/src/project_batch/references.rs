@@ -29,7 +29,7 @@ fn reviewed_public_source(d: &Document, p: &Policy) -> bool {
                 && !p.other.is_match(&o.path)
         })
 }
-pub(super) fn approved(id: &str, body: &str, p: &Policy) -> bool {
+pub(in crate::project_batch::input) fn approved(id: &str, body: &str, p: &Policy) -> bool {
     p.reviewed.get(id).is_some_and(|names| {
         let hits: BTreeSet<_> = p.other.find_iter(body).map(|m| m.as_str()).collect();
         !hits.is_empty() && hits == names.iter().map(String::as_str).collect()

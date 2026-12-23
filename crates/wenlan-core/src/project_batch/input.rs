@@ -590,6 +590,20 @@ impl Policy {
         {
             d.text = d.text.replace('\u{fffd}', "[U+FFFD in source]");
         }
+        // A release may explicitly describe a literal replacement character
+        // in inline code. Keep its meaning; a damaged word still fails NOISE.
+        let mut reviewed_literal = false;
+        if d.origins
+            .iter()
+            .all(|o| o.reason == "public-github" && o.kind == "release-note")
+            && d.text.contains("`\u{fffd}`")
+        {
+            // Bind to the actual reviewed public record, not a rewritten
+            // source. Recheck the transformed set of references as well.
+            reviewed_literal = sections::reviewed_document(d, self);
+            d.text = d.text.replace("`\u{fffd}`", "`U+FFFD`");
+            reviewed_literal &= sections::approved(&d.digest, &d.text, self);
+        }
         if NOISE.is_match(&d.text) {
             return "hold:noise".into();
         }
@@ -638,7 +652,10 @@ impl Policy {
         if all_local {
             return "local:profile".into();
         }
-        if self.other.is_match(&d.text) && !sections::reviewed_document(d, self) {
+        if self.other.is_match(&d.text)
+            && !reviewed_literal
+            && !sections::reviewed_document(d, self)
+        {
             return "hold:mixed".into();
         }
         // Keep original digest/provenance in the local ledger. Apply Wenlan's
@@ -686,7 +703,16 @@ impl Policy {
         }) {
             d.text = crate::privacy::redact_pii(&d.text);
         }
-        let flagged = if self.symbols
+        let public_source_example = d
+            .origins
+            .iter()
+            .all(|o| o.reason == "public-github" && o.kind == "comment")
+            && d.text.contains("```");
+        let flagged = if self.symbols && public_source_example {
+            // Still checked again on every outgoing part, including when a
+            // code example coexists with a real assignment.
+            source_symbols::suspect(&d.text)
+        } else if self.symbols
             && SECRET.is_match(&d.text)
             && d.origins.iter().any(|o| {
                 matches!(
@@ -702,7 +728,8 @@ impl Policy {
                         | "research"
                         | "archive-version"
                 )
-            }) {
+            })
+        {
             if d.origins
                 .iter()
                 .all(|o| o.kind == "files" && o.scope == "direct")

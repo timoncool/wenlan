@@ -51,6 +51,13 @@ and after transfer masking, prior to cutting. Check these ranges against
 the original material. A diagnostic-only item is local, not extracted.
 Previously reserved packet bodies are immutable; these settings are not
 permission to overwrite a paid request or silently change unrelated text.
+The prose filter also recognizes runtime and device initialization lines,
+timestamped logger prefixes and stack frames. Error text is kept without
+the timestamp, and a final exception or remediation is not a stack frame.
+Public release notes quoting the literal replacement character as code
+render it as U+FFFD. Cross-reference approval still requires the original
+public snapshot hash. A PowerShell fence with only command examples is
+not itself a log; a second diagnostic in the report still blocks it.
 
 **Public GitHub history.** Run `sync-github --repo owner/name` with the
 already configured GitHub CLI. The action reads GitHub only; it does not

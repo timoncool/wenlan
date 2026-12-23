@@ -47,6 +47,14 @@ pub(super) fn suspect(s: &str) -> bool {
         }
         // Avoid treating the two header names of a C++ ternary as a key:value pair.
         let pre = &s[..m.start()];
+        // A member access with an empty fallback in a JS object, not a
+        // credential. Do not accept lookalike string literals or prefixes.
+        if a == "apiKey: pol.apiKey"
+            && pre.lines().next_back().is_some_and(|s| s.trim().is_empty())
+            && tail.lines().next().is_some_and(|s| s.trim() == "|| '',")
+        {
+            return false;
+        }
         if pre.ends_with("? \"Proxy-")
             && tail.starts_with('"')
             && a.split_whitespace()
@@ -156,6 +164,11 @@ pub(super) fn project_source(s: &mut String) {
 
 #[test]
 fn public_names_are_not_values() {
+    assert!(!suspect("  apiKey: pol.apiKey || '',\n"));
+    assert!(suspect("  apiKey: 'pol.apiKey' || '',\n"));
+    assert!(suspect(
+        "  apiKey: pol.apiKey || '',\npassword=another_protected_value"
+    ));
     let test = "const char *password =\n    private_key_password.empty() ? nullptr : ptr;";
     assert!(!credential_gate(test, true));
     assert!(credential_gate(test, false));

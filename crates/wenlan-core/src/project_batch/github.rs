@@ -535,7 +535,21 @@ pub(super) fn diagnostic(s: &str) -> bool {
         r"(?im)^\s*(?:\d\d\d\d-\d\d-\d\d[ T]\d\d:\d\d:\d\d|(?:\[\s*)?(?:TRACE|DEBUG|INFO|WARN|ERROR)\s*\]|Traceback \(most recent call last\)|at [\w.]+\s+\(.*:\d+:\d+\)|File .+, line \d+, in |PS [a-z]:\\|(?:\[\d+/\d+\] )?(?:Building|Linking) (?:CXX|CUDA)|ggml_\w+:|(?:llama|gguf|cuda)_\w+:|`{3}(?:log|console|powershell|shellsession|terminal)\b)|(?i)https?://[^\s]+[?&](?:token|signature|access_token|x-amz-signature)="
     ).unwrap()
     });
-    RAW.is_match(s)
+    if !RAW.is_match(s) {
+        return false;
+    }
+    // PowerShell repro steps in reports are useful instructions, not
+    // necessarily command output. Exempt only a complete, recognisable
+    // command-only fence. Recheck the full body for any other diagnostic.
+    if !s.contains("```powershell") {
+        return true;
+    }
+    static STEPS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?m)^```powershell\r?\n(?:(?:[ \t]*(?:# [^\r\n]*|\$env:[A-Za-z_]\w*\s*=[^\r\n]*|(?:\.\\|scripts\\)[\w.-]+\.(?:exe|ps1)(?:[ \t]+[^\r\n]*)?)?[ \t]*\r?\n)+)```[ \t]*\r?$"
+    ).unwrap()
+    });
+    RAW.is_match(&STEPS.replace_all(s, ""))
 }
 
 type Row = (String, String, Origin);
@@ -642,6 +656,15 @@ mod tests {
         .is_err());
         assert!(pages(&json!({"totalCount":101,"nodes":[]}), "reviews").is_err());
         assert!(diagnostic("report\n2026-12-21 22:43:50 [debug] RAW"));
+        assert!(!diagnostic(
+            "steps\n```powershell\n$env:OPTION = 1\n.\\Music.exe\n```"
+        ));
+        assert!(diagnostic(
+            "steps\n```powershell\n$env:OPTION = 1\nstdout\n```"
+        ));
+        assert!(diagnostic(
+            "steps\n```powershell\n$env:OPTION = 1\n```\n[DEBUG] more"
+        ));
         assert!(!diagnostic(
             "published=2026-12-21T22:43:50Z\nsee logs in Settings"
         ));

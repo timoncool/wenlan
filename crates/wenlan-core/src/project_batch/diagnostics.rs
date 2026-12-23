@@ -38,8 +38,21 @@ impl Filter {
                 self.tags.contains(name) && rest.starts_with([' ', '\t']) && !rest.trim().is_empty()
             })
     }
+    fn diagnostic(&self, line: &str) -> bool {
+        // Only engine output and stack frames, not headings containing a
+        // timestamp, equations, test descriptions or the actual exception.
+        static LINE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+            r#"^(?:ggml_[a-z0-9_]+: |load_backend: loaded |Device \d+: .*(?:, compute capability |, gfx\d|, VMM: )"#,
+            r#"|\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[.,]\d+)?\s+(?:\|\s*(?:TRACE|DEBUG|INFO|WARNING|WARN|ERROR)\s*\||\[(?:TRACE|DEBUG|INFO|WARN|ERROR|captioner)\])"#,
+            r#"|Traceback \(most recent call last\):|File "[^"]+", line \d+, in |at (?:[\w.<>]+\s+\(.+:\d+:\d+\)|node:[^\s]+:\d+:\d+)"#,
+            r#"|Generating:\s+\d+%\||[WE]\d{4} \d\d:\d\d:\d\d\.\d+ \d+ .+:\d+\])"#
+        )).unwrap()
+        });
+        self.tagged(line) || LINE.is_match(line.trim_start())
+    }
     fn clean(&self, txt: &mut String) -> Option<Receipt> {
-        if self.tags.is_empty() || !txt.contains('[') {
+        if self.tags.is_empty() {
             return None;
         }
         let mut protected = Vec::new();
@@ -68,7 +81,7 @@ impl Filter {
         let mut at = 0;
         for line in txt.split_inclusive('\n') {
             let end = at + line.len();
-            if self.tagged(line) && !protected.iter().any(|s| s.contains(&at)) {
+            if self.diagnostic(line) && !protected.iter().any(|s| s.contains(&at)) {
                 if let Some(t) = cuts.last_mut().filter(|r| r.1 == at) {
                     t.1 = end
                 } else {
@@ -89,6 +102,26 @@ impl Filter {
             ranges.push((start, end, sha(&txt[start..end])));
             out.push_str(&txt[at..start]);
             out.push_str("[diagnostic output retained locally]\n");
+            // Keep distinct failure statements without timestamps or logger
+            // prefixes. They are evidence, not proof that the cause is known.
+            let mut emitted = HashSet::new();
+            for line in txt[start..end].lines() {
+                let reason = line
+                    .split_once("[ERROR] ")
+                    .or_else(|| line.split_once("] Error: "))
+                    .or_else(|| line.split_once("[captioner] "));
+                if let Some((_, msg)) = reason {
+                    if !msg.trim().is_empty() && emitted.insert(msg.trim()) {
+                        out.push_str(if line.contains("[captioner] ") {
+                            "Captioner diagnostic: "
+                        } else {
+                            "Reported error: "
+                        });
+                        out.push_str(msg.trim());
+                        out.push('\n');
+                    }
+                }
+            }
             at = end;
         }
         out.push_str(&txt[at..]);
@@ -157,5 +190,8 @@ fn individual_lines_do_not_swallow_explanations_or_program_examples() -> Result<
     );
     assert!(p.clean(&mut text).is_none());
     assert!(receipt.matches(&sha(source)));
+    let mut rows = String::from("text\n2026-01-01 12:00:00 [ERROR] bad input\n  at name (main.js:1:2)\nRuntimeError: fail\n2026-01-01 12:00:00 release\n");
+    p.clean(&mut rows).unwrap();
+    assert_eq!(rows, "text\n[diagnostic output retained locally]\nReported error: bad input\nRuntimeError: fail\n2026-01-01 12:00:00 release\n");
     Ok(())
 }
