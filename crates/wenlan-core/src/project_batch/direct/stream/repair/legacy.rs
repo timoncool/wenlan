@@ -43,6 +43,33 @@ fn explain(result: &str) -> &'static str {
         _ => "Тезис не прошёл проверку фактов, полноты или происхождения.",
     }
 }
+// A renewed diagnostic review can change its report digest without changing
+// the paid response. Only replay may use this compatibility path, after load
+// verifies today's plan, report, checked answers and raw provider file. The
+// request, source range, reason and work identity must still match exactly.
+fn matches_input(mut saved: V, expected: &V, plan: bool) -> bool {
+    if !plan && saved["metadata"]["review"].as_str().is_some_and(|s| {
+        s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
+    }) {
+        saved["metadata"]["review"] = expected["metadata"]["review"].clone();
+    }
+    &saved == expected
+}
+
+#[test]
+fn replay_only_tolerates_diagnostic_digest_rotation() {
+    let saved = json!({"metadata":{"review":"a".repeat(64),"first":1},"body":"old"});
+    let mut current = saved.clone();
+    current["metadata"]["review"] = json!("b".repeat(64));
+    assert!(matches_input(saved.clone(), &current, false));
+    assert!(!matches_input(saved.clone(), &current, true));
+    let mut changed = saved.clone();
+    changed["metadata"]["first"] = json!(2);
+    assert!(!matches_input(changed, &current, false));
+    current["body"] = json!("different");
+    assert!(!matches_input(saved, &current, false));
+}
+
 pub(super) fn load(
     dir: &Path,
     p: &Packet,
@@ -145,8 +172,8 @@ pub(super) fn load(
                 save(&lane.join("input"), &input)?;
             }
             ensure!(
-                read::<V>(&lane.join("input"))? == input,
-                "legacy input changed"
+                matches_input(read::<V>(&lane.join("input"))?, &input, plan),
+                "legacy input changed: packet {ordinal}, position {}", pos + 1
             );
             let (mut accepted, mut tasks, n) = chain(&lane, &p.digest, pos, &src, vec![], plan)?;
             rows.append(&mut accepted);
