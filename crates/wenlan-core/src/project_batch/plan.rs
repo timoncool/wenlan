@@ -332,7 +332,7 @@ fn pack(
 
 // Run BEFORE chunking so a handle cannot be divided across two requests.
 // Don't apply phone-number rules to source code; they also match constants.
-fn redact_transfer(text: &mut String) {
+pub(super) fn redact_transfer(text: &mut String) {
     static P: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)(?:[A-Z]:[/\\]+(?:Users|Documents and Settings)[/\\]+|/(?:Users|home)/)[^\\/"'<>|:\s]+|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b|[A-Z]:[/\\]+Projects[/\\]+(?:TEMP[/\\]+)?"#).unwrap()
     });
