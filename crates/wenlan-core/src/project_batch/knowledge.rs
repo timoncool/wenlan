@@ -11,6 +11,43 @@ pub(super) fn plain(s: &str) -> String {
         .join(" ")
         .replace(['[', ']', '<', '>', '\x60', '\\', '!', '*'], " ")
 }
+// Link labels and technical statements have different grammars. Erasing
+// punctuation from the latter turns !enabled into enabled and a > b into a b.
+// Keep operators literal in the stored text. Neutralize potential inline HTML,
+// Markdown links (including the OKF scanner), and markup delimiters.
+fn statement_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() { out.push(' '); }
+        let entity = word.contains(';');
+        let link = word.contains("](") || word.contains("[[") || word.contains("][");
+        let mut chars = word.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '<' if chars.peek().is_some_and(|n| n.is_ascii_alphabetic()
+                    || matches!(*n, '/' | '!' | '?' | '@')) => out.push_str("&lt;"),
+                '&' if chars.peek().is_some_and(|n| *n == '#' || n.is_ascii_alphabetic())
+                    && entity => out.push_str("&amp;"),
+                '[' if link =>
+                    out.push_str("&#91;"),
+                ']' if chars.peek() == Some(&'(') => out.push_str("&#93;"),
+                '`' => out.push(' '),
+                _ => out.push(c),
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn technical_statements_preserve_conditions_without_minting_links() {
+    let code = "if (!active && time > 3 && a[i] <= 42) x *= 2; path/*/file";
+    assert_eq!(statement_text(code), code);
+    assert_eq!(statement_text("a != b && count < 7"), "a != b && count < 7");
+    let escaped = statement_text("![a b](other.md) <img src=x> [[ref]]");
+    assert!(!escaped.contains("](") && !escaped.contains("<img") && !escaped.contains("[["));
+}
+
 pub(super) fn page_id(kind: &str, name: &str) -> String {
     format!("{kind}-{}", &sha(name)[..32])
 }
@@ -96,7 +133,7 @@ impl Pages {
         for item in items {
             let topic = item["topic"].as_str().context("missing title")?.trim();
             let state = item["state"].as_str().context("missing state")?;
-            let fact = plain(item["claim"].as_str().context("missing claim")?);
+            let fact = statement_text(item["claim"].as_str().context("missing claim")?);
             let mut notes = BTreeSet::new();
             let mut current_source = true;
             let mut dated_notes_only = true;
@@ -111,7 +148,7 @@ impl Pages {
                     && o.kind != "memory"
                     && o.kind != "test"
                     && !o.kind.contains("draft");
-                let quote = plain(q["quote"].as_str().context("no quotation")?);
+                let quote = statement_text(q["quote"].as_str().context("no quotation")?);
                 let names = src[i]["components"]
                     .as_array()
                     .into_iter()
