@@ -37,7 +37,7 @@ pub(super) fn split(d: &Document, o: &Origin, p: &Policy, out: &mut Vec<Unit>) {
     }
     static VERSION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"(?i)^##[ \t]+(?:\[?v?\d+\.\d+\.\d+\b|(?:\d{4}-\d{2}-\d{2}|unreleased)\s*[-–—:]\s*v?\d+\.\d+\.\d+\b)").unwrap()
+        r"(?i)^##[ \t]+(?:\[?v?\d+\.\d+\.\d+\b|earlier$|(?:\d{4}-\d{2}-\d{2}|\[?unreleased\]?)(?:$|\s*[-–—:]\s*v?\d+\.\d+\.\d+\b))").unwrap()
     });
     for (index, h) in titles.iter().enumerate() {
         let title = text[h.clone()].trim();
@@ -125,6 +125,12 @@ fn version_units_keep_sibling_bullets_and_localize_source_damage() -> Result<()>
     assert!(!u[1].1.contains("Other") && !u[1].1.contains("nested note"));
     assert!(u[1].2.reason.contains("local=") && !u[1].2.reason.ends_with("damaged="));
     assert_eq!(u[2].1, "## v1.2.2\n- previous\n");
+    d.text
+        .push_str("## 2026-05-05\nDate-only update\n## Earlier\nPre-version notes\n");
+    d.digest = sha(&d.text);
+    let all = units(&d, &p);
+    assert_eq!(all.len(), 5);
+    assert!(all[3].1.contains("Date-only update") && all[4].1.contains("Pre-version notes"));
     assert_eq!(p.assess(&mut d), "hold:noise");
     d.origins[0].path = "/misc/CHANGELOG.md".into();
     assert!(units(&d, &p).is_empty());
