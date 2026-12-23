@@ -58634,6 +58634,9 @@ impl MemoryDB {
         content: &str,
     ) -> Result<(), WenlanError> {
         let labels = crate::synthesis::wikilinks::extract_wikilinks(content);
+        if labels.is_empty() && self.try_project_concept_links(page_id, None).await? {
+            return Ok(());
+        }
         let scope = self
             .get_page(page_id)
             .await?

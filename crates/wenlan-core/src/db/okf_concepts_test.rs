@@ -393,6 +393,69 @@ async fn a_forward_link_resolves_when_its_linkers_are_refreshed_after_the_target
     assert_eq!(active_link_edges(&db, "p-a").await, vec!["p-b"]);
 }
 
+#[tokio::test]
+async fn project_arrival_resolves_only_one_orphan_and_never_rewrites_other_links() {
+    let (db, _tmp) = test_db().await;
+    let db = std::sync::Arc::new(db);
+    page(&db, "hub", "Hub", "content", Some("music")).await;
+    for (id, label) in [("old", "entity-old"), ("far", "entity-far")] {
+        let space = if id == "far" { "other" } else { "music" };
+        page(&db, id, label, "content", Some(space)).await;
+        concept(&db, id, "bundle", label, &[]).await;
+    }
+    db.upsert_okf_concept(
+        "hub", "bundle", "entity-hub",
+        &serde_json::json!({"wenlan_batch":{"version":1}}),
+        &["entity-old".into(), "entity-new".into(), "entity-far".into()],
+    ).await.unwrap();
+    db.conn.lock().await.execute(
+        "UPDATE pages SET creation_kind='source' WHERE id='hub'", (),
+    ).await.unwrap();
+    db.with_project_writes(32, async {
+        assert!(db.try_project_concept_links("hub", None).await.unwrap());
+        assert_eq!(active_link_edges(&db, "hub").await, vec!["old"]);
+        assert_eq!(orphan_labels(&db, "hub").await, vec!["entity-far", "entity-new"]);
+        concept(&db, "new", "bundle", "entity-new", &[]).await;
+        page(&db, "new", "New", "content", Some("music")).await;
+        db.conn.lock().await.execute_batch(
+            "CREATE TRIGGER protect_old BEFORE UPDATE ON edges
+             WHEN OLD.src_id='hub' AND OLD.dst_id='old'
+             BEGIN SELECT RAISE(ABORT, 'unrelated edge rewritten'); END;
+             CREATE TRIGGER protect_far BEFORE DELETE ON page_links
+             WHEN OLD.label_key='entity-far'
+             BEGIN SELECT RAISE(ABORT, 'unrelated orphan removed'); END;
+             CREATE TRIGGER fail_orphan BEFORE DELETE ON page_links
+             WHEN OLD.label_key='entity-new'
+             BEGIN SELECT RAISE(ABORT, 'rollback resolution'); END;"
+        ).await.unwrap();
+        for (owner, label) in [("bundle", "entity-far"), ("wrong", "entity-new"), ("bundle", "ENTITY-NEW")] {
+            assert!(!db.try_project_concept_links("hub", Some((owner, label))).await.unwrap());
+        }
+        assert!(db.try_project_concept_links("hub", Some(("bundle", "entity-new"))).await.is_err());
+        assert_eq!(active_link_edges(&db, "hub").await, vec!["old"]);
+        assert_eq!(orphan_labels(&db, "hub").await, vec!["entity-far", "entity-new"]);
+        db.conn.lock().await.execute("DROP TRIGGER fail_orphan", ()).await.unwrap();
+        assert_eq!(db.refresh_okf_concept_linkers("bundle", &["entity-new".into()], &[]).await.unwrap(), 1);
+        assert_eq!(active_link_edges(&db, "hub").await, vec!["new", "old"]);
+        assert_eq!(orphan_labels(&db, "hub").await, vec!["entity-far"]);
+        db.conn.lock().await.execute_batch("DROP TRIGGER protect_old; DROP TRIGGER protect_far;").await.unwrap();
+    }).await;
+    // Independent normal refresh must agree with the incremental result.
+    db.refresh_page_wikilinks("hub", "content").await.unwrap();
+    assert_eq!(active_link_edges(&db, "hub").await, vec!["new", "old"]);
+    assert_eq!(orphan_labels(&db, "hub").await, vec!["entity-far"]);
+}
+
+#[test]
+fn rejected_aliases_do_not_reserve_their_other_keys() {
+    let mut links = Vec::new();
+    let candidates = [("Ёж", "1"), ("ЁЖ", "2"), ("B", "2"), ("C", "2"), ("c", "3")];
+    merge_okf_links(&mut links, candidates.into_iter().map(|(label, target)| Wikilink {
+        label: label.into(), target_page_id: Some(target.into())
+    }).collect());
+    assert_eq!(links.into_iter().map(|l| l.label).collect::<Vec<_>>(), ["Ёж", "B", "c"]);
+}
+
 #[test]
 fn merge_skips_a_label_or_target_already_present() {
     let mut links = vec![

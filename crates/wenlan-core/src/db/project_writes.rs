@@ -130,6 +130,11 @@ pub(super) enum Mutation {
         links: Vec<String>,
     },
     Links(String, Vec<Wikilink>),
+    ConceptLinks {
+        page: String,
+        arrival: Option<(String, String)>,
+        applied: Arc<std::sync::atomic::AtomicBool>,
+    },
     Activity {
         agent: String,
         action: String,
@@ -191,6 +196,11 @@ impl Mutation {
                 json,
                 links,
             } => MemoryDB::upsert_okf_concept_on(conn, &page, &source, &id, &json, &links).await,
+            Self::ConceptLinks { page, arrival, applied } => {
+                let handled = MemoryDB::project_concept_links_on(conn, &page, arrival).await?;
+                applied.store(handled, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
             Self::Links(page, links) => {
                 MemoryDB::reject_page_draft_on_conn(conn, &page).await?;
                 MemoryDB::replace_page_links_on(conn, &page, &links, false)

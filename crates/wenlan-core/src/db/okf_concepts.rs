@@ -422,6 +422,12 @@ impl MemoryDB {
         page_ids.extend(also_page_ids.iter().cloned());
         let mut refreshed = 0;
         for page_id in page_ids {
+            if let ([arrival], []) = (concept_ids, also_page_ids) {
+                if self.try_project_concept_links(&page_id, Some((source_id, arrival))).await? {
+                    refreshed += 1;
+                    continue;
+                }
+            }
             let Some(page) = self.get_page(&page_id).await? else {
                 continue;
             };
@@ -429,6 +435,99 @@ impl MemoryDB {
             refreshed += 1;
         }
         Ok(refreshed)
+    }
+
+    // Only the dedicated project writer owns this route. A new target can
+    // resolve one exact orphan without rebuilding every other link of a hub.
+    // Full writes still materialize the complete set. Both operate under the
+    // same writer transaction, so an old read cannot re-introduce an orphan
+    // after the target has already arrived.
+    pub(super) async fn try_project_concept_links(
+        &self,
+        page: &str,
+        arrival: Option<(&str, &str)>,
+    ) -> Result<bool, WenlanError> {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let Some(dispatch) = self.project_dispatch() else {
+            return Ok(false);
+        };
+        let applied = Arc::new(AtomicBool::new(false));
+        dispatch.write(super::project_writes::Mutation::ConceptLinks {
+            page: page.to_owned(),
+            arrival: arrival.map(|(source, id)| (source.to_owned(), id.to_owned())),
+            applied: applied.clone(),
+        }).await?;
+        Ok(applied.load(Ordering::Acquire))
+    }
+
+    pub(super) async fn project_concept_links_on(
+        conn: &libsql::Connection,
+        page: &str,
+        arrival: Option<(String, String)>,
+    ) -> Result<bool, WenlanError> {
+        let mut rows = conn.query(
+            "SELECT p.space, c.source_id FROM pages p
+             JOIN okf_concepts c ON c.page_id=p.id
+             WHERE p.id=?1 AND p.status='active' AND p.space IS NOT NULL
+               AND p.space=COALESCE(p.workspace,p.space) AND instr(p.content,'[[')=0
+               AND p.creation_kind='source' AND json_valid(c.frontmatter_json)
+               AND json_extract(c.frontmatter_json,'$.wenlan_batch.version')=1",
+            libsql::params![page],
+        ).await.map_err(db_err("project link source"))?;
+        let Some(row) = rows.next().await.map_err(db_err("project link source row"))? else {
+            return Ok(false);
+        };
+        let space: String = row.get(0).map_err(db_err("project link space"))?;
+        let source: String = row.get(1).map_err(db_err("project link registry"))?;
+        drop(rows);
+        let Some((owner, label)) = arrival else {
+            let resolved = Self::okf_links_on(conn, page, Some(&space)).await?;
+            let mut links = Vec::with_capacity(resolved.len());
+            merge_okf_links(&mut links, resolved);
+            Self::replace_page_links_on(conn, page, &links, false)
+                .await.map_err(db_err("project outbound links"))?;
+            return Ok(true);
+        };
+        let key = Self::page_title_key(&label);
+        if owner != source || key != label || !label.is_ascii() {
+            return Ok(false);
+        }
+        // Ambiguous, moved, removed, cross-Space, mixed wiki/OKF and
+        // non-orphan links all go through the existing complete refresh.
+        let mut rows = conn.query(
+            "SELECT dst.id FROM page_links o
+             JOIN okf_concept_links l ON l.page_id=o.source_page_id
+                  AND l.target_concept_id=o.label AND l.target_key=o.label_key
+             JOIN okf_concepts t ON t.source_id=?3 AND t.concept_id=l.target_concept_id
+             JOIN pages dst ON dst.id=t.page_id AND dst.status='active' AND dst.space=?4
+             WHERE o.source_page_id=?1 AND o.label_key=?2 AND o.label=?2
+               AND o.target_page_id IS NULL AND dst.id<>?1
+               AND NOT EXISTS (SELECT 1 FROM okf_concept_links a
+                   WHERE a.page_id=?1 AND a.target_key=?2 AND a.target_concept_id<>?2)
+               AND NOT EXISTS (SELECT 1 FROM edges e
+                   WHERE e.src_id=?1 AND e.edge_type='links' AND e.valid_until IS NULL
+                     AND (e.dst_id=dst.id OR CASE WHEN json_valid(e.payload)
+                          THEN lower(json_extract(e.payload,'$.label'))=?2 END))",
+            libsql::params![page, key.as_str(), source, space.as_str()],
+        ).await.map_err(db_err("project incoming link"))?;
+        let Some(row) = rows.next().await.map_err(db_err("project incoming row"))? else {
+            return Ok(false);
+        };
+        let target: String = row.get(0).map_err(db_err("project incoming target"))?;
+        drop(rows);
+        let patch = serde_json::json!({ "label": label }).to_string();
+        Self::dual_write_edge_with_payload(
+            conn, "links", "page", page, "page", &target, &key, "synthesis", &space,
+            false, None, None, None, Some(&patch),
+        ).await.map_err(db_err("project resolve edge"))?;
+        let removed = conn.execute(
+            "DELETE FROM page_links WHERE source_page_id=?1 AND label_key=?2 AND target_page_id IS NULL",
+            libsql::params![page, key],
+        ).await.map_err(db_err("project remove orphan"))?;
+        if removed != 1 {
+            return Err(WenlanError::Conflict("project link changed during resolution".into()));
+        }
+        Ok(true)
     }
 
     /// The concept links of `page_id` resolved to pages, for merging into the
@@ -449,90 +548,39 @@ impl MemoryDB {
         page_id: &str,
         scope: Option<&str>,
     ) -> Result<Vec<Wikilink>, WenlanError> {
-        const LIVE_TARGET: &str = "SELECT c.page_id FROM okf_concepts c
-             JOIN pages p ON p.id = c.page_id
-             WHERE c.source_id = ?1
-               AND p.status = 'active'
-               AND p.space = COALESCE(?2, ?3)";
-
         let conn = self.conn.lock().await;
-        let source_id: String = {
-            let mut rows = conn
-                .query(
-                    "SELECT source_id FROM okf_concepts WHERE page_id = ?1",
-                    libsql::params![page_id],
-                )
-                .await
-                .map_err(db_err("okf links source"))?;
-            match rows.next().await.map_err(db_err("okf links source row"))? {
-                Some(row) => row.get(0).map_err(db_err("okf links source col"))?,
-                None => return Ok(Vec::new()),
-            }
-        };
-        let targets: Vec<String> = {
-            let mut rows = conn
-                .query(
-                    "SELECT target_concept_id FROM okf_concept_links
-                     WHERE page_id = ?1 ORDER BY target_concept_id",
-                    libsql::params![page_id],
-                )
-                .await
-                .map_err(db_err("okf links targets"))?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next().await.map_err(db_err("okf links target row"))? {
-                out.push(row.get(0).map_err(db_err("okf links target col"))?);
-            }
-            out
-        };
+        Self::okf_links_on(&conn, page_id, scope).await
+    }
 
-        let mut links = Vec::with_capacity(targets.len());
-        for target in targets {
-            let mut target_page_id: Option<String> = {
-                let mut rows = conn
-                    .query(
-                        &format!("{LIVE_TARGET} AND c.concept_id = ?4 LIMIT 1"),
-                        libsql::params![
-                            source_id.as_str(),
-                            scope,
-                            UNFILED_SPACE_ID,
-                            target.as_str()
-                        ],
-                    )
-                    .await
-                    .map_err(db_err("okf links exact"))?;
-                match rows.next().await.map_err(db_err("okf links exact row"))? {
-                    Some(row) => Some(row.get(0).map_err(db_err("okf links exact col"))?),
-                    None => None,
-                }
-            };
-            if target_page_id.is_none() {
-                let mut rows = conn
-                    .query(
-                        &format!("{LIVE_TARGET} AND c.concept_key = ?4 LIMIT 2"),
-                        libsql::params![
-                            source_id.as_str(),
-                            scope,
-                            UNFILED_SPACE_ID,
-                            concept_key(&target)
-                        ],
-                    )
-                    .await
-                    .map_err(db_err("okf links folded"))?;
-                let mut candidates: Vec<String> = Vec::new();
-                while let Some(row) = rows.next().await.map_err(db_err("okf links folded row"))? {
-                    candidates.push(row.get(0).map_err(db_err("okf links folded col"))?);
-                }
-                if candidates.len() == 1 {
-                    target_page_id = candidates.pop();
-                }
+    async fn okf_links_on(
+        conn: &libsql::Connection,
+        page_id: &str,
+        scope: Option<&str>,
+    ) -> Result<Vec<Wikilink>, WenlanError> {
+        // Both keys use Rust's Unicode lowercase at registration. Resolve
+        // the whole page in one indexed join. Inactive/out-of-Space matches
+        // do not count toward ambiguity, and an exact live id wins a tie.
+        const RESOLVE: &str = "SELECT l.target_concept_id,
+                    COALESCE(MAX(CASE WHEN c.concept_id=l.target_concept_id THEN p.id END),
+                             CASE WHEN COUNT(p.id)=1 THEN MIN(p.id) END)
+             FROM okf_concept_links l
+             JOIN okf_concepts src ON src.page_id=l.page_id
+             LEFT JOIN okf_concepts c ON c.source_id=src.source_id AND c.concept_key=l.target_key
+             LEFT JOIN pages p ON p.id=c.page_id AND p.status='active' AND p.space=COALESCE(?2, ?3)
+             WHERE l.page_id=?1 GROUP BY l.target_concept_id ORDER BY l.target_concept_id";
+        let mut rows = conn
+            .query(RESOLVE, libsql::params![page_id, scope, UNFILED_SPACE_ID])
+            .await
+            .map_err(db_err("okf links resolve"))?;
+        let mut links = Vec::new();
+        while let Some(row) = rows.next().await.map_err(db_err("okf links row"))? {
+            let target_page_id: Option<String> = row.get(1).map_err(db_err("okf links page"))?;
+            if target_page_id.as_deref() != Some(page_id) {
+                links.push(Wikilink {
+                    label: row.get(0).map_err(db_err("okf links label"))?,
+                    target_page_id,
+                });
             }
-            if target_page_id.as_deref() == Some(page_id) {
-                continue;
-            }
-            links.push(Wikilink {
-                label: target,
-                target_page_id,
-            });
         }
         Ok(links)
     }
@@ -543,15 +591,20 @@ impl MemoryDB {
 /// concept link is dropped when its label (case-insensitive) or its resolved
 /// target is already present.
 pub(crate) fn merge_okf_links(links: &mut Vec<Wikilink>, okf_links: Vec<Wikilink>) {
+    use std::collections::HashSet;
+    let mut labels: HashSet<_> = links.iter().map(|l| l.label.to_lowercase()).collect();
+    let mut targets: HashSet<_> = links.iter().filter_map(|l| l.target_page_id.clone()).collect();
     for link in okf_links {
         let key = link.label.to_lowercase();
-        let duplicate = links.iter().any(|existing| {
-            existing.label.to_lowercase() == key
-                || (link.target_page_id.is_some() && existing.target_page_id == link.target_page_id)
-        });
-        if !duplicate {
-            links.push(link);
+        if labels.contains(&key) || link.target_page_id.as_ref().is_some_and(|id| targets.contains(id)) {
+            continue;
         }
+        // Do not reserve either key for a rejected candidate.
+        labels.insert(key);
+        if let Some(id) = &link.target_page_id {
+            targets.insert(id.clone());
+        }
+        links.push(link);
     }
 }
 
