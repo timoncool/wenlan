@@ -28,11 +28,12 @@ pub(in crate::project_batch) fn unresolved_reason(
         let unit = base.join(pass.to_string());
         if !unit.try_exists()? { continue; }
         let grouped = unit.join("group").try_exists()?;
-        let physical = if grouped {
+        let (physical, member) = if grouped {
             let input = read::<V>(&unit.join("input"))?;
-            pack::bound_member(&unit, &input)?.0
+            let (path, request, index) = pack::bound_member(&unit, &input)?;
+            (path, Some((request, index)))
         } else {
-            unit.clone()
+            (unit.clone(), None)
         };
         if physical.join("transport-hold").try_exists()? { return Ok("payment_unknown"); }
         if missing_receipt(&physical)? { return Ok("attempt_without_receipt"); }
@@ -45,7 +46,20 @@ pub(in crate::project_batch) fn unresolved_reason(
         return Ok(match verdict["status"].as_str() {
             Some("provider_refused") => "provider_refused",
             Some("held") => match verdict["reason"].as_str().unwrap_or_default() {
-                "unaccounted source part 1" => "unaccounted",
+                "unaccounted source part 1" => {
+                    let (request, index) = match member {
+                        Some(pair) => pair,
+                        None => (read::<V>(&unit.join("input"))?, 0),
+                    };
+                    let (proof, bytes) = verified_reply(&physical, &request)?;
+                    ensure!(proof["http"] == 200 && proof["reply"] == verdict["reply"],
+                        "unverified gap receipt");
+                    let raw: V = serde_json::from_slice(&bytes)?;
+                    let (slots, _, _) = contract::decode(&json!({
+                        "response":{"body":raw,"status_code":200},"error":null
+                    }))?;
+                    gap_kind(slots.get(slot(index)).context("missing gap slot")?)
+                },
                 "invalid source or line" => "invalid_evidence",
                 "incomplete response" => "incomplete",
                 "missing or contradictory section account" => "section_error",
@@ -67,6 +81,25 @@ pub(in crate::project_batch) fn unresolved_reason(
     if lane.join("incomplete").try_exists()? { return Ok("incomplete"); }
     if lane.join("format-hold").try_exists()? { return Ok("format_hold"); }
     Ok("no_repair_record")
+}
+
+// A skip needs source context; re-sending an item rejected for grounding
+// needs different feedback. Neither is accepted coverage.
+fn gap_kind(value: &V) -> &'static str {
+    match value["items"].as_array() {
+        Some(items) if !items.is_empty() => "claims_without_coverage",
+        Some(_) if value["reason"].as_str().is_some_and(|s| !s.trim().is_empty()) => "explicit_skip",
+        Some(_) => "empty_without_reason",
+        None => "section_gap",
+    }
+}
+
+#[test]
+fn gaps_keep_skips_separate_from_rejected_claims() {
+    assert_eq!(gap_kind(&json!({"items":[],"reason":"private"})), "explicit_skip");
+    assert_eq!(gap_kind(&json!({"items":[],"reason":" "})), "empty_without_reason");
+    assert_eq!(gap_kind(&json!({"items":[{}]})), "claims_without_coverage");
+    assert_eq!(gap_kind(&json!({"lines_000001_000012":{"items":[]}})), "section_gap");
 }
 
 // A crash after reserving work can leave neither a receipt nor an explicit
