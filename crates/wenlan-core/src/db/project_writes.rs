@@ -654,9 +654,29 @@ async fn local_db() -> (MemoryDB, tempfile::TempDir) {
     (db, dir)
 }
 
+pub(super) const CLEAR_ENTITY_SQL: &str = "UPDATE memories SET entity_id = NULL
+    WHERE source = 'memory' AND source_id = ?1 AND entity_id IS NOT NULL";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn clearing_entities_never_fires_update_on_already_empty_chunks() -> anyhow::Result<()> {
+        let (db, _dir) = local_db().await;
+        let conn = db.conn.lock().await;
+        conn.execute_batch(
+            "CREATE TEMP TABLE memories(source TEXT, source_id TEXT, entity_id TEXT);
+             INSERT INTO memories VALUES ('memory','a',NULL),('memory','a',''),
+               ('memory','a','x'),('memory','b','y'),('episode','a','z');
+             CREATE TEMP TRIGGER no_redundant_update BEFORE UPDATE ON memories
+               WHEN OLD.entity_id IS NULL OR OLD.source_id != 'a' OR OLD.source != 'memory'
+               BEGIN SELECT RAISE(ABORT, 'unexpected invalidation'); END;"
+        ).await?;
+        assert_eq!(conn.execute(CLEAR_ENTITY_SQL, ["a"]).await?, 2);
+        assert_eq!(conn.execute(CLEAR_ENTITY_SQL, ["a"]).await?, 0);
+        Ok(())
+    }
 
     // Local A/B harness. Never run migrations or embedding recovery on the
     // observed database. Expected answers are scored only AFTER fact_context.

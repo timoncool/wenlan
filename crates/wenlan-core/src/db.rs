@@ -36725,9 +36725,10 @@ impl MemoryDB {
             libsql::params![source_id],
         )
         .await?;
+        // Even NULL -> NULL fires the per-row parity generation trigger.
+        // Retraction and entity/observation cleanup above are unconditional.
         project_writes::execute(conn,
-            "UPDATE memories SET entity_id = NULL
-             WHERE source = 'memory' AND source_id = ?1",
+            project_writes::CLEAR_ENTITY_SQL,
             libsql::params![source_id],
         )
         .await?;
