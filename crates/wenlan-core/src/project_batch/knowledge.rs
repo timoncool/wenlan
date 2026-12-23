@@ -43,6 +43,44 @@ struct Pages(
     BTreeMap<String, BTreeSet<Edge>>,
     BTreeSet<(String, String)>,
 );
+
+fn render_page(
+    kind: &str, name: &str, project: &str, lines: &BTreeSet<String>, edges: Option<&BTreeSet<Edge>>,
+) -> (String, V) {
+    let mut graph = json!({"version":1,"edges":edges.cloned().unwrap_or_default()});
+    if edges.is_some_and(|e| !e.is_empty()) {
+        graph["vocabulary"] = json!("software-v2");
+        graph["projection"] = json!("tracked-assertion-refresh-v1");
+    }
+    let mut text = format!(
+        "---\ntitle: {}\ntype: {kind}\ntags: [{}]\nwenlan_batch: {graph}\n---\n\n# {}\n",
+        json!(page_title(name)), json!(project), display_name(name)
+    );
+    for line in lines {
+        text.push_str("\n- ");
+        text.push_str(line);
+        text.push('\n');
+    }
+    (text, graph)
+}
+
+// A failed legacy publication could leave pages newer than the manifest.
+// Recover only a byte-exact earlier rendering from the newly verified claims:
+// do not trust a tag, an edited header, free text, or an invented edge.
+fn earlier_rendering(
+    bytes: &[u8], kind: &str, name: &str, project: &str,
+    lines: &BTreeSet<String>, edges: Option<&BTreeSet<Edge>>,
+) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else { return false };
+    let prior: BTreeSet<_> = text.lines().filter_map(|s| s.strip_prefix("- "))
+        .map(str::to_owned).collect();
+    if prior.is_empty() || !prior.is_subset(lines) {
+        return false;
+    }
+    let hashes = prior.iter().map(sha).collect::<HashSet<_>>();
+    let selected = edges.map(|es| es.iter().filter(|e| hashes.contains(&e.line_hash)).cloned().collect());
+    render_page(kind, name, project, &prior, selected.as_ref()).0.as_bytes() == bytes
+}
 impl Pages {
     fn add(&mut self, k: &str, name: &str, line: String) {
         let key = (k.into(), name.into());
@@ -155,6 +193,7 @@ impl Pages {
         fs::create_dir_all(&dir)?;
         let mut manifest = BTreeMap::new();
         let receipt = root.join("knowledge-map.json");
+        let recover = !incremental && std::env::var("WENLAN_RECOVER_PROJECTION").as_deref() == Ok("1");
         let previous: BTreeMap<String, String> = if receipt.exists() {
             read(&receipt)?
         } else {
@@ -182,20 +221,7 @@ impl Pages {
                 } else {
                     None
                 };
-                let mut graph = json!({"version":1,"edges":edges.cloned().unwrap_or_default()});
-                if edges.is_some_and(|e| !e.is_empty()) {
-                    graph["vocabulary"] = json!("software-v2");
-                    graph["projection"] = json!("tracked-assertion-refresh-v1");
-                }
-                let mut text = format!(
-                "---\ntitle: {}\ntype: {kind}\ntags: [{}]\nwenlan_batch: {graph}\n---\n\n# {}\n",
-                json!(page_title(name)),
-                json!(project),
-                display_name(name)
-            );
-                for line in lines {
-                    text += &format!("\n- {line}\n")
-                }
+                let (text, graph) = render_page(kind, name, project, lines, edges);
                 let (concept, _) =
                     okf::parse_concept(&dir, &file, &text).map_err(anyhow::Error::msg)?;
                 ensure!(
@@ -210,34 +236,57 @@ impl Pages {
                     concept.is_deprecated()
                 );
                 let hash = sha(&text);
-                if file.exists() {
-                    let old = sha(fs::read(&file)?);
-                    ensure!(
-                        old == hash || previous.get(&id) == Some(&old),
-                        "edited knowledge page protected"
-                    );
+                let mut interrupted = None;
+                if file.try_exists()? {
+                    ensure!(file.symlink_metadata()?.is_file(), "invalid page path {id}");
+                    let bytes = fs::read(&file)?;
+                    let old = sha(&bytes);
+                    if old != hash && previous.get(&id) != Some(&old) {
+                        ensure!(recover && earlier_rendering(&bytes, kind, name, project, lines, edges),
+                                "edited knowledge page protected: {id}");
+                        interrupted = Some(old);
+                    }
                 }
-                Ok((id, hash, file, text))
+                Ok((id, hash, file, text, interrupted))
             })
             .collect::<Result<Vec<_>>>()?;
-        for (id, hash, _, _) in &work {
+        for (id, hash, _, _, _) in &work {
             manifest.insert(id.clone(), hash.clone());
         }
         ensure!(
             previous.keys().all(|id| manifest.contains_key(id)),
             "refusing to orphan existing pages"
         );
+        let recovery = root.join("interrupted-projections");
+        let restored = work.iter().filter(|w| w.4.is_some()).count();
+        if restored > 0 {
+            fs::create_dir_all(&recovery)?;
+            ensure!(recovery.symlink_metadata()?.is_dir(), "unsafe recovery path");
+            eprintln!("preserving {restored} verified earlier projections");
+        }
         work.par_iter()
-            .try_for_each(|(id, hash, path, text)| -> Result<()> {
-                if path.exists() && fs::read(path)? == text.as_bytes() {
-                    return Ok(());
-                }
-                if path.exists() {
-                    let current = sha(fs::read(path)?);
+            .try_for_each(|(id, _hash, path, text, interrupted)| -> Result<()> {
+                if path.try_exists()? {
+                    ensure!(path.symlink_metadata()?.is_file(), "invalid page path {id}");
+                    let bytes = fs::read(path)?;
+                    if bytes == text.as_bytes() {
+                        return Ok(());
+                    }
+                    let current = sha(&bytes);
                     ensure!(
-                        &current == hash || previous.get(id) == Some(&current),
+                        previous.get(id) == Some(&current) || interrupted.as_ref() == Some(&current),
                         "edited during publication"
                     );
+                    if interrupted.as_ref() == Some(&current) {
+                        let backup = recovery.join(format!("{id}-{current}.md"));
+                        if !backup.try_exists()? {
+                            let mut original = NamedTempFile::new_in(&recovery)?;
+                            original.write_all(&bytes)?;
+                            original.as_file().sync_all()?;
+                            original.persist_noclobber(&backup)?;
+                        }
+                        ensure!(fs::read(&backup)? == bytes, "backup mismatch {id}");
+                    }
                 }
                 let mut f = NamedTempFile::new_in(&dir)?;
                 f.write_all(text.as_bytes())?;
@@ -245,13 +294,76 @@ impl Pages {
                 f.persist(path)?;
                 Ok(())
             })?;
-        ensure!(
-            okf::scan_concepts(&dir).len() == manifest.len(),
-            "OKF source inventory mismatch"
-        );
+        let scan = okf::scan_projection(&dir, &manifest);
+        ensure!(scan.unresolved.is_empty()
+                && scan.concepts.iter().map(|(id, _)| id).eq(manifest.keys()),
+            "OKF source inventory mismatch: scanned {}, expected {}, unresolved {}",
+            scan.concepts.len(), manifest.len(), scan.unresolved.len());
         save(&receipt, &manifest)?;
         Ok(manifest.len())
     }
+}
+
+#[test]
+fn large_okf_topics_require_the_matching_project_digest() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut pages = Pages::default();
+    let id = page_id("topic", "Long report");
+    let dir = root.join("knowledge");
+    let path = dir.join(format!("{id}.md"));
+    let long = "Evidence for a real project decision. ".repeat(31_000);
+    pages.add("topic", "Long report", long.clone());
+    assert_eq!(pages.write(root, "test")?, 1);
+    assert!(path.metadata()?.len() > crate::sources::directory::MAX_TEXT_SIZE);
+    assert!(crate::sources::directory::scan_directory(&dir).is_empty());
+    assert_eq!(okf::scan_concepts(&dir), vec![(id, path.clone())]);
+    let result = okf::concept_file_to_documents("test", &path, &dir, None);
+    assert!(matches!(result, okf::ConceptOutcome::Ingested { .. }));
+    assert!(fs::read_to_string(&path)?.contains(&long));
+    fs::OpenOptions::new().append(true).open(&path)?.write_all(b"modified")?;
+    assert!(okf::scan_concepts(&dir).is_empty());
+    assert!(!matches!(okf::concept_file_to_documents("test", &path, &dir, None),
+        okf::ConceptOutcome::Ingested { .. }));
+    Ok(())
+}
+
+#[test]
+fn interrupted_replay_preserves_proven_subsets_and_blocks_local_edits() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut pages = Pages::default();
+    let id = page_id("topic", "Replay");
+    let path = root.join("knowledge").join(format!("{id}.md"));
+    pages.add("topic", "Replay", "first".into());
+    let edge = Edge { subject: "A".into(), predicate: "uses".into(), object: "B".into(),
+        state: "observed".into(), line_hash: sha("first") };
+    pages.1.entry("Replay".into()).or_default().insert(edge);
+    pages.write(root, "test")?;
+    let receipt = root.join("knowledge-map.json");
+    let old = fs::read(&receipt)?;
+    pages.add("topic", "Replay", "second".into());
+    pages.write(root, "test")?;
+    let interrupted = fs::read(&path)?;
+    fs::write(&receipt, &old)?;
+    pages.add("topic", "Replay", "third".into());
+    temp_env::with_var("WENLAN_RECOVER_PROJECTION", None::<&str>, || {
+        assert!(pages.write(root, "test").is_err());
+    });
+    temp_env::with_var("WENLAN_RECOVER_PROJECTION", Some("1"), || -> Result<()> {
+        let mut edited = interrupted.clone();
+        edited.extend_from_slice(b"\n- independent change\n");
+        fs::write(&path, &edited)?;
+        assert!(pages.write(root, "test").is_err());
+        assert_eq!(fs::read(&path)?, edited);
+        assert_eq!(fs::read(&receipt)?, old);
+        fs::write(&path, &interrupted)?;
+        pages.write(root, "test")?;
+        let backup = root.join("interrupted-projections").join(format!("{id}-{}.md", sha(&interrupted)));
+        assert_eq!(fs::read(backup)?, interrupted);
+        assert!(fs::read_to_string(&path)?.contains("- third"));
+        Ok(())
+    })
 }
 
 #[test]

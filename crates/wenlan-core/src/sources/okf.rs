@@ -569,7 +569,9 @@ pub fn concept_file_to_documents(
     if !metadata.is_file() {
         return ConceptOutcome::Skipped("path is not a regular file".to_string());
     }
-    if metadata.len() > crate::sources::directory::MAX_TEXT_SIZE {
+    if metadata.len() > crate::sources::directory::MAX_TEXT_SIZE
+        && !large_projection(bundle_root, abs_path, None)
+    {
         return ConceptOutcome::Skipped(format!(
             "oversized .md file: {} bytes exceeds {} bytes",
             metadata.len(),
@@ -582,6 +584,11 @@ pub fn concept_file_to_documents(
         Err(err) => return ConceptOutcome::Error(format!("read failed: {err}")),
     };
     let content_hash = crate::sources::directory::sha256_hex(&bytes);
+    if bytes.len() as u64 > crate::sources::directory::MAX_TEXT_SIZE
+        && !matches_projection(bundle_root, abs_path, &content_hash, None)
+    {
+        return ConceptOutcome::Error("large project page changed while reading".into());
+    }
     let content = crate::sources::directory::decode_text_bytes(&bytes);
 
     // Self-recapture exclusion, mirroring `obsidian::note_to_documents`: a
@@ -667,9 +674,57 @@ fn scan_bundle_with(
     bundle_root: &Path,
     read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
 ) -> ConceptScan {
+    scan_checked_bundle(bundle_root, read, None)
+}
+
+type Projection = std::collections::BTreeMap<String, String>;
+
+// A new projection is not published until the inventory matches. The publisher
+// alone may supply its authenticated map; readers use only the committed map.
+pub(crate) fn scan_projection(root: &Path, pending: &Projection) -> ConceptScan {
+    scan_checked_bundle(root, |p| std::fs::read(p), Some(pending))
+}
+
+fn projection_id<'a>(root: &Path, path: &'a Path) -> Option<&'a str> {
+    if root.file_name()?.to_str()? != "knowledge" || path.parent()? != root {
+        return None;
+    }
+    let id = path.file_name()?.to_str()?.strip_suffix(".md")?;
+    let suffix = id.strip_prefix("topic-").or_else(|| id.strip_prefix("entity-"))?;
+    (suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit())).then_some(id)
+}
+
+fn matches_projection(root: &Path, path: &Path, hash: &str, pending: Option<&Projection>) -> bool {
+    let Some(id) = projection_id(root, path) else { return false };
+    match pending {
+        Some(map) => map.get(id).is_some_and(|h| h == hash),
+        None => crate::project_batch::check_receipt(root, id, hash).is_ok(),
+    }
+}
+
+fn large_projection(root: &Path, path: &Path, pending: Option<&Projection>) -> bool {
+    use sha2::{Digest, Sha256};
+    if projection_id(root, path).is_none()
+        || !path.symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).is_ok()
+        && matches_projection(root, path, &format!("{:x}", hasher.finalize()), pending)
+}
+
+fn scan_checked_bundle(
+    bundle_root: &Path,
+    read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+    pending: Option<&Projection>,
+) -> ConceptScan {
     let mut exported: HashMap<std::path::PathBuf, bool> = HashMap::new();
     let mut scan = ConceptScan::default();
-    for path in crate::sources::directory::scan_directory(bundle_root) {
+    for path in crate::sources::directory::scan_with_overflow(bundle_root, &|p| {
+        large_projection(bundle_root, p, pending)
+    }) {
         if is_reserved(&path) || under_wenlan_export(bundle_root, &path, &mut exported) {
             continue;
         }

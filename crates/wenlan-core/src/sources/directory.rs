@@ -49,6 +49,15 @@ const SKIP_DIRS: &[&str] = &[
 /// # Returns
 /// A vector of `PathBuf` to all indexable files found, sorted.
 pub fn scan_directory(root: &Path) -> Vec<PathBuf> {
+    scan_with_overflow(root, &|_| false)
+}
+
+/// Only a native OKF inventory can attest a large, flat project projection.
+/// Preserve ordinary Directory limits and all traversal guards.
+pub(super) fn scan_with_overflow(
+    root: &Path,
+    overflow: &(dyn Fn(&Path) -> bool + Sync),
+) -> Vec<PathBuf> {
     let mut results = Vec::new();
 
     // If root is a file, yield it as-is.
@@ -62,7 +71,7 @@ pub fn scan_directory(root: &Path) -> Vec<PathBuf> {
         return results;
     }
 
-    walk_recursive(root, root, &mut results);
+    walk_recursive(root, root, &mut results, overflow);
     results.sort();
     results
 }
@@ -149,7 +158,7 @@ fn entry_name_allowed(name: &std::ffi::OsStr, directory: bool) -> bool {
         && !(directory && name.to_str().is_some_and(|n| SKIP_DIRS.contains(&n)))
 }
 
-fn walk_recursive(root: &Path, dir: &Path, results: &mut Vec<PathBuf>) {
+fn walk_recursive(root: &Path, dir: &Path, results: &mut Vec<PathBuf>, overflow: &(dyn Fn(&Path) -> bool + Sync)) {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
@@ -173,7 +182,7 @@ fn walk_recursive(root: &Path, dir: &Path, results: &mut Vec<PathBuf>) {
                 }
                 if meta.is_dir() {
                     Some(rayon::iter::Either::Left(path))
-                } else if meta.is_file() && indexable_size(&path, meta.len()) {
+                } else if meta.is_file() && (indexable_size(&path, meta.len()) || overflow(&path)) {
                     Some(rayon::iter::Either::Right(path))
                 } else {
                     None
@@ -182,7 +191,7 @@ fn walk_recursive(root: &Path, dir: &Path, results: &mut Vec<PathBuf>) {
             .partition_map(|entry| entry);
         results.extend(files);
         for path in folders {
-            walk_recursive(root, &path, results);
+            walk_recursive(root, &path, results, overflow);
         }
         return;
     }
@@ -193,7 +202,7 @@ fn walk_recursive(root: &Path, dir: &Path, results: &mut Vec<PathBuf>) {
             if !directory_path_is_allowed(root, &path, true) {
                 continue;
             }
-            walk_recursive(root, &path, results);
+            walk_recursive(root, &path, results, overflow);
         }
 
         // If it's a file, check if it's indexable.
