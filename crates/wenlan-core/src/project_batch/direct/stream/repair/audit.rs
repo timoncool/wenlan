@@ -118,15 +118,15 @@ fn check_dir(
     src: &[V],
     stats: &mut Stats,
     candidates: &mut Vec<V>,
-) -> Result<()> {
+) -> Result<Option<(String, String)>> {
     let grouped = dir.join("group").try_exists()?;
     let verdict = dir.join(if grouped { "group-review" } else { "review.v3" });
     if !verdict.try_exists()? {
-        return Ok(());
+        return Ok(None);
     }
     let review: V = read(&verdict)?;
     if review["status"] != "held" {
-        return Ok(());
+        return Ok(None);
     }
     let req: V = read(&dir.join("input"))?;
     ensure!(
@@ -159,12 +159,16 @@ fn check_dir(
         "unverified response"
     );
     count(stats, "held");
+    let link = Some((
+        req["work_id"].as_str().context("work id")?.to_owned(),
+        req["metadata"]["parent"].as_str().context("parent id")?.to_owned(),
+    ));
     let raw: V = serde_json::from_slice(&bytes)?;
     let Ok((slots, _, _)) =
         contract::decode(&json!({"response":{"body":raw,"status_code":200},"error":null}))
     else {
         count(stats, "undecodable");
-        return Ok(());
+        return Ok(link);
     };
     ensure!(
         slots
@@ -180,10 +184,30 @@ fn check_dir(
             "reply":proof["reply"],"slot":slot(index)});
         candidates.push(item);
     }
-    Ok(())
+    Ok(link)
 }
 
-fn packet(root: &Path, p: &Packet, pass: usize) -> Result<(Stats, Vec<V>)> {
+// Compare only within one source position. Preserve the selected reply's
+// original multiplicity and provenance, not extra votes from earlier tries.
+fn merge_previous(rows: &mut Vec<V>, older: Vec<V>) {
+    let seen: std::collections::HashSet<_> =
+        rows.iter().map(|r| r["checked"].to_string()).collect();
+    rows.extend(older.into_iter().filter(|r| !seen.contains(&r["checked"].to_string())));
+}
+
+#[test]
+fn previous_evidence_is_not_a_second_vote() {
+    let row = |line, pass| json!({"checked":{"line":line},"origin":{"pass":pass}});
+    let mut rows = vec![row(1,4)];
+    merge_previous(&mut rows, vec![row(1,3),row(2,3),row(2,3)]);
+    merge_previous(&mut rows, vec![row(2,2),row(3,2)]);
+    assert_eq!(rows, vec![row(1,4),row(2,3),row(2,3),row(3,2)]);
+    let mut empty = vec![];
+    merge_previous(&mut empty, vec![row(1,3)]);
+    assert_eq!(empty, vec![row(1,3)]);
+}
+
+fn packet(root: &Path, p: &Packet, pass: usize, history: bool) -> Result<(Stats, Vec<V>)> {
     let mut stats = Stats::new();
     let mut items = Vec::new();
     let mut held = BTreeMap::new();
@@ -226,8 +250,23 @@ fn packet(root: &Path, p: &Packet, pass: usize) -> Result<(Stats, Vec<V>)> {
         Ok(())
     })?;
     for (pos, dir) in held {
-        check_dir(&dir, &p.digest, pos, pass, &src, &mut stats, &mut items)
+        let mut rows = Vec::new();
+        let link = check_dir(&dir, &p.digest, pos, pass, &src, &mut stats, &mut rows)
             .with_context(|| format!("position {}", pos + 1))?;
+        if let (true, Some((_, mut parent))) = (history, link) {
+            ensure!(pass == OPERATOR_PASS, "history requires terminal review");
+            for prior in (2..pass).rev() {
+                let path = dir.with_file_name(prior.to_string());
+                let mut older = Vec::new();
+                let (work, next) = check_dir(
+                    &path, &p.digest, pos, prior, &src, &mut Stats::new(), &mut older,
+                )?.context("unverified earlier repair")?;
+                ensure!(work == parent, "unrelated earlier repair");
+                merge_previous(&mut rows, older);
+                parent = next;
+            }
+        }
+        items.extend(rows);
     }
     Ok((stats, items))
 }
@@ -239,7 +278,7 @@ pub(in crate::project_batch) fn partial_rows(
     root: &Path,
     p: &Packet,
 ) -> Result<BTreeMap<usize, Vec<V>>> {
-    let (_, items) = packet(root, p, OPERATOR_PASS)?;
+    let (_, items) = packet(root, p, OPERATOR_PASS, true)?;
     let mut by_position = BTreeMap::<usize, Vec<V>>::new();
     for item in items {
         let pos = item["origin"]["position"]
@@ -282,7 +321,7 @@ pub fn audit_repairs(root: &Path, pass: usize, save_review: bool) -> Result<V> {
         .packets
         .par_iter()
         .enumerate()
-        .map(|(i, p)| packet(root, p, pass).with_context(|| format!("packet {}", i + 1)))
+        .map(|(i, p)| packet(root, p, pass, false).with_context(|| format!("packet {}", i + 1)))
         .collect::<Result<Vec<_>>>()?;
     let (packets, items): (Vec<_>, Vec<_>) = packets.into_iter().unzip();
     ensure!(

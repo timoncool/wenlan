@@ -546,8 +546,14 @@ Unanchored ranges, unsupported neighbours and rejected edges stay held.
 The command does not alter the verdict, coverage, original files or pages.
 
 Normal local materialization also rechecks individual claims from held
-fourth attempts, directly from the original request and paid receipt. It
-never trusts an exported review file. Claims that pass independently carry
+fourth attempts and their held ancestors (rounds three and two), directly
+from each original request and paid receipt. Only a held final slot opens
+that chain. Every parent ID must match; changed or missing ancestry aborts
+the rebuild rather than silently publishing unrelated evidence. The newest
+reply containing an identical checked item (including evidence and edges)
+wins within that source position. Pass-specific audits still show every
+occurrence. Materialization never trusts an exported review file.
+Claims that pass independently carry
 a partial-source label and reply digest in their evidence. Adjacent rejected
 claims and unsupported links do not inherit that verdict. An accepted
 interval must not overlap a partial source. `partial_positions` is a
