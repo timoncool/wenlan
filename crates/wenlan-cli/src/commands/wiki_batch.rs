@@ -284,24 +284,51 @@ pub async fn run(args: Batch) -> Result<()> {
                 // A slot can produce at most one accepted result. This also bounds
                 // the backlog when the (independent) local database is offline.
                 let capacity = route.iter().map(|p| p.2).sum::<usize>().max(width);
-                let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+                let (tx, mut rx) = tokio::sync::mpsc::channel(capacity);
                 let (complete_tx, mut complete_rx) =
                     tokio::sync::mpsc::unbounded_channel::<usize>();
                 let primary = project_batch::PrimaryRunner::acquire(&root)?;
                 let original_route = route.clone();
                 let local_queue = async {
-                    let project = root.clone();
-                    let (_exclusive, writer) = tokio::task::spawn_blocking(move || -> Result<_> {
-                        let guard = project_batch::ProjectWriter::exclusive(&project)?;
-                        let writer = project_batch::ProjectWriter::open(&project, packet)?;
-                        Ok((guard, writer))
-                    })
-                    .await??;
-                    anyhow::ensure!(
-                        writer.route(packet, through_packet.unwrap_or(packet))? == original_route,
-                        "route changed during takeover"
-                    );
-                    publish_ready(&root, space, writer, rx).await
+                    let local = async {
+                        let project = root.clone();
+                        let (exclusive, writer) =
+                            tokio::task::spawn_blocking(move || -> Result<_> {
+                                let guard = project_batch::ProjectWriter::exclusive(&project)?;
+                                let writer = project_batch::ProjectWriter::open(&project, packet)?;
+                                Ok((guard, writer))
+                            })
+                            .await??;
+                        anyhow::ensure!(
+                            writer.route(packet, through_packet.unwrap_or(packet))?
+                                == original_route,
+                            "route changed during takeover"
+                        );
+                        publish_ready(&root, space, exclusive, writer, &mut rx).await
+                    }
+                    .await;
+                    if let Err(error) = local {
+                        // A local I/O failure must not close the HTTP workers' channel.
+                        // An accepted receipt is durable before its notification.
+                        eprintln!("publication failed; retaining receipts for replay: {error}");
+                        while rx.recv().await.is_some() {}
+                        let project = root.clone();
+                        let stats = tokio::task::spawn_blocking(move || -> Result<_> {
+                            let _lease = project_batch::ProjectWriter::exclusive(&project)?;
+                            anyhow::ensure!(
+                                project_batch::ProjectWriter::planned_route(
+                                    &project,
+                                    packet,
+                                    through_packet.unwrap_or(packet)
+                                )? == original_route,
+                                "route changed before replay"
+                            );
+                            project_batch::materialize(&project)
+                        })
+                        .await??;
+                        return sync_snapshot(&root, space, stats).await;
+                    }
+                    local
                 };
                 let fix_tx = tx.clone();
                 let network = async {
@@ -345,6 +372,10 @@ pub async fn run(args: Batch) -> Result<()> {
                             .map_err(|_| anyhow::anyhow!("validation worker closed"))?;
                         stats.push(serde_json::json!({"packet":n,"result":result}));
                     }
+                    // Every outstanding HTTP call now owns a durable interval.
+                    // There can be no more allocation in this run. Do not hold
+                    // the producer lease for unrelated, slow responses.
+                    drop(primary);
                     let finished = sliding.finish().await?;
                     if let Some(e) = failure {
                         return Err(e);
@@ -534,13 +565,17 @@ async fn apply_once(root: &std::path::Path, space: &str) -> Result<serde_json::V
 async fn publish_ready(
     root: &std::path::Path,
     space: &str,
+    exclusive: std::fs::File,
     mut writer: project_batch::ProjectWriter,
-    mut rx: tokio::sync::mpsc::Receiver<project_batch::Verified>,
+    rx: &mut tokio::sync::mpsc::Receiver<project_batch::Verified>,
 ) -> Result<serde_json::Value> {
     // Immutable receipts are the durable queue. The DB consumer gets a
     // coalesced generation notification, never ownership of the producer.
     let (dirty, mut events) = tokio::sync::watch::channel(writer.stats());
     let publish = async {
+        // The database consumes snapshots. It does not own publication and
+        // must never hold up the next producer while it drains its backlog.
+        let _writer_lease = exclusive;
         let dirty = dirty;
         while let Some(first) = rx.recv().await {
             let now = std::time::Instant::now();
