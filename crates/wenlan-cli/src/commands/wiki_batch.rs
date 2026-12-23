@@ -186,6 +186,10 @@ enum Action {
     },
     /// Materialize verified knowledge and synchronize it with a local Wenlan Space.
     Apply {
+        /// Resume the already published generation after a local daemon restart.
+        /// Pass the SHA-256 of knowledge-map.json. Never submits provider work.
+        #[arg(long, conflicts_with = "follow_packet")]
+        resume_map: Option<String>,
         /// Watch accepted direct replies through a single packet, without paid API access.
         #[arg(long)]
         follow_packet: Option<usize>,
@@ -553,6 +557,20 @@ pub async fn run(args: Batch) -> Result<()> {
         Action::Apply {
             target_space: space,
             follow_packet,
+            resume_map: Some(expected),
+        } => {
+            anyhow::ensure!(follow_packet.is_none() && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1"),
+                "resume requires dedicated local import");
+            let _exclusive = project_batch::ProjectWriter::exclusive(&root)?;
+            verify_resume_map(&root, &expected)?;
+            let result = sync_snapshot(&root, &space, serde_json::json!({"resumed_map":expected})).await?;
+            verify_resume_map(&root, &expected)?;
+            result
+        }
+        Action::Apply {
+            target_space: space,
+            follow_packet,
+            resume_map: None,
         } => match follow_packet {
             Some(packet) => follow_packet_until_done(&root, &space, packet).await?,
             None => apply_once(&root, &space).await?,
@@ -671,6 +689,31 @@ mod project_retry_tests {
     }
 }
 
+#[test]
+fn resume_requires_exact_published_generation() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let expected = format!("{:X}", Sha256::digest(b"{}"));
+    std::fs::write(root.join("knowledge-map.json"), b"{}")?;
+    assert!(verify_resume_map(root, &expected).is_err());
+    std::fs::create_dir(root.join("knowledge"))?;
+    verify_resume_map(root, &expected)?;
+    std::fs::write(root.join("knowledge-map.json"), b"{ }")?;
+    assert!(verify_resume_map(root, &expected).is_err());
+    Ok(())
+}
+
+fn verify_resume_map(root: &std::path::Path, expected: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let path = root.join("knowledge-map.json");
+    anyhow::ensure!(path.symlink_metadata()?.is_file() && root.join("knowledge").symlink_metadata()?.is_dir(),
+        "expected a local published generation");
+    let actual = format!("{:x}", Sha256::digest(std::fs::read(path)?));
+    anyhow::ensure!(actual.eq_ignore_ascii_case(expected), "knowledge generation changed");
+    Ok(())
+}
+
 async fn sync_snapshot(
     root: &std::path::Path,
     space: &str,
@@ -679,12 +722,15 @@ async fn sync_snapshot(
     anyhow::ensure!(!space.trim().is_empty(), "empty Space");
     let client = crate::client::WenlanClient::for_project_import(space)?;
     let dir = root.join("knowledge").canonicalize()?;
-    let source = super::ingest::register_source(
-        &client,
-        super::ingest::SourceKind::Okf,
-        &dir.to_string_lossy(),
-    )
-    .await?;
+    let source = if result.get("resumed_map").is_some() {
+        client.list_sources().await?.into_iter()
+            .find(|s| s.path == dir && s.source_type == wenlan_types::sources::SourceType::Okf)
+            .ok_or_else(|| anyhow::anyhow!("not an existing OKF source"))?
+    } else {
+        super::ingest::register_source(
+            &client, super::ingest::SourceKind::Okf, &dir.to_string_lossy(),
+        ).await?
+    };
     anyhow::ensure!(
         source.space.as_deref() == Some(space),
         "source registered in a different Space"
