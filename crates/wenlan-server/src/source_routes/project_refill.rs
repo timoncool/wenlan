@@ -127,7 +127,12 @@ pub(in crate::source_routes) async fn resume(
         || source.file_count as usize != cursor.files
         || cursor.waiting <= limit
         || cursor.candidates.len() < limit
-        || db.count_unprepared_documents_for_source(&source.id).await? != 0
+        // A newer page is on disk but its matching map has not swapped in.
+        // It remains outstanding; it is not a runnable worker. Do not lose
+        // the validated cursor and walk the entire tree on every refill.
+        || db.count_unprepared_documents_for_source(&source.id).await?
+            != db.awaiting_project_manifest(&source.id).await?
+        || db.project_sync_pause(&source.id, true).await?.is_some()
         || db.count_exhausted_documents_for_source(&source.id).await? != 0
     {
         return Ok(None);

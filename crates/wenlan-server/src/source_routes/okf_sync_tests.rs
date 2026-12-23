@@ -287,7 +287,12 @@ async fn project_refill_rechecks_hashes_and_never_declares_completion_from_cache
         let db = db.clone();
         async move { db.dequeue_document(SOURCE_ID, &file).await.unwrap(); }
     };
-    for mode in ["manifest", "bytes", "complete"] {
+    for mode in ["manifest", "bytes", "complete", "waiting-receipt"] {
+        if mode == "waiting-receipt" {
+            db.enqueue_document(SOURCE_ID, "waiting", Some("unknown")).await.unwrap();
+            db.mark_paused(SOURCE_ID, "waiting", "missing or stale project receipt", None)
+                .await.unwrap();
+        }
         let first = scan().await.unwrap();
         assert_eq!(first.stats.waiting_files, Some(3));
         let current = loaded_source();
@@ -315,6 +320,10 @@ async fn project_refill_rechecks_hashes_and_never_declares_completion_from_cache
                 drain(step.queued_paths[0].clone()).await;
             }
             assert!(next(loaded_source()).await.is_none(), "final window requires full scan");
+        }
+        if mode == "waiting-receipt" {
+            assert_eq!(db.awaiting_project_manifest(SOURCE_ID).await.unwrap(), 1);
+            db.dequeue_document(SOURCE_ID, "waiting").await.unwrap();
         }
         assert_eq!(db.count_unprepared_documents_for_source(SOURCE_ID).await.unwrap(), 0);
     }

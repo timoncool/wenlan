@@ -547,7 +547,7 @@ pub(super) async fn sync_okf_mode(
     // bundle that imported nothing. `finalize_sync` folds them into `errors`.
     let exhausted = db.count_exhausted_documents_for_source(&id).await?;
     let stats = finalize_sync(
-        db,
+        db.clone(),
         &id,
         concepts.len(),
         ingested,
@@ -562,7 +562,11 @@ pub(super) async fn sync_okf_mode(
         }),
     )
     .await?;
-    if stats.errors == 0 && stats.paused.is_none() && waiting > batch_limit {
+    // finalize_sync includes pauses from unrelated sources. This continuation
+    // belongs only to this project, and will recheck the map and page bytes.
+    if stats.errors == 0 && inventory.is_some() && waiting > batch_limit
+        && db.project_sync_pause(&id, true).await?.is_none()
+    {
         if let Some(cache) = inventory {
             cache.save(waiting);
         }
