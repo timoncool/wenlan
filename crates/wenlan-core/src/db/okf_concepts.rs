@@ -102,67 +102,17 @@ impl MemoryDB {
     ) -> Result<(), WenlanError> {
         let frontmatter_json = serde_json::to_string(frontmatter)
             .map_err(|e| WenlanError::VectorDb(format!("okf frontmatter encode: {e}")))?;
-        let now = chrono::Utc::now().timestamp();
-        let conn = self.conn.lock().await;
-        conn.execute("BEGIN", ())
-            .await
-            .map_err(db_err("okf upsert begin"))?;
-        let result: Result<(), WenlanError> = async {
-            conn.execute(
-                "DELETE FROM okf_concept_links WHERE page_id IN
-                     (SELECT page_id FROM okf_concepts
-                      WHERE source_id = ?1 AND concept_id = ?2 AND page_id != ?3)",
-                libsql::params![source_id, concept_id, page_id],
-            )
-            .await
-            .map_err(db_err("okf upsert stale links"))?;
-            conn.execute(
-                "DELETE FROM okf_concepts
-                 WHERE source_id = ?1 AND concept_id = ?2 AND page_id != ?3",
-                libsql::params![source_id, concept_id, page_id],
-            )
-            .await
-            .map_err(db_err("okf upsert stale row"))?;
-            conn.execute(
-                "INSERT INTO okf_concepts
-                     (page_id, source_id, concept_id, concept_key, frontmatter_json, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(page_id) DO UPDATE SET
-                     source_id = excluded.source_id,
-                     concept_id = excluded.concept_id,
-                     concept_key = excluded.concept_key,
-                     frontmatter_json = excluded.frontmatter_json,
-                     updated_at = excluded.updated_at",
-                libsql::params![
-                    page_id,
-                    source_id,
-                    concept_id,
-                    concept_key(concept_id),
-                    frontmatter_json,
-                    now
-                ],
-            )
-            .await
-            .map_err(db_err("okf upsert concept"))?;
-            conn.execute(
-                "DELETE FROM okf_concept_links WHERE page_id = ?1",
-                libsql::params![page_id],
-            )
-            .await
-            .map_err(db_err("okf upsert clear links"))?;
-            for target in links {
-                conn.execute(
-                    "INSERT OR IGNORE INTO okf_concept_links
-                         (page_id, target_concept_id, target_key)
-                     VALUES (?1, ?2, ?3)",
-                    libsql::params![page_id, target.as_str(), concept_key(target)],
-                )
-                .await
-                .map_err(db_err("okf upsert link"))?;
-            }
-            Ok(())
+        if let Some(d) = self.project_dispatch() {
+            return d.write(super::project_writes::Mutation::Concept {
+                page: page_id.into(), source: source_id.into(), id: concept_id.into(),
+                json: frontmatter_json, links: links.to_vec(),
+            }).await;
         }
-        .await;
+        let conn = self.conn.lock().await;
+        conn.execute("BEGIN", ()).await.map_err(db_err("okf upsert begin"))?;
+        let result = Self::upsert_okf_concept_on(
+            &conn, page_id, source_id, concept_id, &frontmatter_json, links,
+        ).await;
         match result {
             Ok(()) => {
                 commit_or_rollback(&conn)
@@ -175,6 +125,70 @@ impl MemoryDB {
                 Err(e)
             }
         }
+    }
+
+    pub(super) async fn upsert_okf_concept_on(
+        conn: &libsql::Connection,
+        page_id: &str,
+        source_id: &str,
+        concept_id: &str,
+        frontmatter_json: &str,
+        links: &[String],
+    ) -> Result<(), WenlanError> {
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "DELETE FROM okf_concept_links WHERE page_id IN
+                 (SELECT page_id FROM okf_concepts
+                  WHERE source_id = ?1 AND concept_id = ?2 AND page_id != ?3)",
+            libsql::params![source_id, concept_id, page_id],
+        )
+        .await
+        .map_err(db_err("okf upsert stale links"))?;
+        conn.execute(
+            "DELETE FROM okf_concepts
+             WHERE source_id = ?1 AND concept_id = ?2 AND page_id != ?3",
+            libsql::params![source_id, concept_id, page_id],
+        )
+        .await
+        .map_err(db_err("okf upsert stale row"))?;
+        conn.execute(
+            "INSERT INTO okf_concepts
+                 (page_id, source_id, concept_id, concept_key, frontmatter_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(page_id) DO UPDATE SET
+                 source_id = excluded.source_id,
+                 concept_id = excluded.concept_id,
+                 concept_key = excluded.concept_key,
+                 frontmatter_json = excluded.frontmatter_json,
+                 updated_at = excluded.updated_at",
+            libsql::params![
+                page_id,
+                source_id,
+                concept_id,
+                concept_key(concept_id),
+                frontmatter_json,
+                now
+            ],
+        )
+        .await
+        .map_err(db_err("okf upsert concept"))?;
+        conn.execute(
+            "DELETE FROM okf_concept_links WHERE page_id = ?1",
+            libsql::params![page_id],
+        )
+        .await
+        .map_err(db_err("okf upsert clear links"))?;
+        for target in links {
+            conn.execute(
+                "INSERT OR IGNORE INTO okf_concept_links
+                     (page_id, target_concept_id, target_key)
+                 VALUES (?1, ?2, ?3)",
+                libsql::params![page_id, target.as_str(), concept_key(target)],
+            )
+            .await
+            .map_err(db_err("okf upsert link"))?;
+        }
+        Ok(())
     }
 
     /// The stored provenance for a source page, if it is an imported concept.

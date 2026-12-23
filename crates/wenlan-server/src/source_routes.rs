@@ -1222,13 +1222,16 @@ async fn prepare_queued_documents(
     } else {
         1
     };
-    let started = AtomicUsize::new(0);
-    let (count, knowledge, registry) = (&started, &knowledge_path, &prompts);
+    let started = Arc::new(AtomicUsize::new(0));
+    let count = started.clone();
+    let knowledge = Arc::new(knowledge_path);
+    let registry = Arc::new(prompts);
+    let write_db = db.clone();
     let claim_db = db.clone();
     let claim_source = source_id.to_owned();
-    futures::stream::iter(paths.to_vec())
+    let import: futures::future::BoxFuture<'static, ()> = Box::pin(futures::stream::iter(paths.to_vec())
         .chunks(width)
-        .take_while(|_| std::future::ready(tokio::time::Instant::now() < deadline))
+        .take_while(move |_| std::future::ready(tokio::time::Instant::now() < deadline))
         .then(move |batch| {
             let db = claim_db.clone();
             let source_id = claim_source.clone();
@@ -1249,11 +1252,17 @@ async fn prepare_queued_documents(
             }
         })
         .flatten()
-        .for_each_concurrent(width, |(path, claimed)| async move {
+        .for_each_concurrent(width, {
+            let owner = source_id.to_owned();
+            move |(path, claimed)| {
+            let (count, db, source_id, knowledge, registry) = (
+                count.clone(), write_db.clone(), owner.clone(), knowledge.clone(), registry.clone()
+            );
+            async move {
             count.fetch_add(1, Ordering::Relaxed);
             let result = match claimed {
                 Some(entry) => Ok(Some(entry)),
-                None => db.claim_fresh_document(source_id, &path).await,
+                None => db.claim_fresh_document(&source_id, &path).await,
             };
             let entry = match result {
                 Ok(Some(entry)) => entry,
@@ -1265,22 +1274,28 @@ async fn prepare_queued_documents(
             };
             let slice = std::panic::AssertUnwindSafe(
                 wenlan_core::document_enrichment::run_document_enrichment_slice(
-                    db,
+                    &db,
                     &entry,
-                    Some(knowledge),
+                    Some(&knowledge),
                     None,
-                    registry,
+                    &registry,
                 ),
             );
             if futures::FutureExt::catch_unwind(slice).await.is_err() {
                 tracing::error!(
                     "[sync] preparing {path} PANICKED; it waits for the background lane"
                 );
-                wenlan_core::document_enrichment::pause_document_enrichment_after_panic(db, &entry)
+                wenlan_core::document_enrichment::pause_document_enrichment_after_panic(&db, &entry)
                     .await;
             }
-        })
-        .await;
+        }
+        }
+        }));
+    if width > 1 {
+        db.with_project_writes(width, import).await;
+    } else {
+        import.await;
+    }
     paths.len() - started.load(Ordering::Relaxed)
 }
 

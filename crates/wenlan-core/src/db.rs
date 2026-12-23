@@ -142,6 +142,7 @@ pub mod sessions;
 pub mod skill_grow;
 pub mod source_annotations;
 mod source_sync;
+mod project_writes;
 mod space_context;
 mod space_rename;
 mod steep;
@@ -6000,6 +6001,7 @@ impl MemoryDB {
             )
             .await
             .map_err(|e| WenlanError::VectorDb(format!("project sync indexes: {e}")))?;
+            project_writes::install_lookup(&db).await?;
         }
         if recovery == MemoryEmbeddingRecovery::AtOpen {
             instance
@@ -28701,7 +28703,10 @@ impl MemoryDB {
     ) -> Result<Option<usize>, WenlanError> {
         let profiling = std::env::var_os("WENLAN_INGEST_PROFILE").is_some();
         let bulk = defer_embeddings && std::env::var_os("WENLAN_BULK_INSERT").is_some()
-            && docs.iter().all(|d| d.source == "memory" && d.source_agent.as_deref() == Some("obsidian"));
+            && docs.iter().all(|d| d.source == "memory" && d.source_agent.as_deref() == Some("obsidian"))
+            || (std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
+                && docs.iter().all(|d| d.source == "memory"
+                    && d.source_agent.as_deref() == Some(crate::project_batch::PAGE_AGENT)));
         let timer = std::time::Instant::now();
         let mut stage = [0_u128; 6];
         if docs.is_empty() {
@@ -34744,13 +34749,16 @@ impl MemoryDB {
         unique_sources.sort();
 
         let mut affected_pages: HashMap<String, i64> = HashMap::new();
+        let indexed = !unique_sources.is_empty()
+            && std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
+            && project_writes::indexed(conn).await?;
         for (source, source_id) in &unique_sources {
             // G6 Stage 1.3: the `page_sources` EXISTS clause reads `edges`
             // (`cites`, `dst_kind='memory'`) instead. The `pages.source_memory_ids`
             // legacy JSON mirror stays untouched -- out of scope (Stage 1.4).
             let mut rows = conn
                 .query(
-                    "SELECT DISTINCT p.id
+                    if indexed { project_writes::LOOKUP_SQL } else { "SELECT DISTINCT p.id
                      FROM pages p
                      WHERE EXISTS (
                                SELECT 1 FROM memories owner
@@ -34779,7 +34787,7 @@ impl MemoryDB {
                                       WHERE m.source = ?1 AND m.source_id = ?2
                                   )
                            )
-                       )",
+                       )" },
                     libsql::params![source.as_str(), source_id.as_str()],
                 )
                 .await
@@ -53880,6 +53888,12 @@ impl MemoryDB {
         // left `"Claude Code"` as `"claude code"` (space, not hyphen) — not
         // matching the hyphenated form the CLI sends. Migration 31 backfilled
         // the history; this keeps new writes aligned with `agent_connections.name`.
+        if let Some(d) = self.project_dispatch() {
+            return d.write(project_writes::Mutation::Activity {
+                agent: agent_name.into(), action: action.into(), ids: memory_ids.to_vec(),
+                query: query.map(str::to_owned), detail: detail.into(),
+            }).await;
+        }
         let conn = self.conn.lock().await;
         Self::log_agent_activity_on_connection(
             &conn,
@@ -60462,6 +60476,9 @@ impl MemoryDB {
         source_page_id: &str,
         links: &[crate::synthesis::wikilinks::Wikilink],
     ) -> Result<(), WenlanError> {
+        if let Some(d) = self.project_dispatch() {
+            return d.write(project_writes::Mutation::Links(source_page_id.into(),links.to_vec())).await;
+        }
         let conn = self.conn.lock().await;
         Self::reject_page_draft_on_conn(&conn, source_page_id).await?;
         conn.execute("BEGIN", ())
@@ -64781,54 +64798,18 @@ impl MemoryDB {
         next_status: &str,
         error_detail: Option<&str>,
     ) -> Result<(), WenlanError> {
-        let conn = self.conn.lock().await;
-        let now = chrono::Utc::now().timestamp();
-        conn.execute("BEGIN", ())
-            .await
-            .map_err(|e| WenlanError::VectorDb(format!("complete enrichment begin: {e}")))?;
-        let result = async {
-            let affected = conn
-                .execute(
-                    "UPDATE document_enrichment_queue
-                     SET status = ?5, next_retry_at = NULL,
-                         error_detail = ?6, updated_at = ?3
-                     WHERE source_id = ?1 AND file_path = ?2
-                       AND status = 'in_progress' AND content_hash IS ?4",
-                    libsql::params![
-                        source_id,
-                        file_path,
-                        now,
-                        content_hash,
-                        next_status,
-                        error_detail
-                    ],
-                )
-                .await
-                .map_err(|e| WenlanError::VectorDb(format!("complete enrichment queue: {e}")))?;
-            if affected != 1 {
-                return Err(WenlanError::Conflict(format!(
-                    "document enrichment input changed: {source_id}:{file_path}"
-                )));
-            }
-
-            // Keep this transaction-scoped receipt aligned with
-            // `db/source_sync.rs::upsert_sync_state`; calling that public method
-            // here would re-lock `MemoryDB::conn` and break queue/receipt atomicity.
-            conn.execute(
-                "INSERT INTO source_sync_state
-                    (source_id, file_path, mtime_ns, content_hash, last_synced_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(source_id, file_path) DO UPDATE SET
-                    mtime_ns = excluded.mtime_ns,
-                    content_hash = excluded.content_hash,
-                    last_synced_at = excluded.last_synced_at",
-                libsql::params![source_id, file_path, mtime_ns, content_hash, now],
-            )
-            .await
-            .map_err(|e| WenlanError::VectorDb(format!("complete enrichment receipt: {e}")))?;
-            Ok::<(), WenlanError>(())
+        if let Some(d) = self.project_dispatch() {
+            return d.write(project_writes::Mutation::Receipt {
+                source: source_id.into(), file: file_path.into(), mtime: mtime_ns,
+                hash: content_hash.into(), status: next_status.into(), error: error_detail.map(str::to_owned),
+            }).await;
         }
-        .await;
+        let conn = self.conn.lock().await;
+        conn.execute("BEGIN", ()).await
+            .map_err(|e| WenlanError::VectorDb(format!("complete enrichment begin: {e}")))?;
+        let result = Self::finish_enrichment_on(
+            &conn, source_id, file_path, mtime_ns, content_hash, next_status, error_detail,
+        ).await;
         if let Err(error) = result {
             let _ = conn.execute("ROLLBACK", ()).await;
             return Err(error);
@@ -64839,6 +64820,58 @@ impl MemoryDB {
                 "complete enrichment commit: {error}"
             )));
         }
+        Ok(())
+    }
+
+    async fn finish_enrichment_on(
+        conn: &libsql::Connection,
+        source_id: &str,
+        file_path: &str,
+        mtime_ns: i64,
+        content_hash: &str,
+        next_status: &str,
+        error_detail: Option<&str>,
+    ) -> Result<(), WenlanError> {
+        let now = chrono::Utc::now().timestamp();
+        let affected = conn
+            .execute(
+                "UPDATE document_enrichment_queue
+                 SET status = ?5, next_retry_at = NULL,
+                     error_detail = ?6, updated_at = ?3
+                 WHERE source_id = ?1 AND file_path = ?2
+                   AND status = 'in_progress' AND content_hash IS ?4",
+                libsql::params![
+                    source_id,
+                    file_path,
+                    now,
+                    content_hash,
+                    next_status,
+                    error_detail
+                ],
+            )
+            .await
+            .map_err(|e| WenlanError::VectorDb(format!("complete enrichment queue: {e}")))?;
+        if affected != 1 {
+            return Err(WenlanError::Conflict(format!(
+                "document enrichment input changed: {source_id}:{file_path}"
+            )));
+        }
+
+        // Keep this transaction-scoped receipt aligned with
+        // `db/source_sync.rs::upsert_sync_state`; calling that public method
+        // here would re-lock `MemoryDB::conn` and break queue/receipt atomicity.
+        conn.execute(
+            "INSERT INTO source_sync_state
+                (source_id, file_path, mtime_ns, content_hash, last_synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(source_id, file_path) DO UPDATE SET
+                mtime_ns = excluded.mtime_ns,
+                content_hash = excluded.content_hash,
+                last_synced_at = excluded.last_synced_at",
+            libsql::params![source_id, file_path, mtime_ns, content_hash, now],
+        )
+        .await
+        .map_err(|e| WenlanError::VectorDb(format!("complete enrichment receipt: {e}")))?;
         Ok(())
     }
 

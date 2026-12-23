@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Group commit only for the dedicated project import. A task-local scope
+//! identifies a *specific* database. Ordinary writes, other databases, and
+//! workers spawned by the writer never inherit this routing.
+use super::{commit_or_rollback, MemoryDB, RawDocument, WenlanError};
+use crate::synthesis::wikilinks::Wikilink;
+use std::{
+    future::Future,
+    sync::{Arc, Weak},
+};
+use tokio::sync::{mpsc, oneshot};
+
+type Done = Result<(), WenlanError>;
+type Ack = oneshot::Sender<Done>;
+type Conn = libsql::Connection;
+pub(super) const LOOKUP_SQL: &str = "WITH keys(k) AS MATERIALIZED (
+    SELECT ?2 UNION SELECT id FROM memories WHERE source=?1 AND source_id=?2
+), hits(page_id) AS (
+    SELECT e.src_id FROM edges e
+    WHERE e.dst_id IN (SELECT k FROM keys) AND e.edge_type='cites'
+      AND e.valid_until IS NULL AND e.dst_kind='memory'
+    UNION
+    SELECT page_id FROM project_page_sources_v1
+    WHERE source_key IN (SELECT k FROM keys)
+)
+SELECT p.id FROM hits h CROSS JOIN pages p ON p.id=h.page_id
+WHERE EXISTS (SELECT 1 FROM memories WHERE source=?1 AND source_id=?2)";
+
+// Index the legacy JSON mirror as well as live edges. Keep it transactionally
+// correct even when a later non-import connection edits the page.
+pub(super) async fn indexed(conn: &Conn) -> Result<bool, WenlanError> {
+    let mut rows=conn.query(
+        "SELECT count(*) FROM sqlite_schema WHERE
+            (type='trigger' AND name IN ('project_sources_insert_v1','project_sources_update_v1','project_sources_delete_v1'))
+            OR (type='table' AND name='project_page_sources_v1')",()
+    ).await.map_err(failed)?;
+    Ok(rows
+        .next()
+        .await
+        .map_err(failed)?
+        .ok_or_else(|| failed("index status"))?
+        .get::<i64>(0)
+        .map_err(failed)?
+        == 4)
+}
+
+pub(super) async fn install_lookup(conn: &Conn) -> Done {
+    if indexed(conn).await? {
+        return Ok(());
+    }
+    conn.execute("BEGIN IMMEDIATE", ()).await.map_err(failed)?;
+    if let Err(e) = conn
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS project_page_sources_v1 (
+    page_id TEXT NOT NULL,
+    source_key TEXT NOT NULL,
+    PRIMARY KEY (page_id,source_key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_project_lookup_by_key
+    ON project_page_sources_v1(source_key,page_id);
+CREATE INDEX IF NOT EXISTS idx_project_live_citations
+    ON edges(dst_id,src_id)
+    WHERE edge_type='cites' AND valid_until IS NULL AND dst_kind='memory';
+CREATE TRIGGER IF NOT EXISTS project_sources_insert_v1 AFTER INSERT ON pages
+BEGIN
+    DELETE FROM project_page_sources_v1 WHERE page_id=NEW.id;
+    INSERT INTO project_page_sources_v1(page_id,source_key)
+        SELECT DISTINCT NEW.id,CAST(j.value AS TEXT)
+        FROM json_each(COALESCE(NEW.source_memory_ids,'[]')) AS j
+        WHERE j.value IS NOT NULL;
+END;
+CREATE TRIGGER IF NOT EXISTS project_sources_update_v1 AFTER UPDATE OF id,source_memory_ids ON pages
+WHEN OLD.id IS NOT NEW.id OR OLD.source_memory_ids IS NOT NEW.source_memory_ids
+BEGIN
+    DELETE FROM project_page_sources_v1 WHERE page_id IN (OLD.id,NEW.id);
+    INSERT INTO project_page_sources_v1(page_id,source_key)
+        SELECT DISTINCT NEW.id,CAST(j.value AS TEXT)
+        FROM json_each(COALESCE(NEW.source_memory_ids,'[]')) AS j
+        WHERE j.value IS NOT NULL;
+END;
+CREATE TRIGGER IF NOT EXISTS project_sources_delete_v1 AFTER DELETE ON pages
+BEGIN
+    DELETE FROM project_page_sources_v1 WHERE page_id=OLD.id;
+END;
+INSERT OR IGNORE INTO project_page_sources_v1(page_id,source_key)
+    SELECT p.id, CAST(j.value AS TEXT) FROM pages AS p,
+        json_each(COALESCE(p.source_memory_ids,'[]')) AS j
+    WHERE j.value IS NOT NULL;",
+        )
+        .await
+    {
+        let _ = conn.execute("ROLLBACK", ()).await;
+        return Err(failed(e));
+    }
+    commit_or_rollback(conn).await.map_err(failed)?;
+    Ok(())
+}
+#[derive(Clone)]
+pub(super) struct Dispatch {
+    owner: Weak<tokio::sync::Mutex<Conn>>,
+    sql: mpsc::Sender<(Mutation, Ack)>,
+    docs: mpsc::Sender<(RawDocument, Ack)>,
+}
+tokio::task_local! { static WRITES: Dispatch; }
+
+pub(super) enum Mutation {
+    Concept {
+        page: String,
+        source: String,
+        id: String,
+        json: String,
+        links: Vec<String>,
+    },
+    Links(String, Vec<Wikilink>),
+    Activity {
+        agent: String,
+        action: String,
+        ids: Vec<String>,
+        query: Option<String>,
+        detail: String,
+    },
+    Receipt {
+        source: String,
+        file: String,
+        mtime: i64,
+        hash: String,
+        status: String,
+        error: Option<String>,
+    },
+}
+fn failed(reason: impl std::fmt::Display) -> WenlanError {
+    WenlanError::VectorDb(format!("project group commit: {reason}"))
+}
+impl Mutation {
+    async fn apply(self, conn: &Conn) -> Done {
+        match self {
+            Self::Concept {
+                page,
+                source,
+                id,
+                json,
+                links,
+            } => MemoryDB::upsert_okf_concept_on(conn, &page, &source, &id, &json, &links).await,
+            Self::Links(page, links) => {
+                MemoryDB::reject_page_draft_on_conn(conn, &page).await?;
+                MemoryDB::replace_page_links_on(conn, &page, &links, false)
+                    .await
+                    .map_err(failed)
+            }
+            Self::Activity {
+                agent,
+                action,
+                ids,
+                query,
+                detail,
+            } => MemoryDB::log_agent_activity_on_connection(
+                conn,
+                &agent,
+                &action,
+                &ids,
+                query.as_deref(),
+                &detail,
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(failed),
+            Self::Receipt {
+                source,
+                file,
+                mtime,
+                hash,
+                status,
+                error,
+            } => {
+                MemoryDB::finish_enrichment_on(
+                    conn,
+                    &source,
+                    &file,
+                    mtime,
+                    &hash,
+                    &status,
+                    error.as_deref(),
+                )
+                .await
+            }
+        }
+    }
+}
+impl MemoryDB {
+    pub(super) fn project_dispatch(&self) -> Option<Dispatch> {
+        WRITES
+            .try_with(|d| (d.owner.as_ptr() == Arc::as_ptr(&self.conn)).then(|| d.clone()))
+            .ok()
+            .flatten()
+    }
+
+    /// Keep the transaction owner independent of the HTTP client's lifetime:
+    /// disconnecting cannot cancel a writer between BEGIN and COMMIT.
+    pub async fn with_project_writes<F: Future>(self: &Arc<Self>, width: usize, f: F) -> F::Output {
+        let width = width.max(1);
+        let (sql, mut writes) = mpsc::channel(width);
+        let (docs, mut memories) = mpsc::channel(width);
+        let db = self.clone();
+        tokio::spawn(async move {
+            let mut ready = Vec::with_capacity(width);
+            while writes.recv_many(&mut ready, width).await != 0 {
+                let conn = db.conn.lock().await;
+                // Include work prepared in parallel while the DB was busy.
+                while ready.len() < width {
+                    let Ok(item) = writes.try_recv() else { break };
+                    ready.push(item);
+                }
+                commit_group(&conn, &mut ready).await;
+            }
+        });
+        let db = self.clone();
+        tokio::spawn(async move {
+            let mut ready: Vec<(RawDocument, Ack)> = Vec::with_capacity(width);
+            while memories.recv_many(&mut ready, width).await != 0 {
+                tokio::task::yield_now().await;
+                while ready.len() < width {
+                    let Ok(item) = memories.try_recv() else { break };
+                    ready.push(item);
+                }
+                let mut seen = std::collections::HashSet::new();
+                let unique = ready.iter().all(|(d, _)| seen.insert(d.source_id.clone()));
+                if unique && ready.len() > 1 {
+                    let docs = ready.iter().map(|(d, _)| d.clone()).collect();
+                    match db.upsert_documents(docs).await {
+                        Ok(_) => {
+                            for (_, ack) in ready.drain(..) {
+                                let _ = ack.send(Ok(()));
+                            }
+                            continue;
+                        }
+                        Err(e) => log::warn!(
+                            "[project] memory group failed; checking generations individually: {e}"
+                        ),
+                    }
+                }
+                for (doc, ack) in ready.drain(..) {
+                    let saved = db
+                        .prepared_document_generation(
+                            &doc.source_id,
+                            doc.content_hash.as_deref().unwrap_or(""),
+                        )
+                        .await;
+                    let result = match saved {
+                        Ok(Some(_)) => Ok(()),
+                        Ok(None) => db.upsert_documents(vec![doc]).await.map(|_| ()),
+                        Err(e) => Err(e),
+                    };
+                    let _ = ack.send(result);
+                }
+            }
+        });
+        WRITES
+            .scope(
+                Dispatch {
+                    owner: Arc::downgrade(&self.conn),
+                    sql,
+                    docs,
+                },
+                f,
+            )
+            .await
+    }
+
+    pub(crate) async fn save_project_memory(&self, doc: RawDocument) -> Done {
+        if let Some(d) = self.project_dispatch() {
+            let (tx, rx) = oneshot::channel();
+            d.docs
+                .send((doc, tx))
+                .await
+                .map_err(|_| failed("memory writer stopped"))?;
+            rx.await.map_err(failed)?
+        } else {
+            self.upsert_documents(vec![doc]).await.map(|_| ())
+        }
+    }
+}
+impl Dispatch {
+    pub(super) async fn write(&self, job: Mutation) -> Done {
+        let (tx, rx) = oneshot::channel();
+        self.sql
+            .send((job, tx))
+            .await
+            .map_err(|_| failed("writer stopped"))?;
+        rx.await.map_err(failed)?
+    }
+}
+async fn commit_group(conn: &Conn, ready: &mut Vec<(Mutation, Ack)>) {
+    let mut completed = Vec::with_capacity(ready.len());
+    let count = ready.len();
+    let start = std::time::Instant::now();
+    ready.reverse(); // pop in submission order
+    let result: Done = async {
+        conn.execute("BEGIN IMMEDIATE", ()).await.map_err(failed)?;
+        while let Some((job, ack)) = ready.pop() {
+            completed.push((ack, Ok(())));
+            conn.execute("SAVEPOINT project_item", ())
+                .await
+                .map_err(failed)?;
+            if let Err(error) = job.apply(conn).await {
+                completed.last_mut().unwrap().1 = Err(error);
+                conn.execute("ROLLBACK TO project_item", ())
+                    .await
+                    .map_err(failed)?;
+            }
+            conn.execute("RELEASE project_item", ())
+                .await
+                .map_err(failed)?;
+        }
+        commit_or_rollback(conn).await.map_err(failed)?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        if !conn.is_autocommit() {
+            let _ = conn.execute("ROLLBACK", ()).await;
+        }
+        for (ack, _) in completed {
+            let _ = ack.send(Err(failed(&error)));
+        }
+        for (_, ack) in ready.drain(..) {
+            let _ = ack.send(Err(failed(&error)));
+        }
+        return;
+    }
+    if std::env::var_os("WENLAN_INGEST_PROFILE").is_some() {
+        log::warn!(
+            "[group-us] ops={count} elapsed={}",
+            start.elapsed().as_micros()
+        );
+    }
+    for (ack, result) in completed {
+        let _ = ack.send(result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn local_db() -> (MemoryDB, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MemoryDB::new_with_embedding_recovery(
+            dir.path(),
+            Arc::new(crate::NoopEmitter),
+            crate::db::MemoryEmbeddingRecovery::Deferred,
+        )
+        .await
+        .unwrap();
+        (db, dir)
+    }
+
+    #[tokio::test]
+    async fn source_index_tracks_backfill_update_rollback_and_removal() {
+        let (db, _dir) = local_db().await;
+        let id = "source-index";
+        db.insert_page(
+            id,
+            "Source",
+            None,
+            "contents",
+            None,
+            None,
+            &[],
+            "2026-12-22T10:00:00Z",
+        )
+        .await
+        .unwrap();
+        let conn = db.conn.lock().await;
+        install_lookup(&conn).await.unwrap();
+        conn.execute(
+            "UPDATE pages SET source_memory_ids='[1,\"1\",null,\"a\",\"a\"]' WHERE id=?1",
+            libsql::params![id],
+        )
+        .await
+        .unwrap();
+        async fn read(conn: &Conn) -> String {
+            let mut rows=conn.query("SELECT coalesce(group_concat(source_key,','),'') FROM (SELECT source_key FROM project_page_sources_v1 WHERE page_id='source-index' ORDER BY source_key)",()).await.unwrap();
+            rows.next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap()
+        }
+        assert_eq!(read(&conn).await, "1,a");
+        conn.execute("BEGIN", ()).await.unwrap();
+        conn.execute(
+            "UPDATE pages SET source_memory_ids='[\"b\"]' WHERE id=?1",
+            libsql::params![id],
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(&conn).await, "b");
+        conn.execute("ROLLBACK", ()).await.unwrap();
+        assert_eq!(read(&conn).await, "1,a");
+        conn.execute("DELETE FROM pages WHERE id=?1", libsql::params![id])
+            .await
+            .unwrap();
+        assert_eq!(read(&conn).await, "");
+    }
+
+    #[tokio::test]
+    async fn failed_receipt_rolls_back_just_its_own_queue_update() {
+        let (db, _dir) = local_db().await;
+        let paths: Vec<String> = ["first", "bad", "last"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for file in &paths {
+            db.enqueue_document("group", file, Some("hash"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.claim_project_documents("group", &paths)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        let conn = db.conn.lock().await;
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_bad BEFORE INSERT ON source_sync_state
+            WHEN new.file_path='bad' BEGIN SELECT RAISE(ABORT,'bad test receipt'); END;",
+        )
+        .await
+        .unwrap();
+        let mut work = Vec::new();
+        let mut acks = Vec::new();
+        for file in &paths {
+            let (tx, rx) = oneshot::channel();
+            work.push((
+                Mutation::Receipt {
+                    source: "group".into(),
+                    file: file.clone(),
+                    mtime: 1,
+                    hash: "hash".into(),
+                    status: "done".into(),
+                    error: None,
+                },
+                tx,
+            ));
+            acks.push(rx);
+        }
+        commit_group(&conn, &mut work).await;
+        assert!(conn.is_autocommit());
+        assert!(work.is_empty());
+        for (file, rx) in paths.iter().zip(acks) {
+            assert_eq!(rx.await.unwrap().is_ok(), file != "bad");
+            let mut rows=conn.query("SELECT status, EXISTS(SELECT 1 FROM source_sync_state WHERE file_path=?1) FROM document_enrichment_queue WHERE file_path=?1",libsql::params![file.as_str()]).await.unwrap();
+            let row = rows.next().await.unwrap().unwrap();
+            assert_eq!(
+                row.get::<String>(0).unwrap(),
+                if file == "bad" { "in_progress" } else { "done" }
+            );
+            assert_eq!(row.get::<i64>(1).unwrap(), i64::from(file != "bad"));
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_concepts_and_memory_are_visible_after_ack() {
+        let (db, _dir) = local_db().await;
+        let db = Arc::new(db);
+        db.with_project_writes(32, async {
+            assert!(db.project_dispatch().is_some());
+            futures::future::join_all((0..32).map(|i| {
+                let db = db.clone();
+                async move {
+                    let id = format!("project-{i}");
+                    db.upsert_okf_concept(
+                        &id,
+                        "project",
+                        &id,
+                        &serde_json::json!({"title":id}),
+                        &["other".to_string()],
+                    )
+                    .await
+                    .unwrap();
+                    assert!(db.get_okf_concept(&id).await.unwrap().is_some());
+                    db.save_project_memory(RawDocument {
+                        source: "memory".into(),
+                        source_id: id.clone(),
+                        title: id.clone(),
+                        content: format!("project body {i}"),
+                        content_hash: Some(id.clone()),
+                        source_agent: Some(crate::project_batch::PAGE_AGENT.into()),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                    assert!(!db
+                        .get_memories_by_source_id("memory", &id)
+                        .await
+                        .unwrap()
+                        .is_empty());
+                }
+            }))
+            .await;
+        })
+        .await;
+        assert!(db.project_dispatch().is_none());
+    }
+}

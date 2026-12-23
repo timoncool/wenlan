@@ -442,7 +442,12 @@ async fn run_document_enrichment_with_request_budget(
             ..Default::default()
         };
         if prepared_chunks.is_none() {
-            if let Err(e) = db.upsert_documents(vec![doc]).await {
+            let result = if batch_page.is_some() {
+                db.save_project_memory(doc).await
+            } else {
+                db.upsert_documents(vec![doc]).await.map(|_| ())
+            };
+            if let Err(e) = result {
                 log::warn!("[doc-enrich] {file_path}: upsert failed: {e}; pausing");
                 pause(db, entry, "upsert failed").await;
                 return DocumentEnrichmentOutcome::paused_no_page(doc_source_id);
