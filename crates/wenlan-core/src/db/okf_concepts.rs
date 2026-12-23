@@ -492,8 +492,33 @@ impl MemoryDB {
         if owner != source || key != label || !label.is_ascii() {
             return Ok(false);
         }
-        // Ambiguous, moved, removed, cross-Space, mixed wiki/OKF and
-        // non-orphan links all go through the existing complete refresh.
+        // A new version of a target often arrives with the exact same ID.
+        // Check inside the writer savepoint. Never retire and then recreate
+        // a whole hub just to assert an already live, unambiguous edge.
+        // Mixed, obsolete, duplicated and cross-space links still fall back.
+        let mut current = conn.query(
+            "SELECT 1 FROM okf_concept_links l
+             JOIN okf_concepts t ON t.source_id=?3 AND t.concept_id=l.target_concept_id
+             JOIN pages dst ON dst.id=t.page_id AND dst.status='active' AND dst.space=?4
+             WHERE l.page_id=?1 AND l.target_key=?2 AND l.target_concept_id=?2 AND dst.id<>?1
+               AND NOT EXISTS (SELECT 1 FROM okf_concept_links a
+                    WHERE a.page_id=?1 AND a.target_key=?2 AND a.target_concept_id<>?2)
+               AND NOT EXISTS (SELECT 1 FROM page_links o
+                    WHERE o.source_page_id=?1 AND o.label_key=?2)
+               AND (SELECT COUNT(*)=1 AND MIN(e.dst_id=dst.id AND e.src_kind='page'
+                       AND e.dst_kind='page' AND e.space=?4 AND e.lineage='synthesis'
+                       AND CASE WHEN json_valid(e.payload)
+                           THEN json_extract(e.payload,'$.label') IS ?2 ELSE 0 END)
+                    FROM edges e
+                    WHERE e.src_id=?1 AND e.edge_type='links' AND e.valid_until IS NULL
+                      AND (e.dst_id=dst.id OR CASE WHEN json_valid(e.payload)
+                          THEN lower(json_extract(e.payload,'$.label'))=?2 END))",
+            libsql::params![page, key.as_str(), source.as_str(), space.as_str()],
+        ).await.map_err(db_err("project current backlink"))?;
+        if current.next().await.map_err(db_err("project current link row"))?.is_some() {
+            return Ok(true);
+        }
+        drop(current);
         let mut rows = conn.query(
             "SELECT dst.id FROM page_links o
              JOIN okf_concept_links l ON l.page_id=o.source_page_id

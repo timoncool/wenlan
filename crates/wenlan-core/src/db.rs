@@ -5996,6 +5996,10 @@ impl MemoryDB {
             db.execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_project_live_edges_by_source
                    ON edges(src_id, edge_type) WHERE valid_until IS NULL;
+                 CREATE INDEX IF NOT EXISTS idx_project_relation_source
+                   ON edges(json_extract(payload,'$.source_memory_id'),edge_id)
+                   WHERE edge_type='relates' AND src_kind='entity' AND dst_kind='entity'
+                     AND valid_until IS NULL;
                  CREATE INDEX IF NOT EXISTS idx_project_open_documents
                    ON document_enrichment_queue(source_id, file_path) WHERE status != 'done';",
             )
@@ -55926,12 +55930,12 @@ impl MemoryDB {
         });
         if let Some(((source, file, hash), writer)) = dispatched {
             let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            writer.write(project_writes::Mutation::Page(Box::new(project_writes::PageInsert {
+            writer.write(project_writes::Mutation::Page(Box::new(project_writes::PageMutation {
                 id: id.into(), title: title.into(), summary: summary.map(str::to_owned),
-                content: content.into(), space: space.into(), now: now.into(),
+                content: content.into(), action: project_writes::DocumentWrite::Create { space: space.into() }, now: now.into(),
                 ids: source_memory_ids.iter().map(|s| s.to_string()).collect(),
                 source: source.into(), file: file.into(), hash: hash.map(str::to_owned),
-                source_ids_json, embedding_sql, linked_at, created: created.clone(),
+                source_ids_json, embedding_sql, linked_at, written: created.clone(),
             }))).await?;
             if !created.load(std::sync::atomic::Ordering::Acquire) {
                 return Ok(false);
@@ -56253,11 +56257,55 @@ impl MemoryDB {
         };
         let now = chrono::Utc::now().to_rfc3339();
         let now_ts = chrono::Utc::now().timestamp();
-        let conn = self.conn.lock().await;
-        conn.execute("BEGIN", ())
-            .await
-            .map_err(|e| WenlanError::VectorDb(format!("replace_source_page begin: {e}")))?;
-        let result = async {
+        if let Some(((source, file, hash, version), writer)) = document_guard.zip(self.project_dispatch()) {
+            let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            writer.write(project_writes::Mutation::Page(Box::new(project_writes::PageMutation {
+                id: id.into(), title: title.into(), summary: summary.map(str::to_owned),
+                content: content.into(), action: project_writes::DocumentWrite::Replace {
+                    version, reason: link_reason.into(),
+                },
+                now, ids: source_memory_ids.iter().map(|s| s.to_string()).collect(),
+                source: source.into(), file: file.into(), hash: hash.map(str::to_owned),
+                source_ids_json, embedding_sql, linked_at: now_ts, written: written.clone(),
+            }))).await?;
+            if !written.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(false);
+            }
+        } else {
+            let conn = self.conn.lock().await;
+            conn.execute("BEGIN", ())
+                .await
+                .map_err(|e| WenlanError::VectorDb(format!("replace_source_page begin: {e}")))?;
+            let result = Self::replace_source_page_on(
+                &conn, id, title, summary, content, source_memory_ids, link_reason,
+                document_guard, &source_ids_json, embedding_sql.as_deref(), &now, now_ts,
+            ).await;
+            match result {
+                Ok(true) => {
+                    commit_or_rollback(&conn).await
+                        .map_err(|e| WenlanError::VectorDb(format!("replace_source_page commit: {e}")))?;
+                }
+                other => {
+                    let _ = conn.execute("ROLLBACK", ()).await;
+                    return other;
+                }
+            }
+        }
+        if let Err(error) = self.refresh_page_wikilinks(id, content).await {
+            log::warn!("[page-links] source Page refresh failed for {id}: {error}");
+        }
+        Ok(true)
+    }
+
+    // One guarded update path, both for ordinary transactions and for the
+    // project writer's per-document savepoint. A stale guard cannot write.
+    #[allow(clippy::too_many_arguments)]
+    async fn replace_source_page_on(
+        conn: &libsql::Connection, id: &str, title: &str, summary: Option<&str>, content: &str,
+        source_memory_ids: &[&str], link_reason: &str,
+        document_guard: Option<(&str, &str, Option<&str>, i64)>,
+        source_ids_json: &str, embedding_sql: Option<&str>, now: &str, now_ts: i64,
+    ) -> Result<bool, WenlanError> {
             if let Some((queue_source_id, file_path, expected_hash, expected_page_version)) =
                 document_guard
             {
@@ -56311,9 +56359,9 @@ impl MemoryDB {
                 }
             }
 
-            let affected = match embedding_sql.as_deref() {
+            let affected = match embedding_sql {
                 Some(embedding) => {
-                    conn.execute(
+                    project_writes::execute(conn,
                         "UPDATE pages SET title=?1, summary=?2, content=?3,
                              source_memory_ids=?4, version=version+1,
                              last_compiled=?5, last_modified=?5,
@@ -56326,8 +56374,8 @@ impl MemoryDB {
                             title,
                             summary,
                             content,
-                            source_ids_json.as_str(),
-                            now.as_str(),
+                            source_ids_json,
+                            now,
                             embedding,
                             id
                         ],
@@ -56335,7 +56383,7 @@ impl MemoryDB {
                     .await
                 }
                 None => {
-                    conn.execute(
+                    project_writes::execute(conn,
                         "UPDATE pages SET title=?1, summary=?2, content=?3,
                              source_memory_ids=?4, version=version+1,
                              last_compiled=?5, last_modified=?5, citations=NULL,
@@ -56347,8 +56395,8 @@ impl MemoryDB {
                             title,
                             summary,
                             content,
-                            source_ids_json.as_str(),
-                            now.as_str(),
+                            source_ids_json,
+                            now,
                             id
                         ],
                     )
@@ -56446,30 +56494,6 @@ impl MemoryDB {
                 .await
                 .map_err(|e| WenlanError::VectorDb(format!("replace_source_page history: {e}")))?;
             Ok::<bool, WenlanError>(true)
-        }
-        .await;
-        let replaced = match result {
-            Ok(replaced) => replaced,
-            Err(error) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Err(error);
-            }
-        };
-        if !replaced {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            return Ok(false);
-        }
-        if let Err(error) = conn.execute("COMMIT", ()).await {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            return Err(WenlanError::VectorDb(format!(
-                "replace_source_page commit: {error}"
-            )));
-        }
-        drop(conn);
-        if let Err(error) = self.refresh_page_wikilinks(id, content).await {
-            log::warn!("[page-links] source Page refresh failed for {id}: {error}");
-        }
-        Ok(true)
     }
 
     async fn page_status_on_conn(

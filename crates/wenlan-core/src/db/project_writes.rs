@@ -199,12 +199,17 @@ pub(super) async fn execute(
     outcome.map(|n| n as u64)
 }
 
-pub(super) struct PageInsert {
+pub(super) enum DocumentWrite {
+    Create { space: String },
+    Replace { version: i64, reason: String },
+}
+
+pub(super) struct PageMutation {
     pub(super) id: String,
     pub(super) title: String,
     pub(super) content: String,
     pub(super) summary: Option<String>,
-    pub(super) space: String,
+    pub(super) action: DocumentWrite,
     pub(super) now: String,
     pub(super) ids: Vec<String>,
     pub(super) source: String,
@@ -213,11 +218,11 @@ pub(super) struct PageInsert {
     pub(super) source_ids_json: String,
     pub(super) embedding_sql: Option<String>,
     pub(super) linked_at: i64,
-    pub(super) created: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) written: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(super) enum Mutation {
-    Page(Box<PageInsert>),
+    Page(Box<PageMutation>),
     Concept {
         page: String,
         source: String,
@@ -255,19 +260,25 @@ impl Mutation {
         match self {
             Self::Page(p) => {
                 let ids = p.ids.iter().map(String::as_str).collect::<Vec<_>>();
-                let written = MemoryDB::insert_page_on(
+                let written = match &p.action {
+                DocumentWrite::Replace { version, reason } => MemoryDB::replace_source_page_on(
+                    conn, &p.id, &p.title, p.summary.as_deref(), &p.content, &ids, reason,
+                    Some((&p.source, &p.file, p.hash.as_deref(), *version)),
+                    &p.source_ids_json, p.embedding_sql.as_deref(), &p.now, p.linked_at,
+                ).await?,
+                DocumentWrite::Create { space } => MemoryDB::insert_page_on(
                     conn,
                     &p.id,
                     &p.title,
                     p.summary.as_deref(),
                     &p.content,
                     None,
-                    &p.space,
+                    space,
                     &ids,
                     &p.now,
                     "source",
                     "unconfirmed",
-                    &p.space,
+                    space,
                     None,
                     false,
                     Some((&p.source, &p.file, p.hash.as_deref())),
@@ -280,8 +291,9 @@ impl Mutation {
                     p.embedding_sql,
                     p.linked_at,
                 )
-                .await?;
-                p.created
+                .await?,
+                };
+                p.written
                     .store(written, std::sync::atomic::Ordering::Release);
                 Ok(())
             }
@@ -574,6 +586,42 @@ mod tests {
         db.conn.lock().await.execute_batch("ROLLBACK TO alias_edit; RELEASE alias_edit;")
             .await.unwrap();
         assert_eq!(compare(&db, "имя").await.as_deref(), Some(b));
+    }
+
+    #[tokio::test]
+    async fn project_replacement_preserves_receipt_revision_and_evidence_guards() {
+        let (db, _dir) = local_db().await;
+        let db = Arc::new(db);
+        db.enqueue_document("project", "p.md", Some("hash")).await.unwrap();
+        db.claim_next_pending().await.unwrap().unwrap();
+        db.with_project_writes(32, async {
+            assert!(db.insert_document_source_page_at_hash(
+                "p", "Title", None, "version one", &["before"], &chrono::Utc::now().to_rfc3339(),
+                "project", "p.md", Some("hash"), Some("music"),
+            ).await.unwrap());
+            let initial = db.get_page("p").await.unwrap().unwrap().version;
+            for (hash, version, expected) in [
+                ("other", initial, false), ("hash", initial + 1, false),
+                ("hash", initial, true), ("hash", initial, false),
+            ] {
+                assert_eq!(db.replace_source_page_at_document_hash(
+                    "p", "Title", None, "version two", &["after"], "agent",
+                    "project", "p.md", Some(hash), version,
+                ).await.unwrap(), expected);
+            }
+            let page = db.get_page("p").await.unwrap().unwrap();
+            assert_eq!(page.version, initial + 1);
+            assert_eq!(page.content, "version two");
+            let conn = db.conn.lock().await;
+            let mut rows = conn.query(
+                "SELECT dst_id,(SELECT count(*) FROM page_history WHERE page_id='p')
+                 FROM edges WHERE src_id='p' AND edge_type='cites' AND valid_until IS NULL", ()
+            ).await.unwrap();
+            let row = rows.next().await.unwrap().unwrap();
+            assert_eq!(row.get::<String>(0).unwrap(), "after");
+            assert_eq!(row.get::<i64>(1).unwrap(), 2);
+            assert!(rows.next().await.unwrap().is_none());
+        }).await;
     }
 
     #[tokio::test]

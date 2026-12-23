@@ -438,6 +438,12 @@ async fn project_arrival_resolves_only_one_orphan_and_never_rewrites_other_links
         assert_eq!(db.refresh_okf_concept_linkers("bundle", &["entity-new".into()], &[]).await.unwrap(), 1);
         assert_eq!(active_link_edges(&db, "hub").await, vec!["new", "old"]);
         assert_eq!(orphan_labels(&db, "hub").await, vec!["entity-far"]);
+        // Rescanning an unchanged target must not touch any of its peers.
+        assert!(db.try_project_concept_links("hub", Some(("bundle", "entity-new"))).await.unwrap());
+        assert!(db.try_project_concept_links("hub", Some(("bundle", "entity-old"))).await.unwrap());
+        db.conn.lock().await.execute("UPDATE pages SET space='elsewhere' WHERE id='new'", ()).await.unwrap();
+        assert!(!db.try_project_concept_links("hub", Some(("bundle", "entity-new"))).await.unwrap());
+        db.conn.lock().await.execute("UPDATE pages SET space='music' WHERE id='new'", ()).await.unwrap();
         db.conn.lock().await.execute_batch("DROP TRIGGER protect_old; DROP TRIGGER protect_far;").await.unwrap();
     }).await;
     // Independent normal refresh must agree with the incremental result.
