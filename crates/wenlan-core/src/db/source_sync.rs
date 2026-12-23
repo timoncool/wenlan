@@ -12,11 +12,11 @@ impl MemoryDB {
         let conn = self.conn.lock().await;
         let mut rows = conn.query(
             "SELECT COALESCE(error_detail,'document enrichment paused') FROM document_enrichment_queue
-             WHERE source_id=?1 AND status='paused'
+             WHERE source_id=?1 AND status!='done' AND status='paused'
                AND (attempt_count>=?2 OR error_detail IS NOT 'missing or stale project receipt'
                     OR (?3=0 AND NOT EXISTS (
                         SELECT 1 FROM document_enrichment_queue ready
-                        WHERE ready.source_id=?1 AND ready.last_completed_chunk=-1
+                        WHERE ready.source_id=?1 AND ready.status!='done' AND ready.last_completed_chunk=-1
                           AND ready.status IN ('pending','in_progress')
                     )))
              ORDER BY (attempt_count>=?2) DESC,
@@ -35,7 +35,7 @@ impl MemoryDB {
         let conn = self.conn.lock().await;
         let mut rows = conn.query(
             "SELECT count(*) FROM document_enrichment_queue
-             WHERE source_id=?1 AND last_completed_chunk<0 AND status='paused'
+             WHERE source_id=?1 AND status!='done' AND last_completed_chunk<0 AND status='paused'
                AND error_detail='missing or stale project receipt' AND attempt_count<?2",
             libsql::params![source, Self::DOC_ENRICHMENT_MAX_ATTEMPTS],
         ).await.map_err(err)?;

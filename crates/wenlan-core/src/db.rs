@@ -65037,11 +65037,13 @@ impl MemoryDB {
         &self,
         source_id: &str,
     ) -> Result<u64, WenlanError> {
+        // Match the partial index predicate literally. SQLite does not
+        // infer it from the disjunction of unfinished statuses below.
         let conn = self.conn.lock().await;
         let mut rows = conn
             .query(
                 "SELECT COUNT(*) FROM document_enrichment_queue
-                 WHERE source_id = ?1
+                 WHERE source_id = ?1 AND status != 'done'
                    AND last_completed_chunk < 0
                    AND (status IN ('pending', 'in_progress')
                         OR (status = 'paused' AND attempt_count < ?2))",
@@ -65074,7 +65076,7 @@ impl MemoryDB {
         let mut rows = conn
             .query(
                 "SELECT COUNT(*) FROM document_enrichment_queue
-                 WHERE source_id = ?1
+                 WHERE source_id = ?1 AND status != 'done'
                    AND status = 'paused'
                    AND attempt_count >= ?2",
                 libsql::params![source_id, Self::DOC_ENRICHMENT_MAX_ATTEMPTS],
