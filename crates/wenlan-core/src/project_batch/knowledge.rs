@@ -1250,3 +1250,27 @@ fn rebuild(root: &Path, live: Option<usize>) -> Result<(V, Option<ProjectWriter>
     });
     Ok((stats, writer))
 }
+
+// A topic may mix implementation notes with product documentation. Require
+// the directed link on the very same claim as the non-code citation.
+pub(crate) fn documented_relation(body: &str, from: &str, predicate: &str, to: &str) -> bool {
+    static SOURCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"^(?:[^·«\n]+ · )?(?:docs|research|changelog|codex|issue|release-note|comment|pr|legacy-chat|claude|memory|skill|guide|rules|release|instructions|notes|plan|spec)(?: |$)"
+    ).unwrap());
+    let marker = format!(" · {} → {} → {}", link("entity", from), plain(predicate), link("entity", to));
+    body.lines().any(|line| {
+        let Some((_, sources)) = line.split_once(" — Источники: ") else { return false };
+        let Some((citations, links)) = sources.rsplit_once('»') else { return false };
+        links.contains(&marker) && citations.split("»; ").any(|c| SOURCE.is_match(c))
+    })
+}
+
+#[test]
+fn documented_relation_requires_evidence_on_the_same_claim() {
+    let edge = format!(" · {} → supports → {}", link("entity", "A"), link("entity", "B"));
+    let mixed = format!("x — Источники: docs 2026 «x»\ny — Источники: app · code 2026 «y»{edge}");
+    assert!(!documented_relation(&mixed, "A", "supports", "B"));
+    let doc = mixed.replace("· code", "· docs");
+    assert!(documented_relation(&doc, "A", "supports", "B"));
+    assert!(!documented_relation(&doc, "B", "supports", "A"));
+}

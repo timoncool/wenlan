@@ -868,13 +868,19 @@ impl MemoryDB {
     ) -> Result<wenlan_types::KnowledgeGraphResponse, WenlanError> {
         // The whole Atlas can take seconds. Reuse the import WAL snapshot
         // for both the scope check and graph rows instead of holding the writer.
-        self.with_project_reader(self.read_graph_layers(scope, topics_only)).await
+        self.with_project_reader(self.read_graph_layers(scope, topics_only, false)).await
+    }
+
+    pub async fn documented_graph_scoped(&self, scope: &ReadScope)
+        -> Result<wenlan_types::KnowledgeGraphResponse, WenlanError> {
+        self.with_project_reader(self.read_graph_layers(scope, true, true)).await
     }
 
     async fn read_graph_layers(
         &self,
         scope: &ReadScope,
         topics_only: bool,
+        documented: bool,
     ) -> Result<wenlan_types::KnowledgeGraphResponse, WenlanError> {
         let entities = self.list_entities_scoped(None, scope).await?;
         // No early return on an empty entity set: wiki pages exist
@@ -891,17 +897,31 @@ impl MemoryDB {
         // NOT NULL`. Endpoint membership is checked in Rust against the
         // already-scoped id set above rather than re-joining
         // `entity_page_map`/`pages` twice more here.
-        let mut relation_rows = conn
-            .query(
-                "SELECT edge_id, src_id, dst_id, semantic_type, \
+        let (clause, value) = super::scoped_pages::page_scope_clause(scope, "p.workspace", 1);
+        let names: HashMap<_, _> = entities.iter().map(|e| (e.id.as_str(), e.name.as_str())).collect();
+        let mut evidence = std::collections::BTreeMap::new();
+        let sql = if documented {
+            format!("SELECT e.edge_id,e.src_id,e.dst_id,e.semantic_type,
+                json_extract(e.payload,'$.source_agent'),
+                COALESCE(json_extract(e.payload,'$.asserted_at'),e.created_at),
+                p.id,p.title,p.content,p.space,p.last_modified
+                FROM edges e CROSS JOIN okf_concepts c ON c.source_id='okf-knowledge'
+                AND c.concept_id=substr(json_extract(e.payload,'$.source_memory_id'),-41,38)
+                CROSS JOIN pages p ON p.id=c.page_id AND p.space IS e.space
+                WHERE e.edge_type='relates' AND e.valid_until IS NULL AND p.status='active'
+                AND e.semantic_type IS NOT NULL AND e.semantic_type!='calls'
+                AND json_extract(e.payload,'$.source_agent')='wenlan-catalog-exact'
+                {clause} ORDER BY e.edge_id")
+        } else {
+            "SELECT edge_id, src_id, dst_id, semantic_type, \
                         json_extract(payload, '$.source_agent'), \
                         COALESCE(json_extract(payload, '$.asserted_at'), created_at) AS asserted_ts \
                  FROM edges \
                  WHERE edge_type = 'relates' AND valid_until IS NULL \
                    AND semantic_type IS NOT NULL \
-                 ORDER BY asserted_ts DESC, edge_id ASC",
-                (),
-            )
+                 ORDER BY asserted_ts DESC, edge_id ASC".to_string()
+        };
+        let mut relation_rows = conn.query(&sql, libsql::params_from_iter(value.into_iter().filter(|_| documented).collect::<Vec<_>>()))
             .await
             .map_err(|error| {
                 WenlanError::VectorDb(format!("get_knowledge_graph_scoped relations query: {error}"))
@@ -927,7 +947,20 @@ impl MemoryDB {
             {
                 continue;
             }
+            let evidence_page_id = if documented {
+                let get = |n| row.get::<String>(n).map_err(|e| WenlanError::VectorDb(e.to_string()));
+                if !crate::project_batch::documented_relation(&get(8)?, names[from_entity.as_str()], &get(3)?, names[to_entity.as_str()]) {
+                    continue;
+                }
+                let id = get(6)?;
+                evidence.insert(id.clone(), wenlan_types::GraphPageNode {
+                    id: id.clone(), title: get(7)?, last_modified: get(10)?,
+                    space: row.get(9).unwrap_or(None), creation_kind: "source".into(), entity_id: None,
+                });
+                Some(id)
+            } else { None };
             relations.push(wenlan_types::GraphRelation {
+                evidence_page_id,
                 id: row.get(0).map_err(|error| {
                     WenlanError::VectorDb(format!(
                         "get_knowledge_graph_scoped relation id: {error}"
@@ -954,12 +987,17 @@ impl MemoryDB {
         }
         drop(relation_rows);
         if topics_only {
+            let mut entities = entities;
+            if documented {
+                let linked: HashSet<_> = relations.iter().flat_map(|r| [&r.from_entity, &r.to_entity]).collect();
+                entities.retain(|e| linked.contains(&e.id));
+            }
             return Ok(wenlan_types::KnowledgeGraphResponse {
                 entities,
                 relations,
                 memories: vec![],
                 memory_links: vec![],
-                pages: vec![],
+                pages: evidence.into_values().collect(),
                 page_links: vec![],
             });
         }

@@ -446,7 +446,11 @@ pub async fn handle_get_knowledge_graph(
     let local = crate::team_actor::can_read_private_memories(&headers);
     let mut graph = if local {
         let topics = headers.get("x-wenlan-graph-layers").is_some_and(|v| v == "entity");
-        db.get_graph_layers_scoped(&scope, topics).await
+        if headers.get("x-wenlan-graph-layers").is_some_and(|v| v == "knowledge") {
+            db.documented_graph_scoped(&scope).await
+        } else {
+            db.get_graph_layers_scoped(&scope, topics).await
+        }
     } else {
         db.get_page_graph_scoped(&scope).await
     }
@@ -462,6 +466,12 @@ pub async fn handle_get_knowledge_graph(
     .map_err(|e| ServerError::SearchFailed(e.to_string()))?;
     let visible: std::collections::HashSet<&str> =
         graph.pages.iter().map(|page| page.id.as_str()).collect();
+    if local && headers.get("x-wenlan-graph-layers").is_some_and(|v| v == "knowledge") {
+        graph.relations.retain(|r| r.evidence_page_id.as_deref().is_some_and(|id| visible.contains(id)));
+        let ids: std::collections::HashSet<_> = graph.relations.iter()
+            .flat_map(|r| [&r.from_entity, &r.to_entity]).collect();
+        graph.entities.retain(|e| ids.contains(&e.id));
+    }
     // Only the `page` endpoints are re-checked: an `entity` or `memory`
     // endpoint is an id into a collection this route already scoped, and
     // neither is a page.

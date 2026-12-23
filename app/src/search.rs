@@ -3010,10 +3010,11 @@ pub async fn get_entity_detail_cmd(
 pub async fn get_knowledge_graph_cmd(
     state: tauri::State<'_, State>,
     topics_only: Option<bool>,
+    documented: Option<bool>,
 ) -> Result<KnowledgeGraphResponse, String> {
     let client = daemon_client(&state).await;
-    if topics_only == Some(true) {
-        return client.get_topics_graph().await;
+    if topics_only == Some(true) || documented == Some(true) {
+        return client.get_topics_graph(documented == Some(true)).await;
     }
     client.get_json("/api/memory/graph").await
 }

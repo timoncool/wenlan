@@ -1394,7 +1394,7 @@ export const HANDLERS: Record<string, (a: any) => Promise<unknown>> = {
   archive_entities_cmd: (a) => post("/api/memory/entities/archive", a.req),
   restore_entities_cmd: (a) => post("/api/memory/entities/restore", a.req),
   get_knowledge_graph_cmd: (a) => get("/api/memory/graph",
-    a?.topicsOnly && !isTeamMemberMode() ? { "x-wenlan-graph-layers": "entity" } : undefined),
+    (a?.topicsOnly || a?.documented) && !isTeamMemberMode() ? { "x-wenlan-graph-layers": a?.documented ? "knowledge" : "entity" } : undefined),
   get_knowledge_path: () => get("/api/knowledge/path").then((r) => r.path),
   get_knowledge_path_info: () => get("/api/knowledge/path"),
   set_knowledge_path: (a) => post("/api/knowledge/path", { path: a?.path }),

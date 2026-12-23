@@ -43,6 +43,7 @@ import { ExampleWikiBanner, useExampleWikiSwitch } from "../onboarding/ExampleWi
 import { exampleWikiActive, useExampleWikiActive } from "../../lib/exampleWiki/mode";
 import { showExampleWikiReadOnly } from "../../lib/exampleWiki/invoke";
 import { setStartIntent } from "../onboarding/startIntent";
+import ProjectGraph from "./ProjectGraph";
 import AtlasView from "./AtlasView";
 import { SearchResults, matchesAllWords, matchingThings } from "./SearchResults";
 import { ARCHIVED_PAGES_QUERY_KEY, EXPLICIT_BROWSE_QUERY_POLICY, isKnowledgePage, listAllArchivedPagesExplicitBrowse } from "./pages/listAllPages";
@@ -2204,6 +2205,10 @@ export default function Main({
             />
           ) : view.kind === "graph" ? (
             <div style={{ position: "relative", width: "100%", height: "100%" }}>
+              <ProjectGraph key={contextSpace?.spaceName ?? ""} scope={contextSpace?.spaceName}
+                enabled={!teamAccess.member && !view.focusPageId && !view.focusThingId && !view.replay && !view.focusSpace}
+                openPage={(pageId) => navigateTo({ kind: "page", pageId })}
+              >
               <AtlasView
                 topicsFirst={topicsFirst && !view.focusPageId && !view.focusThingId && !view.replay && !view.focusSpace}
                 key={view.focusPageId ?? (view.focusThingId ? `thing:${view.focusThingId}` : view.focusSpace ? `space:${view.focusSpace}` : view.replay ? `replay:${view.replay}` : "all")}
@@ -2227,6 +2232,7 @@ export default function Main({
                 onBack={navigateBack}
                 onOpenTopics={() => navigateTo({ kind: "entities" })}
               />
+              </ProjectGraph>
             </div>
           ) : (
             <>

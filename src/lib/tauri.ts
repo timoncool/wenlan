@@ -3632,6 +3632,7 @@ export interface EntitySearchResult {
 
 /** A relation edge from the bulk graph read: both endpoints by id. */
 export interface GraphRelation {
+  evidence_page_id?: string;
   id: string;
   from_entity: string;
   to_entity: string;
@@ -4857,6 +4858,7 @@ export async function searchEntities(
   }));
 }
 
+export const getDocumentedGraph = () => invoke<KnowledgeGraph>("get_knowledge_graph_cmd", { documented: true });
 export const getTopicsGraph = () => fetchGraphLayers(true);
 export const getKnowledgeGraph = () => fetchGraphLayers(false);
 async function fetchGraphLayers(topicsOnly: boolean): Promise<KnowledgeGraph> {

@@ -140,6 +140,8 @@ pub struct KnowledgeGraphResponse {
 /// no resolved neighbour names (the caller already holds every entity row).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphRelation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_page_id: Option<String>,
     pub id: String,
     pub from_entity: String,
     pub to_entity: String,

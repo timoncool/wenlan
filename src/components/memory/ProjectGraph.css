@@ -1,0 +1,27 @@
+
+.project-kg,.kg-atlas {height:100%;display:flex;flex-direction:column;min-height:0;color:var(--mem-text-primary)}
+.kg-atlas>div,.project-kg main {flex:1;min-height:0;position:relative;display:flex}
+.kg-atlas>button,.project-kg button {background:none;border:none;color:inherit;cursor:pointer;text-align:left;padding:9px 12px;border-radius:7px;overflow-wrap:anywhere}
+.project-kg button:hover,.project-kg button[aria-pressed=true],.kg-atlas>button:hover {background:var(--mem-hover)}
+.project-kg header {display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:14px 20px;border-bottom:1px solid #8593a833}
+.project-kg header span {margin-right:auto;color:var(--mem-text-secondary);font-size:13px}
+.project-kg aside {display:flex;flex-direction:column;overflow:auto;width:22%;min-width:165px;padding:12px;gap:3px;border-right:1px solid #8593a833;font-size:13px}
+.project-kg input {background:var(--mem-bg);border:1px solid #8593a855;color:inherit;border-radius:6px;padding:9px;margin-bottom:8px;min-width:0}
+.project-kg p {padding:24px}
+.kg-scroll {flex:1;overflow:auto;background:radial-gradient(#879ab526 1px,transparent 1px) 0 0/20px 20px}
+.kg-tree {min-height:100%;display:flex;align-items:center;min-width:570px;padding:32px 5%}
+.kg-root {width:30%;border-radius:12px;border:1px solid #60bfa5;background:#50ba9b1c;padding:20px;overflow-wrap:anywhere;font-size:18px}
+.kg-root small {display:block;font-size:11px;letter-spacing:1px;margin-bottom:8px}
+.kg-branches {flex:1;position:relative;margin-left:32px;min-width:0}
+.kg-branches:before,.kg-edge:before,.kg-edge:after {content:"";position:absolute;border-color:#8297ad99;border-style:solid;border-width:0}
+.kg-branches:before {top:50%;left:-32px;width:32px;border-top-width:1px}
+.kg-edge {display:flex;align-items:center;position:relative;padding:8px 0}
+.kg-edge:before {left:0;top:0;bottom:0;border-left-width:1px}
+.kg-edge:first-child:before {top:50%}
+.kg-edge:last-child:before {bottom:50%}
+.kg-edge:after {left:0;width:22px;top:50%;border-top-width:1px}
+.kg-edge>span {width:39%;padding:0 8px 0 26px;font-size:13px;text-align:center;color:var(--mem-text-secondary);overflow-wrap:anywhere}
+.kg-edge>div {flex:1;border:1px solid #8593a855;border-radius:10px;background:#8194b410;padding:6px;min-width:0}
+.kg-edge button {display:block;width:100%}
+.kg-node {font-weight:600}
+.kg-edge .kg-proof {color:var(--mem-text-secondary);font-size:12px;padding-top:4px}
