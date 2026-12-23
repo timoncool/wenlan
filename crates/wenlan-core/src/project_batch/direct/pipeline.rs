@@ -7,7 +7,7 @@ pub(super) fn literal_import(src: &V, i: usize) -> Option<V> {
         Regex::new(r#"^import[ \t]+(?:type[ \t]+)?(?:[a-zA-Z_$][a-zA-Z_$0-9]*(?:[ \t]*,[ \t]*)?)?(?:\{[a-zA-Z_$0-9, \t]+\}|\*[ \t]+as[ \t]+[a-zA-Z_$][a-zA-Z_$0-9]*)?[ \t]+from[ \t]+(?:'[-@a-zA-Z0-9_./]+'|"[-@a-zA-Z0-9_./]+");?$"#).unwrap()
     });
     let text = src["text"].as_str()?.trim();
-    if src["kind"] != "code"
+    if !matches!(src["kind"].as_str(), Some("code" | "test"))
         || src["role"] != "source"
         || text.is_empty()
         || !text.lines().all(|s| IMPORT.is_match(s.trim()))
@@ -15,8 +15,13 @@ pub(super) fn literal_import(src: &V, i: usize) -> Option<V> {
         return None;
     }
     let literal = text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    let context = if src["kind"] == "test" {
+        "В тесте"
+    } else {
+        "В исходном коде"
+    };
     Some(
-        json!({"state":"observed","topic":"Импорт модуля","claim":format!("В исходном коде указан импорт: {literal}"),"edges":[],"evidence":[{"part":i+1,"quote":text}]}),
+        json!({"state":"observed","topic":"Импорт модуля","claim":format!("{context} указан импорт: {literal}"),"edges":[],"evidence":[{"part":i+1,"quote":text}]}),
     )
 }
 
@@ -129,6 +134,11 @@ fn isolated_import_is_a_literal_not_a_skip_or_inferred_usage() {
     s["text"] = json!("import A from 'lib';\nimport { B, type C } from './a';");
     let multi = literal_import(&s, 0).unwrap();
     assert_eq!(multi["evidence"][0]["quote"], s["text"]);
+    s["kind"] = json!("test");
+    assert!(literal_import(&s, 0).unwrap()["claim"]
+        .as_str()
+        .unwrap()
+        .starts_with("В тесте "));
     assert!(contract::check_item(&[s.clone()], &multi).is_ok());
     s["text"] = json!("import A from 'lib';\ncall();");
     assert!(literal_import(&s, 0).is_none());
