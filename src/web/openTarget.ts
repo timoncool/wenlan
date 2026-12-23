@@ -2,9 +2,11 @@
 
 export type OpenTarget =
   | { kind: "page"; pageId: string }
-  | { kind: "review" | "search" | "capture" | "skills" };
+  | { kind: "review" | "search" | "capture" | "skills" | "graph" | "topics" };
 
 export function parseOpenTarget(hash: string): OpenTarget | null {
+  if (hash === "#/topics") return { kind: "topics" };
+  if (hash === "#/graph") return { kind: "graph" };
   if (hash === "#/review") return { kind: "review" };
   if (hash === "#/search") return { kind: "search" };
   if (hash === "#/capture") return { kind: "capture" };

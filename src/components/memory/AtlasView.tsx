@@ -40,7 +40,7 @@ import AtlasInspector from "./AtlasInspector";
 import AtlasSelect from "./AtlasSelect";
 import AtlasTooltip from "./AtlasTooltip";
 import { entityTypeHidden, filterGraphEntityTypes } from "../../lib/graph/typeFilter";
-import { getKnowledgeGraph, getOldMemoryPass, listSpaces, listThingNightPoints, undoNights, undoOldMemoryPass } from "../../lib/tauri";
+import { getKnowledgeGraph, getTopicsGraph, getOldMemoryPass, listSpaces, listThingNightPoints, undoNights, undoOldMemoryPass } from "../../lib/tauri";
 import { SteepMoon } from "./things/ThingSteeped";
 import {
   growMs,
@@ -357,6 +357,7 @@ interface AtlasViewProps {
   // starting frame, not a transition — so no camera animation.
   focusEntityId?: string;
   /** Initial camera target in the whole graph; never restricts its membership. */
+  topicsFirst?: boolean;
   focusPageId?: string;
   /** Open at this thing's 這件事 stop (from its page's 「在大图上看」). */
   focusThingId?: string;
@@ -417,7 +418,7 @@ const measureLabel = (text: string): number => {
 };
 const GHOST_FALLBACK_RADIUS = 5;
 
-export default function AtlasView({ onNodeClick, onOpenMindMap, focusEntityId, focusPageId, focusThingId, focusSpace, replay: replayPress, onBack, onOpenTopics }: AtlasViewProps) {
+export default function AtlasView({ topicsFirst, onNodeClick, onOpenMindMap, focusEntityId, focusPageId, focusThingId, focusSpace, replay: replayPress, onBack, onOpenTopics }: AtlasViewProps) {
   const { t } = useTranslation();
   const effectiveFocusId = focusPageId ? pageNodeId(focusPageId) : focusEntityId;
   const palette = useGraphPalette();
@@ -508,6 +509,26 @@ export default function AtlasView({ onNodeClick, onOpenMindMap, focusEntityId, f
   // Home's press waits for the map's first paint.
   const replayPendingRef = useRef(replayPress !== undefined && !playedReplays.has(replayPress));
 
+  // Which node kinds are drawn. Wiki pages and entities on, memories off by
+  // default: memories outnumber everything else and bury the map. Persisted
+  // across reloads; a malformed stored value falls back to the default.
+  const storedLayersRef = useRef<GraphLayers | null>(null);
+  if (storedLayersRef.current === null) {
+    let stored = DEFAULT_LAYERS;
+    if (typeof window !== "undefined") {
+      try {
+        stored = readStoredLayers(window.localStorage.getItem(LAYERS_STORAGE_KEY));
+      } catch {
+        stored = DEFAULT_LAYERS;
+      }
+    }
+    storedLayersRef.current = stored;
+  }
+  const [layers, setLayers] = useState<GraphLayers>(() =>
+    topicsFirst ? { page: false, entity: true, memory: false } : focusPageId ? { ...storedLayersRef.current!, page: true } : storedLayersRef.current!,
+  );
+  const [fastTopics, setFastTopics] = useState(!!topicsFirst);
+  const topicsOnly = fastTopics && layers.entity && !layers.page && !layers.memory;
   // ONE read for the whole graph. This used to be two queries — every entity,
   // then a detail fetch per entity capped at the first 20 — which drew every
   // connected entity outside that top 20 as an isolate.
@@ -517,9 +538,9 @@ export default function AtlasView({ onNodeClick, onOpenMindMap, focusEntityId, f
     isError: graphError,
     refetch: refetchGraph,
   } = useQuery({
-    queryKey: ["knowledge-graph"],
-    queryFn: () => getKnowledgeGraph(),
-    refetchInterval: 120_000,
+    queryKey: topicsOnly ? ["knowledge-graph", "topics"] : ["knowledge-graph"],
+    queryFn: () => topicsOnly ? getTopicsGraph() : getKnowledgeGraph(),
+    refetchInterval: layingOut ? false : 120_000,
   });
   const entities = graph.entities;
   // Each thing with the points its nights wrote (UX-CHAT-5). Those points have
@@ -552,25 +573,8 @@ export default function AtlasView({ onNodeClick, onOpenMindMap, focusEntityId, f
   excludedTypesRef.current = excludedTypes;
   const [spaceFilter, setSpaceFilter] = useState<string | null>(focusSpace ?? null);
 
-  // Which node kinds are drawn. Wiki pages and entities on, memories off by
-  // default: memories outnumber everything else and bury the map. Persisted
-  // across reloads; a malformed stored value falls back to the default.
-  const storedLayersRef = useRef<GraphLayers | null>(null);
-  if (storedLayersRef.current === null) {
-    let stored = DEFAULT_LAYERS;
-    if (typeof window !== "undefined") {
-      try {
-        stored = readStoredLayers(window.localStorage.getItem(LAYERS_STORAGE_KEY));
-      } catch {
-        stored = DEFAULT_LAYERS;
-      }
-    }
-    storedLayersRef.current = stored;
-  }
-  const [layers, setLayers] = useState<GraphLayers>(() =>
-    focusPageId ? { ...storedLayersRef.current!, page: true } : storedLayersRef.current!,
-  );
   const toggleLayer = (key: keyof GraphLayers) => {
+    setFastTopics(false);
     const next = { ...layers, [key]: !layers[key] };
     // The last lit chip can't be turned off — an empty map is not a view.
     if (!next.entity && !next.page && !next.memory) return;
@@ -2839,6 +2843,12 @@ export default function AtlasView({ onNodeClick, onOpenMindMap, focusEntityId, f
     return (
       <div data-testid="atlas-view" style={statusStyle}>
         <span className="entity-empty">{t("constellationMap.loading")}</span>
+        {!topicsOnly && !focusPageId && !focusThingId && (
+          <button className="atlas-content-toggle" type="button"
+            onClick={() => { setFastTopics(true); setLayers({ entity: true, memory: false, page: false }); }}>
+            {t("atlas.layer.entity")}
+          </button>
+        )}
       </div>
     );
   }

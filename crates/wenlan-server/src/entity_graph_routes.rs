@@ -445,7 +445,8 @@ pub async fn handle_get_knowledge_graph(
     let scope = crate::read_scope::effective_read_scope(&db, None, header_space.as_deref()).await?;
     let local = crate::team_actor::can_read_private_memories(&headers);
     let mut graph = if local {
-        db.get_knowledge_graph_scoped(&scope).await
+        let topics = headers.get("x-wenlan-graph-layers").is_some_and(|v| v == "entity");
+        db.get_graph_layers_scoped(&scope, topics).await
     } else {
         db.get_page_graph_scoped(&scope).await
     }

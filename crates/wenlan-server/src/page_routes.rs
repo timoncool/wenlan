@@ -117,8 +117,14 @@ async fn list_visible_browse_pages(
 ) -> Result<Vec<wenlan_core::pages::Page>, wenlan_core::WenlanError> {
     const MIN_SCAN_BATCH: usize = 100;
     let batch = limit.max(MIN_SCAN_BATCH);
-    let mut skipped = 0;
-    let mut row_offset = 0;
+    // Before cutover the truth projection is the identity. The DB has
+    // already scoped the rows before applying OFFSET. Keep the usual
+    // projection below, and count visible rows from zero for every filter
+    // that can change cardinality (including the Library shadow fence).
+    let direct = offset > 0 && offset <= i64::MAX as usize && !knowledge_only
+        && db.truth_cutover_generation().await? == 0;
+    let mut skipped = if direct { offset } else { 0 };
+    let mut row_offset = skipped;
     let mut window = Vec::with_capacity(limit.min(batch));
     while window.len() < limit {
         // Q1 browse surface: `kind='entity'` dual-write shadow pages appear

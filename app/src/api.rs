@@ -629,9 +629,17 @@ impl WenlanClient {
     // ── Generic helpers ─────────────────────────────────────────────
 
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
-        let resp = self
-            .client
-            .get(self.url(path))
+        self.read_json_request(path, self.client.get(self.url(path))).await
+    }
+
+    pub async fn get_topics_graph<T: DeserializeOwned>(&self) -> Result<T, String> {
+        let path = "/api/memory/graph";
+        let req = self.client.get(self.url(path)).header("x-wenlan-graph-layers", "entity");
+        self.read_json_request(path, req).await
+    }
+
+    async fn read_json_request<T: DeserializeOwned>(&self, path: &str, request: reqwest::RequestBuilder) -> Result<T, String> {
+        let resp = request
             .send()
             .await
             .map_err(|e| format!("HTTP GET {}: {}", path, e))?;

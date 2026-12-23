@@ -1154,6 +1154,12 @@ async fn get_knowledge_graph_scoped_returns_whole_scope_and_drops_out_of_scope_r
 
     assert_eq!(graph.entities.len(), 3);
     assert!(!graph.entities.iter().any(|entity| entity.id == personal));
+    let topics = db.get_graph_layers_scoped(&ReadScope::Space("work".to_string()), true)
+        .await.unwrap();
+    assert_eq!(serde_json::to_value(&topics.entities).unwrap(), serde_json::to_value(&graph.entities).unwrap());
+    assert_eq!(serde_json::to_value(&topics.relations).unwrap(), serde_json::to_value(&graph.relations).unwrap());
+    assert!(topics.memories.is_empty() && topics.memory_links.is_empty());
+    assert!(topics.pages.is_empty() && topics.page_links.is_empty());
 
     assert_eq!(graph.relations.len(), 2);
     assert!(!graph

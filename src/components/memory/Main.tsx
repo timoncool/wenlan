@@ -243,6 +243,7 @@ export default function Main({
 }: MainProps) {
   const teamAccess = useTeamAccess();
   const web = isWebBuild();
+  const [topicsFirst] = useState(() => web && !teamAccess.member && window.location.hash === "#/topics");
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   // Give the unpinned routing jobs a source once per launch. Main is the first
@@ -1510,6 +1511,7 @@ export default function Main({
         window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
         if (target.kind === "page") navigateToRef.current({ kind: "page", pageId: target.pageId });
         else if (target.kind === "review") navigateToRef.current({ kind: "distill-review" });
+        else if (target.kind === "graph" || target.kind === "topics") navigateToRef.current({ kind: "graph" });
         else if (target.kind === "search") focusSearch();
         else if (target.kind === "skills") navigateToRef.current({ kind: "pages", section: "skills" });
         else setWebCaptureOpen(true);
@@ -2203,6 +2205,7 @@ export default function Main({
           ) : view.kind === "graph" ? (
             <div style={{ position: "relative", width: "100%", height: "100%" }}>
               <AtlasView
+                topicsFirst={topicsFirst && !view.focusPageId && !view.focusThingId && !view.replay && !view.focusSpace}
                 key={view.focusPageId ?? (view.focusThingId ? `thing:${view.focusThingId}` : view.focusSpace ? `space:${view.focusSpace}` : view.replay ? `replay:${view.replay}` : "all")}
                 focusPageId={view.focusPageId}
                 focusSpace={view.focusSpace}

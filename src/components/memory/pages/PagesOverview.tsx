@@ -27,6 +27,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ARCHIVED_PAGES_QUERY_KEY, EXPLICIT_BROWSE_QUERY_POLICY, isKnowledgePage, listAllArchivedPagesExplicitBrowse } from "./listAllPages";
 import "./archivedNotes.css";
 import { useShares } from "../sharing/sharing";
+import { listPagesExplicitBrowse } from "../../../lib/tauri";
 import { useScope } from "../team/scope";
 import { TeamChanges, TeamWaiting } from "../team/TeamPage";
 import { JoinedTeamPages, shownJoinedTeamPages, useJoinedTeamLibrary, useShownJoinedSide } from "../team/joinedLibrary";
@@ -202,7 +203,27 @@ export function PagesOverview({
   const joinedLibrary = useJoinedTeamLibrary({ enabled: joinedSide !== null });
   const listsTeamPages = shownJoinedTeamPages(joinedLibrary.data, joinedSide).length > 0;
   const listsPages = lookShown || listsTeamPages || (newPages !== null && recentPages(pages).length > 0);
-  // Leaving, or not yet known: nothing, never a home that is about to go.
+  // Never treat a partial inventory as the library. Offer a separately
+  // scoped recent window while the complete catalogue is being read.
+  const showWindow = retired === undefined && !!onNoHome && !adding && !team
+    && !isTeamMemberMode() && !example && peekStartIntent() === null;
+  const recentWindow = useQuery({
+    queryKey: ["pages", "opening-window"],
+    queryFn: () => listPagesExplicitBrowse("active", undefined, 24, 0),
+    ...EXPLICIT_BROWSE_QUERY_POLICY,
+    enabled: showWindow,
+  });
+  if (showWindow) {
+    const rows = (recentWindow.data ?? []).filter(p => isKnowledgePage(p) && scope.inScope(p.space));
+    return <section className="wiki-overview wiki-reading-start mx-auto w-full max-w-[1130px] p-8">
+      <h2 className="mb-4 text-xl font-semibold">{t("pages.overview.recentTitle")}</h2>
+      <p role="status">{t(recentWindow.isError ? "pages.overview.error" : "pages.overview.loading")}</p>
+      {onBrowseAll && <button className="my-3 underline" onClick={onBrowseAll}>{t("pages.overview.seeAllPages")}</button>}
+      {rows.map(p => <button key={p.id} className="flex w-full gap-3 py-2 text-left hover:underline" onClick={() => onSelectPage(p.id)}>
+        <span className="opacity-60">{p.space}</span><span>{p.title}</span>
+      </button>)}
+    </section>;
+  }
   if (onNoHome && !adding && retired !== false && peekStartIntent() === null) return null;
 
   return (

@@ -170,7 +170,10 @@ async fn knowledge_only_leaves_out_entity_shadow_pages_and_keeps_paging() {
         }
     };
     // The default still carries the shadow page for the web Atlas.
-    assert_eq!(list(vec![]).await.len(), 3);
+    let all = list(vec![]).await;
+    assert_eq!(all.len(), 3);
+    assert_eq!(list(vec![("limit", "1"), ("offset", "1")]).await, all[1..2]);
+    assert!(list(vec![("limit", "1"), ("offset", "3")]).await.is_empty());
     let notes = list(vec![("knowledge_only", "true")]).await;
     assert_eq!(notes.len(), 2);
     assert!(!notes.contains(&ids[1].to_string()));

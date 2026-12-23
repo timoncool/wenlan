@@ -4857,8 +4857,12 @@ export async function searchEntities(
   }));
 }
 
-export async function getKnowledgeGraph(): Promise<KnowledgeGraph> {
-  const graph = await invoke<KnowledgeGraph>("get_knowledge_graph_cmd");
+export const getTopicsGraph = () => fetchGraphLayers(true);
+export const getKnowledgeGraph = () => fetchGraphLayers(false);
+async function fetchGraphLayers(topicsOnly: boolean): Promise<KnowledgeGraph> {
+  const graph = topicsOnly
+    ? await invoke<KnowledgeGraph>("get_knowledge_graph_cmd", { topicsOnly: true })
+    : await invoke<KnowledgeGraph>("get_knowledge_graph_cmd");
   return { ...graph, entities: withDomainArray(graph.entities) };
 }
 

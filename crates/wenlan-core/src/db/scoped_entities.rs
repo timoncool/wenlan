@@ -858,6 +858,14 @@ impl MemoryDB {
         &self,
         scope: &ReadScope,
     ) -> Result<wenlan_types::KnowledgeGraphResponse, WenlanError> {
+        self.get_graph_layers_scoped(scope, false).await
+    }
+
+    pub async fn get_graph_layers_scoped(
+        &self,
+        scope: &ReadScope,
+        topics_only: bool,
+    ) -> Result<wenlan_types::KnowledgeGraphResponse, WenlanError> {
         let entities = self.list_entities_scoped(None, scope).await?;
         // No early return on an empty entity set: wiki pages exist
         // independently of entities, and a scope with pages but no entities
@@ -935,6 +943,16 @@ impl MemoryDB {
             });
         }
         drop(relation_rows);
+        if topics_only {
+            return Ok(wenlan_types::KnowledgeGraphResponse {
+                entities,
+                relations,
+                memories: vec![],
+                memory_links: vec![],
+                pages: vec![],
+                page_links: vec![],
+            });
+        }
 
         // Memory rows resolve the same way `list_memories_scoped` does:
         // `source = 'memory'`, no pending revision, superseded rows hidden,
