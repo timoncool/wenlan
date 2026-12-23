@@ -229,6 +229,53 @@ fn held_ancestor(dir: &Path, digest: &str, pos: usize, pass: usize, src: &[V]) -
         req["metadata"]["parent"].as_str().context("parent id")?.to_owned()))
 }
 
+// Use only the original direct slot belonging to this exact repair chain.
+// In particular a neighbour's "test" tag must not migrate to another source.
+fn primary_slot(src: &[V], body: &V, slots: &V, index: usize) -> Result<Vec<V>> {
+    ensure!(index < src.len(), "slot outside original request");
+    preflight(src, body)?;
+    let Some(fields) = slots.as_object() else { return Ok(vec![]); };
+    if fields.len() != src.len() || (0..src.len()).any(|i| !fields.contains_key(&slot(i))) {
+        return Ok(vec![]);
+    }
+    let key = slot(index);
+    let bound: V = serde_json::from_str(body["input"].as_str().context("input")?)?;
+    let isolated = json!({"body":{"input":json!({"p0001":bound[&key]}).to_string()}});
+    let mut rows = Vec::new();
+    report(&src[index..=index], &isolated, slots[&key].clone(), &mut Stats::new(), &mut rows)?;
+    Ok(rows)
+}
+
+fn primary(dir: &Path, digest: &str, pos: usize, parent: &str, src: &[V]) -> Result<Vec<V>> {
+    let lane = dir.ancestors().nth(3).context("missing original request")?;
+    let req: V = read(&lane.join("input"))?;
+    ensure!(req["work_id"] == parent, "unrelated original request");
+    if req["metadata"]["legacy"].is_string() || lane.join("local-hold").try_exists()? {
+        return Ok(vec![]); // Legacy Batch uses a different, non-slot response.
+    }
+    let first = lane.file_name().and_then(|s| s.to_str()).context("lane")?
+        .parse::<usize>()?.checked_sub(1).context("zero lane")?;
+    let end = bounds(&req, digest, first, src.len())?;
+    ensure!((first..end).contains(&pos), "wrong original position");
+    if !lane.join("review.v3").try_exists()? { return Ok(vec![]); }
+    let review: V = read(&lane.join("review.v3"))?;
+    let (proof, bytes) = verified_reply(lane, &req)?;
+    ensure!(proof["http"] == 200 && proof["reply"] == review["reply"]
+        && review["status"] == "held" && review["work_id"] == parent
+        && !lane.join("transport-hold").try_exists()?, "unexpected original verdict");
+    let raw: V = serde_json::from_slice(&bytes)?;
+    let (slots, _, _) = contract::decode(
+        &json!({"response":{"body":raw,"status_code":200},"error":null}))?;
+    let index = pos - first;
+    let mut rows = primary_slot(&src[first..end], &req["body"], &slots, index)?;
+    for item in &mut rows {
+        item["origin"] = json!({"digest":digest,"position":pos+1,"document":src[pos]["id"],
+            "start":src[pos]["start"],"work":parent,"request":parent,
+            "reply":proof["reply"],"slot":slot(index)});
+    }
+    Ok(rows)
+}
+
 fn packet(root: &Path, p: &Packet, pass: usize, history: bool) -> Result<(Stats, Vec<V>)> {
     let mut stats = Stats::new();
     let mut items = Vec::new();
@@ -290,6 +337,12 @@ fn packet(root: &Path, p: &Packet, pass: usize, history: bool) -> Result<(Stats,
                 ensure!(work == parent, "unrelated earlier repair");
                 merge_previous(&mut rows, older);
                 parent = next;
+            }
+            let old = rows.len();
+            merge_previous(&mut rows, primary(&dir, &p.digest, pos, &parent, &src)?);
+            if rows.len() > old {
+                count(&mut stats, if old == 0 { "new_positions" } else { "enriched_positions" });
+                *stats.entry("added_from_original").or_default() += rows.len() - old;
             }
         }
         items.extend(rows);
@@ -422,6 +475,46 @@ fn a_contradictory_section_is_reported_without_approving_or_halting() -> Result<
     assert_eq!(stats["malformed_items"], 3);
     assert_eq!(stats["empty_slots"], 1);
     assert!(!stats.contains_key("individual_candidates"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local verified project and immutable direct receipts"]
+fn reconcile_original_claims() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("WENLAN_TRACE_ROOT").context("workspace")?);
+    let (manifest, _) = active(&root)?;
+    let counters = manifest.packets.par_iter().enumerate().map(|(i,p)| {
+        let (stats, items) = packet(&root, p, OPERATOR_PASS, true)
+            .with_context(|| format!("packet {}", i+1))?;
+        let mut out = [items.len(), 0, 0, 0];
+        for (j,k) in ["new_positions","enriched_positions","added_from_original"].iter().enumerate() {
+            out[j+1] = stats.get(k).copied().unwrap_or(0);
+        }
+        Ok(out)
+    }).collect::<Result<Vec<_>>>()?;
+    let mut total = [0usize; 4];
+    for row in counters { for i in 0..4 { total[i] += row[i]; } }
+    eprintln!("partial occurrences, new positions, enriched positions, new occurrences: {total:?}");
+    ensure!(total[0] >= total[3] && total[3] >= total[1]+total[2], "bad coverage");
+    Ok(())
+}
+
+#[test]
+fn original_requires_exact_slot_and_preserves_test_scope() -> Result<()> {
+    let src = [
+        json!({"id":"a","start":0,"kind":"code","revision":"current","text":"const N: usize = 43;"}),
+        json!({"id":"b","start":0,"kind":"test","revision":"current","text":"const N: usize = 42;"})
+    ];
+    let body = request("project", &src)?;
+    let item = json!({"topic":"Параметр","state":"observed","claim_ru":"Значение N равно 42","lines":[1],"edges":[]});
+    let mut slots = json!({"p0001":{"items":[item],"reason":""},"p0002":{"items":[item],"reason":""}});
+    assert!(primary_slot(&src, &body, &slots, 0)?.is_empty());
+    assert_eq!(primary_slot(&src, &body, &slots, 1)?.len(), 1);
+    slots["p0002"]["items"][0]["state"] = json!("implemented");
+    assert!(primary_slot(&src, &body, &slots, 1)?.is_empty());
+    slots.as_object_mut().unwrap().remove("p0001");
+    assert!(primary_slot(&src, &body, &slots, 1)?.is_empty());
+    assert!(primary_slot(&src, &body, &slots, 2).is_err());
     Ok(())
 }
 
