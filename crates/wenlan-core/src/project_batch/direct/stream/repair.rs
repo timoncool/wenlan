@@ -332,9 +332,15 @@ fn closed(dir: &Path, p: &Packet) -> Result<bool> {
             continue;
         }
         end = bounds(&req, &p.digest, first, total)?;
-        if !["local-hold", "review.v3", "format-hold", "incomplete"]
-            .iter()
-            .any(|f| path.join(f).is_file())
+        if ![
+            "local-hold",
+            "review.v3",
+            "format-hold",
+            "incomplete",
+            "provider-hold",
+        ]
+        .iter()
+        .any(|f| path.join(f).is_file())
         {
             return Ok(false);
         }

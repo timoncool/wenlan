@@ -151,8 +151,7 @@ fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Vec<V>>
     let attempt: V = read(&lane.join("attempt"))?;
     let raw = fs::read(lane.join("response"))?;
     ensure!(
-        receipt["http"] == 200
-            && receipt["attempt"] == hash_id(&attempt["id"])?
+        receipt["attempt"] == hash_id(&attempt["id"])?
             && receipt["request"] == sha(r.to_string())
             && receipt["reply"] == sha(&raw),
         "stream receipt mismatch"
@@ -160,6 +159,38 @@ fn inspect(lane: &Path, digest: &str, first: usize, src: &[V]) -> Result<Vec<V>>
     let source = &src[first..end];
     preflight(source, &r["body"])?;
     let parsed: V = serde_json::from_slice(&raw)?;
+    let path = lane.join("provider-hold");
+    if wave::refused(
+        receipt["http"].as_u64().context("missing HTTP status")?,
+        &parsed,
+    ) {
+        ensure!(
+            ![
+                "review",
+                "review.v2",
+                "review.v3",
+                "by-source.v1",
+                "format-hold",
+                "incomplete",
+                "local-hold",
+                "repair"
+            ]
+            .iter()
+            .any(|f| lane.join(f).exists()),
+            "provider refusal contradicts earlier verdict"
+        );
+        let hold = json!({"work_id":id,"status":"provider_refused","reply":receipt["reply"],"reason":"invalid_prompt","first":first+1,"end":end});
+        if path.try_exists()? {
+            ensure!(read::<V>(&path)? == hold, "changed provider refusal");
+        } else {
+            save(&path, &hold)?;
+        }
+        return Ok(vec![]);
+    }
+    ensure!(
+        receipt["http"] == 200 && !path.try_exists()?,
+        "stream HTTP status mismatch"
+    );
     if parsed["status"] == "incomplete" {
         let path = lane.join("incomplete");
         let hold = json!({"work_id":id,"status":"incomplete","reply":receipt["reply"],"reason":parsed["incomplete_details"]["reason"],"usage":parsed["usage"]});
@@ -254,7 +285,8 @@ pub(in crate::project_batch) fn replay(
         .map(|(first, path)| -> Result<Vec<V>> {
             if !path.join("receipt").try_exists()? {
                 ensure!(
-                    !path.join("incomplete").try_exists()?
+                    !path.join("provider-hold").try_exists()?
+                        && !path.join("incomplete").try_exists()?
                         && !path.join("by-source.v1").try_exists()?
                         && !path.join("format-hold").try_exists()?
                         && !path.join("review").try_exists()?
@@ -395,6 +427,36 @@ pub(super) async fn pump(
         return Err(e);
     }
     Ok(stats)
+}
+#[test]
+fn refused_prompt_is_traceable_not_a_retry_or_a_generic_error_bypass() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let lane = tmp.path();
+    let src = [json!({"id":"a","start":0,"kind":"code","text":"const A = 12;"})];
+    let digest = sha("packet");
+    let body = request("Example", &src)?;
+    let m = json!({"digest":digest,"first":1,"end":1,"packet_parts":1,"body_sha":sha(body.to_string())});
+    let r = json!({"work_id":work_id(&m),"metadata":m,"body":body});
+    save(&lane.join("input"), &r)?;
+    save(&lane.join("attempt"), &json!({"id":sha("attempt")}))?;
+    let raw = json!({"error":{"type":"invalid_request_error","code":"invalid_prompt"}});
+    assert!(!wave::refused(429, &raw));
+    assert!(!wave::refused(
+        400,
+        &json!({"error":{"type":"invalid_request_error","code":"invalid_schema"}})
+    ));
+    fs::write(lane.join("response"), raw.to_string())?;
+    save(
+        &lane.join("receipt"),
+        &json!({"http":400,"request":sha(r.to_string()),"reply":sha(raw.to_string()),"attempt":sha("attempt")}),
+    )?;
+    for _ in 0..2 {
+        assert!(inspect(lane, &digest, 0, &src)?.is_empty());
+        assert!(lane.join("provider-hold").is_file());
+    }
+    fs::write(lane.join("response"), "{}")?;
+    assert!(inspect(lane, &digest, 0, &src).is_err());
+    Ok(())
 }
 #[test]
 fn invalid_neighbor_does_not_hide_verified_source_or_change_its_binding() -> Result<()> {

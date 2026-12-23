@@ -161,12 +161,17 @@ pub(super) fn read_member(
     ensure!(
         proof["request"] == sha(g.to_string())
             && proof["reply"] == sha(&bytes)
-            && proof["http"] == 200
             && proof["attempt"] == hash_id(&attempt["id"])?,
         "invalid shared receipt"
     );
     let raw: V = serde_json::from_slice(&bytes)?;
+    let refused = wave::refused(proof["http"].as_u64().context("missing HTTP status")?, &raw);
+    ensure!(
+        proof["http"] == 200 || refused,
+        "invalid shared HTTP status"
+    );
     let valid = (|| -> Result<V> {
+        ensure!(!refused, "provider_refused: invalid_prompt");
         let (slots, _, _) =
             contract::decode(&json!({"response":{"body":raw,"status_code":200},"error":null}))?;
         let len = m["members"].as_array().context("members")?.len();
@@ -189,7 +194,9 @@ pub(super) fn read_member(
         Ok(v) => {
             json!({"status":"accepted","result":sha(v.to_string()),"reply":proof["reply"],"group":id,"claims":v["knowledge"]["items"].as_array().context("items")?.len()})
         }
-        Err(e) => json!({"status":"held","reason":e.to_string(),"group":id,"reply":proof["reply"]}),
+        Err(e) => {
+            json!({"status":if refused {"provider_refused"} else {"held"},"reason":e.to_string(),"group":id,"reply":proof["reply"]})
+        }
     };
     let verdict = dir.join("group-review");
     if verdict.try_exists()? {

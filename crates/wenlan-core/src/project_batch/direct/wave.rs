@@ -101,6 +101,14 @@ pub(super) fn check_slots(rows: &[V]) -> Result<()> {
     Ok(())
 }
 
+// A definite refusal is a terminal, locally accounted result. Never split,
+// paraphrase or retry the rejected material, and never treat other 400s as one.
+pub(super) fn refused(http: u64, raw: &V) -> bool {
+    http == 400
+        && raw["error"]["type"] == "invalid_request_error"
+        && raw["error"]["code"] == "invalid_prompt"
+}
+
 pub(super) async fn fetch(client: &reqwest::Client, lane: &Path, r: &V) -> Result<()> {
     let m = &r["metadata"];
     let attempt = sha(format!("{}:{:?}", m, std::time::SystemTime::now()));
@@ -145,6 +153,16 @@ pub(super) async fn fetch(client: &reqwest::Client, lane: &Path, r: &V) -> Resul
         &lane.join("receipt"),
         &json!({"request":sha(r.to_string()),"reply":sha(&raw),"attempt":attempt,"http":status,"server_id":server,"ms":ms,"limits":limits}),
     )?;
+    if status == 400
+        && r.get("work_id").is_some()
+        && refused(status.into(), &serde_json::from_slice(&raw)?)
+    {
+        eprintln!(
+            "{}",
+            json!({"provider_hold":"invalid_prompt","work_id":r["work_id"],"end":m["end"],"round":m["round"]})
+        );
+        return Ok(());
+    }
     ensure!(status == 200, "HTTP {status}: stopped; reservation kept");
     let out: V = serde_json::from_slice(&raw)?;
     if r.get("work_id").is_none() {
