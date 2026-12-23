@@ -601,16 +601,19 @@ async fn publish_ready(
         Ok::<_, anyhow::Error>(final_stats)
     };
     let ingest = async {
+        let mut failures: u32 = 0;
         loop {
             let stats = events.borrow_and_update().clone();
             match sync_snapshot(root, space, stats).await {
                 Ok(v) => eprintln!("{}", serde_json::json!({"synced":v})),
                 Err(e) => {
                     eprintln!("local sync behind; receipts retained, retrying: {e}");
-                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    wait_for_sync_retry(&events, failures).await;
+                    failures = failures.saturating_add(1);
                     continue;
                 }
             }
+            failures = 0;
             if events.changed().await.is_err() {
                 break;
             }
@@ -619,6 +622,46 @@ async fn publish_ready(
     let (result, _) = tokio::join!(publish, ingest);
     result
 }
+// Wake immediately on a newly committed manifest. A failed HTTP connection
+// must not spin when the producer has already closed its watch channel.
+// Use a clone so the last notification remains available to the consumer.
+async fn wait_for_sync_retry<T: Send + Sync>(
+    published: &tokio::sync::watch::Receiver<T>,
+    failures: u32,
+) {
+    let mut signal = published.clone();
+    let delay = std::time::Duration::from_millis(100 << failures.min(5));
+    let deadline = tokio::time::Instant::now() + delay;
+    if matches!(tokio::time::timeout_at(deadline, signal.changed()).await, Ok(Err(_))) {
+        tokio::time::sleep_until(deadline).await;
+    }
+}
+
+#[cfg(test)]
+mod project_retry_tests {
+    use super::wait_for_sync_retry;
+
+    #[tokio::test]
+    async fn published_manifest_interrupts_retry_even_after_writer_exits() {
+        let (tx, mut rx) = tokio::sync::watch::channel(0);
+        tx.send_replace(1);
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_millis(500), wait_for_sync_retry(&rx, 8))
+            .await.expect("should not wait for backoff on a fresh generation");
+        rx.changed().await.expect("retry should not consume the final update");
+        assert_eq!(*rx.borrow_and_update(), 1);
+    }
+
+    #[tokio::test]
+    async fn closed_channel_without_a_change_does_not_spin_on_failed_transport() {
+        let (tx, rx) = tokio::sync::watch::channel(0);
+        drop(tx);
+        let start = tokio::time::Instant::now();
+        wait_for_sync_retry(&rx, 0).await;
+        assert!(start.elapsed() >= std::time::Duration::from_millis(100));
+    }
+}
+
 async fn sync_snapshot(
     root: &std::path::Path,
     space: &str,
@@ -649,10 +692,17 @@ async fn sync_snapshot(
         if remaining == 0 {
             break;
         }
+        let requested_at = tokio::time::Instant::now();
         let next = client.sync_source(&source.id).await?;
         let after = next.queued_files.unwrap_or(0) + next.waiting_files.unwrap_or(0);
-        if after >= remaining && next.ingested == 0 {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        // No extra delay after an actual sync slice. Limit only an empty
+        // instant poll that returns exactly the same counters.
+        if next.queued_files == sync.queued_files && next.waiting_files == sync.waiting_files
+            && next.ingested == 0 && next.errors == 0 && next.paused.is_none() {
+            let earliest = requested_at + std::time::Duration::from_millis(100);
+            if earliest > tokio::time::Instant::now() {
+                tokio::time::sleep_until(earliest).await;
+            }
         }
         eprintln!(
             "{}",
