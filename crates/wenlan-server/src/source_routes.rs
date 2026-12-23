@@ -1210,34 +1210,51 @@ async fn prepare_queued_documents(
         return paths.len();
     };
     let knowledge_path = wenlan_core::config::load_config().knowledge_path_or_default();
-    for (done, path) in paths.iter().enumerate() {
-        if tokio::time::Instant::now() >= deadline {
-            return paths.len() - done;
-        }
-        let entry = match db.claim_fresh_document(source_id, path).await {
-            Ok(Some(entry)) => entry,
-            Ok(None) => continue,
-            Err(error) => {
-                tracing::warn!("[sync] could not claim {path} to prepare it now: {error}");
-                continue;
+    // Only the dedicated, scheduler-free project importer may prepare
+    // independent documents in parallel. Claims remain atomic in MemoryDB;
+    // graph writes still hold the native Space lock.
+    use futures::StreamExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let width = if std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1") {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+    } else {
+        1
+    };
+    let started = AtomicUsize::new(0);
+    let (count, knowledge, registry) = (&started, &knowledge_path, &prompts);
+    futures::stream::iter(paths.to_vec())
+        .take_while(|_| std::future::ready(tokio::time::Instant::now() < deadline))
+        .for_each_concurrent(width, |path| async move {
+            count.fetch_add(1, Ordering::Relaxed);
+            let entry = match db.claim_fresh_document(source_id, &path).await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!("[sync] could not claim {path} to prepare it now: {error}");
+                    return;
+                }
+            };
+            let slice = std::panic::AssertUnwindSafe(
+                wenlan_core::document_enrichment::run_document_enrichment_slice(
+                    db,
+                    &entry,
+                    Some(knowledge),
+                    None,
+                    registry,
+                ),
+            );
+            if futures::FutureExt::catch_unwind(slice).await.is_err() {
+                tracing::error!(
+                    "[sync] preparing {path} PANICKED; it waits for the background lane"
+                );
+                wenlan_core::document_enrichment::pause_document_enrichment_after_panic(db, &entry)
+                    .await;
             }
-        };
-        let slice = std::panic::AssertUnwindSafe(
-            wenlan_core::document_enrichment::run_document_enrichment_slice(
-                db,
-                &entry,
-                Some(&knowledge_path),
-                None,
-                &prompts,
-            ),
-        );
-        if futures::FutureExt::catch_unwind(slice).await.is_err() {
-            tracing::error!("[sync] preparing {path} PANICKED; it waits for the background lane");
-            wenlan_core::document_enrichment::pause_document_enrichment_after_panic(db, &entry)
-                .await;
-        }
-    }
-    0
+        })
+        .await;
+    paths.len() - started.load(Ordering::Relaxed)
 }
 
 /// POST /api/sources/{id}/sync — Trigger a sync for a source.
@@ -2027,10 +2044,24 @@ mod tests {
 
     pub(super) async fn new_test_db() -> (Arc<wenlan_core::db::MemoryDB>, tempfile::TempDir) {
         let db_dir = tempfile::tempdir().unwrap();
+        use wenlan_core::db::MemoryEmbeddingRecovery;
+        // These tests also exercise the regular queued (not foreground)
+        // import path. Its scheduling must not depend on loading ONNX.
+        let recovery = if std::env::var("WENLAN_TEST_DEFER_EMBEDDING").as_deref() == Ok("1")
+            || std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1")
+        {
+            MemoryEmbeddingRecovery::Deferred
+        } else {
+            MemoryEmbeddingRecovery::AtOpen
+        };
         let db = Arc::new(
-            wenlan_core::db::MemoryDB::new(db_dir.path(), Arc::new(NoopEmitter))
-                .await
-                .unwrap(),
+            wenlan_core::db::MemoryDB::new_with_embedding_recovery(
+                db_dir.path(),
+                Arc::new(NoopEmitter),
+                recovery,
+            )
+            .await
+            .unwrap(),
         );
         (db, db_dir)
     }

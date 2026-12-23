@@ -4,6 +4,21 @@ use super::{FileSyncState, MemoryDB};
 use crate::error::WenlanError;
 
 impl MemoryDB {
+    /// One read per sync instead of one lookup per waiting file. Keep
+    /// pending paths visible even when an older mtime receipt matches.
+    pub async fn unfinished_project_paths(
+        &self,
+        source: &str,
+    ) -> Result<std::collections::HashSet<String>, WenlanError> {
+        let err = |e| WenlanError::VectorDb(format!("project pending: {e}"));
+        let conn = self.conn.lock().await;
+        let mut rows=conn.query("SELECT file_path FROM document_enrichment_queue WHERE source_id=?1 AND status!='done'",libsql::params![source.to_string()]).await.map_err(err)?;
+        let mut paths = std::collections::HashSet::new();
+        while let Some(row) = rows.next().await.map_err(err)? {
+            paths.insert(row.get::<String>(0).map_err(err)?);
+        }
+        Ok(paths)
+    }
     /// Same mtime fast path as directory sync, but without a DB round trip and
     /// a blocking task per file. Never treats a missing or unreadable file as
     /// unchanged. The caller still reconciles aliases and disappeared paths.

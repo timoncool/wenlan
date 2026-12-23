@@ -37,7 +37,8 @@ fn concept(title: &str, extra_frontmatter: &str, links: &str) -> String {
 }
 
 fn write(root: &Path, rel: &str, text: &str) -> PathBuf {
-    let path = root.join(rel);
+    // Match read_dir's native path (including its Windows separators).
+    let path: PathBuf = root.join(rel).components().collect();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, text).unwrap();
     path
@@ -189,7 +190,7 @@ async fn okf_sync_queues_only_concepts_and_records_the_batch_position() {
     );
     for reserved in ["index.md", "log.md", "INSTRUCTIONS.md", "concepts/index.md"] {
         assert!(
-            !queued(&db, &root.join(reserved)).await,
+            !queued(&db, &root.join(reserved).components().collect::<PathBuf>()).await,
             "{reserved} is reserved"
         );
     }
@@ -236,6 +237,38 @@ async fn okf_sync_refuses_a_wenlan_export_root_and_a_deleted_space_until_fixed()
     ));
 }
 
+#[tokio::test]
+async fn project_replaces_a_changed_pending_hash_at_capacity_and_keeps_the_next_path_waiting() {
+    let _lock = data_dir_lock().await;
+    let _env = DataDirGuard::new();
+    let pages = tempfile::tempdir().unwrap();
+    let bundle = tempfile::tempdir().unwrap();
+    let a = write(bundle.path(), "a.md", &concept("First", "", ""));
+    let b = write(bundle.path(), "b.md", &concept("Second", "", ""));
+    let source = register_okf_source(bundle.path(), None, pages.path());
+    let config = wenlan_core::config::load_config();
+    let (db, _db_dir) = new_test_db().await;
+    let step = || super::sync_okf_mode(db.clone(), &source, &config, 1, true);
+    step().await.unwrap();
+    let new = concept("Changed while pending", "", "");
+    std::fs::write(&a, &new).unwrap();
+    let second = step().await.unwrap();
+    assert_eq!(second.queued_paths, vec![a.to_string_lossy().to_string()]);
+    assert_eq!(second.stats.waiting_files, Some(1));
+    let e = db
+        .get_queue_entry(&source.id, &a.to_string_lossy())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        e.content_hash,
+        Some(super::content_hash_bytes(new.as_bytes()))
+    );
+    assert!(!queued(&db, &b).await);
+    assert_eq!(drain(&db).await, 1);
+    step().await.unwrap();
+    assert!(queued(&db, &b).await);
+}
 #[tokio::test]
 async fn okf_sync_hands_over_the_next_batch_only_once_the_last_one_is_prepared() {
     let _lock = data_dir_lock().await;
@@ -605,7 +638,7 @@ async fn okf_same_bytes_rename_rekeys_the_concept_and_its_linkers_re_resolve() {
     let alpha_page = source_page_id(SOURCE_ID, &key(&alpha));
     let beta_page = source_page_id(SOURCE_ID, &key(&beta));
 
-    let gamma = root.join("concepts/gamma.md");
+    let gamma = root.join("concepts").join("gamma.md");
     std::fs::rename(&beta, &gamma).unwrap();
     let stats = sync(&db).await;
 

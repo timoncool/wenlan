@@ -61,6 +61,23 @@ pub(super) async fn sync_okf_source_in_batches(
     config: &wenlan_core::config::Config,
     batch_limit: usize,
 ) -> Result<DirectorySyncOutcome, ServerError> {
+    sync_okf_mode(
+        db,
+        source,
+        config,
+        batch_limit,
+        std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1"),
+    )
+    .await
+}
+
+pub(super) async fn sync_okf_mode(
+    db: Arc<MemoryDB>,
+    source: &Source,
+    config: &wenlan_core::config::Config,
+    batch_limit: usize,
+    batch_only: bool,
+) -> Result<DirectorySyncOutcome, ServerError> {
     let id = source.id.clone();
     let root = source.path.clone();
     let root_display = root.display().to_string();
@@ -125,8 +142,9 @@ pub(super) async fn sync_okf_source_in_batches(
     let mut vanished_by_hash: HashMap<String, (String, String)> = HashMap::new();
     let mut files_to_delete: Vec<(String, String)> = Vec::new();
     let mut tracked_unresolved: HashSet<String> = HashSet::new();
-    if let Ok(tracked) = db.list_sync_state_paths(&id).await {
-        for tracked_path in tracked {
+    let tracked: HashSet<String> = db.list_sync_state_paths(&id).await?.into_iter().collect();
+    {
+        for tracked_path in tracked.iter().cloned() {
             if scanned.contains(&tracked_path) {
                 continue;
             }
@@ -146,8 +164,20 @@ pub(super) async fn sync_okf_source_in_batches(
         }
     }
 
-    // The batch gate: no new work while an earlier batch is unprepared.
-    let mut room = if db.count_unprepared_documents_for_source(&id).await? == 0 {
+    let unfinished = if batch_only {
+        db.unfinished_project_paths(&id).await?
+    } else {
+        HashSet::new()
+    };
+    let unchanged = if batch_only {
+        db.unchanged_project_paths(&id).await?
+    } else {
+        HashSet::new()
+    };
+    let busy = db.count_unprepared_documents_for_source(&id).await?;
+    let mut room = if batch_only {
+        batch_limit.saturating_sub(busy as usize)
+    } else if busy == 0 {
         batch_limit
     } else {
         0
@@ -161,7 +191,6 @@ pub(super) async fn sync_okf_source_in_batches(
     let mut gdrive_errors: usize = 0;
     let mut waiting: usize = 0;
     let mut batch_paths = Vec::new();
-    let batch_only = std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1");
     let mut renamed_files: HashSet<String> = HashSet::new();
 
     // Only a file that imported before has state to protect, so only it is a
@@ -193,6 +222,20 @@ pub(super) async fn sync_okf_source_in_batches(
 
     for (concept_id, file_path) in &concepts {
         let file_key = file_path.to_string_lossy().to_string();
+        let queued = unfinished.contains(&file_key);
+        if !queued && unchanged.contains(&file_key) {
+            skipped += 1;
+            continue;
+        }
+        if batch_only
+            && room == 0
+            && !queued
+            && !tracked.contains(&file_key)
+            && vanished_by_hash.is_empty()
+        {
+            waiting += 1;
+            continue;
+        }
         let is_gdrive = is_google_drive_path(file_path);
 
         let metadata_path = file_path.clone();
@@ -227,7 +270,7 @@ pub(super) async fn sync_okf_source_in_batches(
 
         let existing = db.get_sync_state(&id, &file_key).await.ok().flatten();
         if let Some(ref ss) = existing {
-            if ss.mtime_ns == mtime_ns {
+            if !queued && ss.mtime_ns == mtime_ns {
                 skipped += 1;
                 continue;
             }
@@ -276,7 +319,7 @@ pub(super) async fn sync_okf_source_in_batches(
             }
         };
         if let Some(ref ss) = existing {
-            if ss.content_hash == hash {
+            if !queued && ss.content_hash == hash {
                 let _ = db.upsert_sync_state(&id, &file_key, mtime_ns, &hash).await;
                 skipped += 1;
                 continue;
@@ -368,15 +411,23 @@ pub(super) async fn sync_okf_source_in_batches(
             }
         }
 
-        // A paused project document itself holds the batch gate. Its
-        // replacement must be able to take that same slot, or the old hash
-        // waits forever for an import which needs the updated hash to run.
-        let replacing_paused = batch_only && queue_entry.as_ref().is_some_and(|entry| {
-            entry.status == "paused" && entry.content_hash.as_deref() != Some(hash.as_str())
-        });
+        // A waiting page owns this slot already. Replace its stale hash,
+        // but never steal a path from a worker that is still preparing it.
+        if batch_only
+            && queue_entry
+                .as_ref()
+                .is_some_and(|entry| entry.status == "in_progress")
+        {
+            continue;
+        }
+        let replacing = batch_only
+            && queue_entry.as_ref().is_some_and(|entry| {
+                matches!(entry.status.as_str(), "paused" | "pending")
+                    && entry.content_hash.as_deref() != Some(hash.as_str())
+            });
         let already_queued =
             queue_entry.is_some_and(|entry| entry.content_hash.as_deref() == Some(hash.as_str()));
-        if !already_queued && room == 0 && !replacing_paused {
+        if !already_queued && room == 0 && !replacing {
             waiting += 1;
             continue;
         }
@@ -395,7 +446,9 @@ pub(super) async fn sync_okf_source_in_batches(
                 if !already_queued {
                     ingested += 1;
                     newly_queued += 1;
-                    room = room.saturating_sub(1);
+                    if !replacing {
+                        room = room.saturating_sub(1);
+                    }
                 }
             }
             Err(e) => {
@@ -457,7 +510,10 @@ pub(super) async fn sync_okf_source_in_batches(
     Ok(DirectorySyncOutcome {
         stats,
         newly_queued,
-        queued_paths: batch_paths,
+        queued_paths: {
+            batch_paths.sort_by_key(|path| !unfinished.contains(path));
+            batch_paths
+        },
     })
 }
 
