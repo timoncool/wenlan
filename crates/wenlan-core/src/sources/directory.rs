@@ -127,14 +127,7 @@ fn directory_path_is_allowed(root: &Path, candidate: &Path, is_directory: bool) 
         };
         // `~$name.docx` is the lock file Word keeps beside a document that is
         // open: a few bytes, never a document, and rewritten on every open.
-        let shown = name.to_string_lossy();
-        if shown.starts_with('.')
-            || shown.starts_with("~$")
-            || ((index + 1 < components.len() || is_directory)
-                && name
-                    .to_str()
-                    .is_some_and(|directory| SKIP_DIRS.contains(&directory)))
-        {
+        if !entry_name_allowed(name, index + 1 < components.len() || is_directory) {
             return false;
         }
         current.push(name);
@@ -149,16 +142,53 @@ fn directory_path_is_allowed(root: &Path, candidate: &Path, is_directory: bool) 
 }
 
 /// Recursively walk a directory, collecting indexable files.
+fn entry_name_allowed(name: &std::ffi::OsStr, directory: bool) -> bool {
+    let shown = name.to_string_lossy();
+    !shown.starts_with('.')
+        && !shown.starts_with("~$")
+        && !(directory && name.to_str().is_some_and(|n| SKIP_DIRS.contains(&n)))
+}
+
 fn walk_recursive(root: &Path, dir: &Path, results: &mut Vec<PathBuf>) {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
     };
 
+    if dir == root {
+        // A flat generated bundle can contain hundreds of thousands of files.
+        // A Windows directory entry can have a stale size while the writer
+        // still has the file open. Use one fresh no-follow stat per child,
+        // and keep the same policy as the single-path admission code.
+        use rayon::prelude::*;
+        let children = entries.flatten().map(|e| e.path()).collect::<Vec<_>>();
+        let (folders, files): (Vec<_>, Vec<_>) = children
+            .into_par_iter()
+            .filter_map(|path| {
+                let meta = fs::symlink_metadata(&path).ok()?;
+                if meta.file_type().is_symlink()
+                    || !entry_name_allowed(path.file_name()?, meta.is_dir())
+                {
+                    return None;
+                }
+                if meta.is_dir() {
+                    Some(rayon::iter::Either::Left(path))
+                } else if meta.is_file() && indexable_size(&path, meta.len()) {
+                    Some(rayon::iter::Either::Right(path))
+                } else {
+                    None
+                }
+            })
+            .partition_map(|entry| entry);
+        results.extend(files);
+        for path in folders {
+            walk_recursive(root, &path, results);
+        }
+        return;
+    }
     for entry in entries.flatten() {
         let path = entry.path();
-
-        // If it's a directory, recurse (but skip known non-indexable dirs).
+        // Nested paths still require the ancestor symlink checks.
         if path.is_dir() {
             if !directory_path_is_allowed(root, &path, true) {
                 continue;
@@ -175,6 +205,10 @@ fn walk_recursive(root: &Path, dir: &Path, results: &mut Vec<PathBuf>) {
 
 /// Check if a file is indexable: right extension and within size limits.
 fn is_indexable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| indexable_size(path, m.len()))
+}
+
+fn indexable_size(path: &Path, bytes: u64) -> bool {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -192,11 +226,7 @@ fn is_indexable(path: &Path) -> bool {
         _ => return false,
     };
 
-    // Check file size.
-    match fs::metadata(path) {
-        Ok(m) => m.len() <= size_limit,
-        Err(_) => false,
-    }
+    bytes <= size_limit
 }
 
 /// Guard against scanning the reserved pages directory.

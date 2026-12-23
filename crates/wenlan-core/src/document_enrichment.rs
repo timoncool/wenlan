@@ -239,6 +239,10 @@ async fn run_document_enrichment_with_request_budget(
     let doc_source_id = document_source_id(&source_id, Path::new(&file_path), knowledge_path);
 
     let is_fresh = entry.last_completed_chunk < 0;
+    let trace = std::env::var_os("WENLAN_INGEST_PROFILE").is_some();
+    let begin = std::time::Instant::now();
+    let mut parsed_us = 0;
+    let mut provenance_us = 0;
     let mut batch_page = None;
     let mut prepared_chunks = None;
     let mut title = Path::new(&file_path)
@@ -345,6 +349,7 @@ async fn run_document_enrichment_with_request_budget(
                     return DocumentEnrichmentOutcome::paused_no_page(doc_source_id);
                 }
                 batch_page = Some((profile, concept.clone()));
+                parsed_us = begin.elapsed().as_micros();
             }
             let page_id = source_page_id(&source_id, &file_path);
             if let Err(error) = db
@@ -390,6 +395,7 @@ async fn run_document_enrichment_with_request_budget(
                 }
             };
         }
+        provenance_us = begin.elapsed().as_micros();
         match db
             .prepared_document_generation(&doc_source_id, parsed_hash)
             .await
@@ -615,6 +621,7 @@ async fn run_document_enrichment_with_request_budget(
         // Deterministic stub SOURCE page so the document is ALWAYS represented.
         // An OKF concept's own description stands in for the missing summary.
         let generated = batch_page.is_some();
+        let memories_us = begin.elapsed().as_micros();
         let body = if let Some((source, concept)) = batch_page {
             match crate::project_batch::import_project_page(
                 db,
@@ -635,6 +642,7 @@ async fn run_document_enrichment_with_request_budget(
         } else {
             stub_page_body(&title, &chunks)
         };
+        let graph_us = begin.elapsed().as_micros();
         let description = match profile {
             Some(_) => okf_description(db, &page_id).await,
             None => None,
@@ -671,6 +679,7 @@ async fn run_document_enrichment_with_request_budget(
         }
         // Ordinary stubs still await enrichment. Checked project pages
         // already contain the extraction: do not enqueue a second LLM pass.
+        let page_us = begin.elapsed().as_micros();
         if !complete_with_sync_receipt(db, entry, !generated, None).await {
             return DocumentEnrichmentOutcome {
                 doc_source_id,
@@ -681,6 +690,11 @@ async fn run_document_enrichment_with_request_budget(
                 completed: false,
                 paused: true,
             };
+        }
+        if generated && trace {
+            log::warn!("[project-us] parse={} provenance={} memory={} graph={} page={} sync={}",
+                parsed_us, provenance_us - parsed_us, memories_us - provenance_us,
+                graph_us - memories_us, page_us - graph_us, begin.elapsed().as_micros() - page_us);
         }
         return DocumentEnrichmentOutcome {
             doc_source_id,
