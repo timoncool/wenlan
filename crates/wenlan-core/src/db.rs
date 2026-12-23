@@ -5994,7 +5994,9 @@ impl MemoryDB {
             // Preserve the exact retirement predicate, including legacy kinds.
             let db = instance.conn.lock().await;
             db.execute_batch(
-                "CREATE INDEX IF NOT EXISTS idx_project_live_edges_by_source
+                "CREATE INDEX IF NOT EXISTS idx_project_concept_link_pair
+                   ON okf_concept_links(page_id, target_key, target_concept_id);
+                 CREATE INDEX IF NOT EXISTS idx_project_live_edges_by_source
                    ON edges(src_id, edge_type) WHERE valid_until IS NULL;
                  CREATE INDEX IF NOT EXISTS idx_project_relation_source
                    ON edges(json_extract(payload,'$.source_memory_id'),edge_id)

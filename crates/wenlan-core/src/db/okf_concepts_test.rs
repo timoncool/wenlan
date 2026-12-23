@@ -396,6 +396,18 @@ async fn a_forward_link_resolves_when_its_linkers_are_refreshed_after_the_target
 #[tokio::test]
 async fn project_arrival_resolves_only_one_orphan_and_never_rewrites_other_links() {
     let (db, _tmp) = test_db().await;
+    if std::env::var("WENLAN_BATCH_ONLY").as_deref() == Ok("1") {
+        // Fan-in must not multiply by fan-in again for every backlink.
+        let conn = db.conn.lock().await;
+        let mut plan = conn.query(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM okf_concept_links a
+             WHERE a.page_id=?1 AND a.target_key=?2 AND a.target_concept_id<>?2",
+            libsql::params!["hub", "label"],
+        ).await.unwrap();
+        let detail: String = plan.next().await.unwrap().unwrap().get(3).unwrap();
+        assert!(detail.contains("idx_project_concept_link_pair")
+            && detail.contains("page_id=?") && detail.contains("target_key=?"), "{detail}");
+    }
     let db = std::sync::Arc::new(db);
     page(&db, "hub", "Hub", "content", Some("music")).await;
     for (id, label) in [("old", "entity-old"), ("far", "entity-far")] {
