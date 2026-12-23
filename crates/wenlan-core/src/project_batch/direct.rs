@@ -277,6 +277,7 @@ fn error_evidence_is_not_a_generic_discard_filter() {
     assert!(!diagnostic(&s));
 }
 mod pipeline;
+mod wave;
 pub use pipeline::run_direct;
 fn supported(check: &V, src: &[V]) -> Result<V> {
     let report = &check["report"];
@@ -548,6 +549,32 @@ pub async fn respond(
     recover_unknown: Option<&str>,
     budget: usize,
 ) -> Result<V> {
+    respond_ordered(
+        root,
+        ordinal,
+        key,
+        send,
+        after,
+        retry,
+        recover_unknown,
+        budget,
+        1,
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+async fn respond_ordered(
+    root: &Path,
+    ordinal: usize,
+    key: Option<&Path>,
+    send: Option<&str>,
+    after: Option<&str>,
+    retry: bool,
+    recover_unknown: Option<&str>,
+    budget: usize,
+    parallel: usize,
+) -> Result<V> {
+    ensure!((1..=3).contains(&parallel), "parallel must be 1..=3");
     ensure!(
         (256..=65536).contains(&budget) && ordinal > 0,
         "invalid size or packet"
@@ -671,43 +698,48 @@ pub async fn respond(
         return Ok(json!({"finished_transport":true,"packet":ordinal,"parts":first,"sent":0}));
     }
     ensure!(first < parts.len(), "cursor overflow");
-    let mut end = first;
-    let mut used = 0;
-    for part in &parts[first..] {
-        let count = plan::tokens(&part.to_string());
-        if end > first && (used + count > budget || end - first >= 1000) {
-            break;
+    let prepare = |first: usize, replace_end: Option<usize>| -> Result<(usize, V, V)> {
+        let mut end = first;
+        let mut used = 0;
+        for part in &parts[first..] {
+            let count = plan::tokens(&part.to_string());
+            if end > first && (used + count > budget || end - first >= 1000) {
+                break;
+            }
+            used += count;
+            end += 1;
         }
-        used += count;
-        end += 1;
-    }
-    if let Some(stop) = replace_end {
-        ensure!(stop > first && stop <= parts.len(), "bad retry range");
-        end = stop;
-    }
-    let source = &parts[first..end];
-    let mut body = request(&m.project, source)?;
-    if source.iter().any(|v| {
-        v["kind"] == "test"
-            || v["file"]
-                .as_str()
-                .is_some_and(|s| s.contains(".test.") || s.contains(".spec."))
-    }) {
-        body["instructions"]=json!(format!("{}\nДля каждого раздела тестового файла цель — документация САМИХ ТЕСТОВ. Зафиксируй в observed тестовое окружение, моки, адреса, начальные состояния, фикстуры, действия и их ожидаемый результат, проверки параметров. Даже если раздел посвящён только вспомогательным функциям, его содержимое — отдельное знание о тестах. Не смешивай это с утверждениями о реализации продукта.",body["instructions"].as_str().unwrap()));
-    }
-    if retry {
-        body["instructions"]=json!(format!("{}\nПовторная проверка: учитывай также короткие участки и вспомогательные функции. Перечисли самостоятельные действия во всех подразделах. Не вычисляй числа: сохраняй исходные отдельные шаги таймера, единицы, версии и границы как записано в источнике, не суммируй и не округляй. Все литералы должны быть в указанных lines. Не цитируй один лишь заголовок.",body["instructions"].as_str().unwrap()));
-    }
-    body["instructions"]=json!(format!("{}\nКаждый источник обязателен. Для блока импортов фиксируй в observed только указанные зависимости, для описания типов — перечисление полей, для тестового помощника — его задачу и ограничения. Не придумывай поведения на основании одних импортов. Не считай время суммарно. Для каждого числа в тексте ответа приведи в lines именно строки, где оно встречается.",body["instructions"].as_str().context("missing instructions")?));
-    pipeline::outbound(source)?;
-    preflight(source, &body)?;
-    let token_count = plan::tokens(&body.to_string());
-    let meta = json!({"packet":ordinal,"digest":p.digest,"source_positions":ids[first..end],"first":first+1,"end":end,
+        if let Some(stop) = replace_end {
+            ensure!(stop > first && stop <= parts.len(), "bad retry range");
+            end = stop;
+        }
+        let source = &parts[first..end];
+        let mut body = request(&m.project, source)?;
+        if source.iter().any(|v| {
+            v["kind"] == "test"
+                || v["file"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(".test.") || s.contains(".spec."))
+        }) {
+            body["instructions"]=json!(format!("{}\nДля каждого раздела тестового файла цель — документация САМИХ ТЕСТОВ. Зафиксируй в observed тестовое окружение, моки, адреса, начальные состояния, фикстуры, действия и их ожидаемый результат, проверки параметров. Даже если раздел посвящён только вспомогательным функциям, его содержимое — отдельное знание о тестах. Не смешивай это с утверждениями о реализации продукта.",body["instructions"].as_str().unwrap()));
+        }
+        if retry {
+            body["instructions"]=json!(format!("{}\nПовторная проверка: учитывай также короткие участки и вспомогательные функции. Перечисли самостоятельные действия во всех подразделах. Не вычисляй числа: сохраняй исходные отдельные шаги таймера, единицы, версии и границы как записано в источнике, не суммируй и не округляй. Все литералы должны быть в указанных lines. Не цитируй один лишь заголовок.",body["instructions"].as_str().unwrap()));
+        }
+        body["instructions"]=json!(format!("{}\nКаждый источник обязателен. Для блока импортов фиксируй в observed только указанные зависимости, для описания типов — перечисление полей, для тестового помощника — его задачу и ограничения. Не придумывай поведения на основании одних импортов. Не считай время суммарно. Для каждого числа в тексте ответа приведи в lines именно строки, где оно встречается.",body["instructions"].as_str().context("missing instructions")?));
+        pipeline::outbound(source)?;
+        preflight(source, &body)?;
+        let token_count = plan::tokens(&body.to_string());
+        let meta = json!({"packet":ordinal,"digest":p.digest,"source_positions":ids[first..end],"first":first+1,"end":end,
         "packet_parts":parts.len(),"request_tokens_estimate":token_count,"after":last,"body_sha":sha(body.to_string())});
-    let mut meta = meta;
-    if retry {
-        meta["replaces"] = json!(last);
-    }
+        let mut meta = meta;
+        if retry {
+            meta["replaces"] = json!(last);
+        }
+        Ok((end, meta, body))
+    };
+    let (end, meta, body) = prepare(first, replace_end)?;
+    let source = &parts[first..end];
     let id = sha(meta.to_string());
     let prepared = dir.join(format!("{id}.request"));
     let pending = dir.join("pending.json");
@@ -725,6 +757,25 @@ pub async fn respond(
     }
     ensure!(send == Some(id.as_str()), "not the checked request");
     let mut sent = 0;
+    // Only the ordered writer advances the cursor. Other responses are
+    // durably reserved by source position, independently of arrival order.
+    if !retry && !response.exists() && !pending.exists() {
+        let lane = wave::slot(&dir, &meta)?;
+        if lane.exists() {
+            wave::attach(&lane, &record, &response)?;
+        } else if parallel > 1 {
+            let mut slots = vec![record.clone()];
+            let mut offset = end;
+            while slots.len() < parallel && offset < parts.len() {
+                let (next, meta, body) = prepare(offset, None)?;
+                ensure!(next > offset, "wave did not advance");
+                slots.push(json!({"metadata":meta,"body":body}));
+                offset = next;
+            }
+            sent = wave::submit(&dir, &slots, key.context("missing key file")?).await?;
+            wave::attach(&lane, &record, &response)?;
+        }
+    }
     if !response.exists() {
         let abandoned = if pending.exists() {
             let prev: V = read(&pending)?;

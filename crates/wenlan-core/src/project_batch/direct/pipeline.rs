@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) fn literal_import(src: &V, i: usize) -> Option<V> {
     static IMPORT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"^import[ \t]+(?:type[ \t]+)?(?:[a-zA-Z_$][a-zA-Z_$0-9]*(?:[ \t]*,[ \t]*)?)?(?:\{[a-zA-Z_$0-9, \t]+\}|\*[ \t]+as[ \t]+[a-zA-Z_$][a-zA-Z_$0-9]*)?[ \t]+from[ \t]+(?:'[-@a-zA-Z0-9_./]+'|"[-@a-zA-Z0-9_./]+");?$"#).unwrap()
+        Regex::new(r#"^import[ \t]+(?:type[ \t]+)?(?:[a-zA-Z_$][a-zA-Z_$0-9]*(?:[ \t]*,[ \t]*)?)?(?:\{[a-zA-Z_$0-9, \t]+\}|\*[ \t]+as[ \t]+[a-zA-Z_$][a-zA-Z_$0-9]*)?[ \t]+from[ \t]+(?:'[-@:~a-zA-Z0-9_./]+'|"[-@:~a-zA-Z0-9_./]+");?$"#).unwrap()
     });
     let text = src["text"].as_str()?.trim();
     if !matches!(src["kind"].as_str(), Some("code" | "test"))
@@ -74,6 +74,7 @@ pub async fn run_direct(
     key: &Path,
     through: &str,
     budget: usize,
+    parallel: usize,
 ) -> Result<V> {
     let dir = root.join("direct");
     let _single = lock(&dir.join("runner"))?;
@@ -100,7 +101,7 @@ pub async fn run_direct(
             "{}",
             json!({"packet":ordinal,"accepted":summary["parts"],"claims":summary["claims"],"held":summary["held_edges"],"verify_ms":inspect_ms,"prepare_ms":check_ms-inspect_ms,"first":meta["first"],"end":meta["end"]})
         );
-        let response = respond(
+        let response = respond_ordered(
             root,
             ordinal,
             Some(key),
@@ -109,6 +110,7 @@ pub async fn run_direct(
             false,
             None,
             budget,
+            parallel,
         )
         .await?;
         ensure!(
@@ -134,6 +136,8 @@ fn isolated_import_is_a_literal_not_a_skip_or_inferred_usage() {
     s["text"] = json!("import A from 'lib';\nimport { B, type C } from './a';");
     let multi = literal_import(&s, 0).unwrap();
     assert_eq!(multi["evidence"][0]["quote"], s["text"]);
+    let node=json!({"role":"source","kind":"test","text":"import { test } from 'node:test';"});
+    assert!(literal_import(&node,0).is_some());
     s["kind"] = json!("test");
     assert!(literal_import(&s, 0).unwrap()["claim"]
         .as_str()

@@ -1,0 +1,207 @@
+//! Paid work is reserved by packet and offset, not by the previous response id.
+//! A retry can therefore replace the head without paying twice for later slots.
+use super::*;
+use std::path::PathBuf;
+use std::time::Instant;
+
+pub(super) fn slot(dir: &Path, meta: &V) -> Result<PathBuf> {
+    let first = meta["first"].as_u64().filter(|i| *i > 0).context("start")?;
+    Ok(dir
+        .join("waves")
+        .join(hash_id(&meta["digest"])?)
+        .join(first.to_string()))
+}
+
+fn same_input(a: &V, b: &V) -> bool {
+    let mut old = a.clone();
+    old["metadata"]["after"] = b["metadata"]["after"].clone();
+    old == *b && b["metadata"].get("replaces").is_none()
+}
+
+pub(super) fn attach(lane: &Path, record: &V, dst: &Path) -> Result<()> {
+    let old: V = read(&lane.join("input"))?;
+    ensure!(
+        same_input(&old, record),
+        "held reply belongs to different input; refusing duplicate"
+    );
+    let proof: V = read(&lane.join("receipt"))
+        .context("no verified transport receipt; never repeat a reserved request")?;
+    let src = lane.join("response");
+    ensure!(
+        proof["request"] == sha(old.to_string())
+            && proof["reply"] == sha(fs::read(&src)?)
+            && proof["http"] == 200,
+        "held response changed or failed"
+    );
+    fs::hard_link(&src, dst).context("attach paid response without replacement")?;
+    Ok(())
+}
+
+fn check_slots(rows: &[V]) -> Result<()> {
+    ensure!((1..=3).contains(&rows.len()), "invalid wave");
+    let first = &rows[0]["metadata"];
+    let mut offset = first["first"]
+        .as_u64()
+        .filter(|v| *v > 0)
+        .context("start")?;
+    for r in rows {
+        let m = &r["metadata"];
+        let end = m["end"].as_u64().context("end")?;
+        ensure!(
+            m["first"] == offset
+                && end >= offset
+                && end <= first["packet_parts"].as_u64().context("parts")?
+                && m["packet"] == first["packet"]
+                && m["digest"] == first["digest"]
+                && m["after"] == first["after"]
+                && m["source_positions"]
+                    .as_array()
+                    .is_some_and(|p| p.len() as u64 == end - offset + 1)
+                && m.get("replaces").is_none()
+                && m["body_sha"] == sha(r["body"].to_string())
+                && r["body"]["model"] == contract::MODEL
+                && r["body"]["store"] == false,
+            "unsafe or noncontiguous wave"
+        );
+        offset = end.checked_add(1).context("invalid end")?;
+    }
+    Ok(())
+}
+
+async fn fetch(client: &reqwest::Client, lane: &Path, r: &V) -> Result<()> {
+    let m = &r["metadata"];
+    let attempt = sha(format!("{}:{:?}", m, std::time::SystemTime::now()));
+    let request = client
+        .post("https://api.openai.com/v1/responses")
+        .header("X-Client-Request-Id", &attempt)
+        .json(&r["body"])
+        .build()?;
+    save(&lane.join("attempt"), &json!({"id":attempt}))?;
+    let start = Instant::now();
+    let reply = client.execute(request).await?;
+    let status = reply.status().as_u16();
+    let mut limits = BTreeMap::new();
+    for h in [
+        "x-ratelimit-limit-requests",
+        "x-ratelimit-limit-tokens",
+        "x-ratelimit-limit-project-tokens",
+        "x-ratelimit-remaining-tokens",
+        "x-ratelimit-remaining-requests",
+    ] {
+        if let Some(n) = reply
+            .headers()
+            .get(h)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            limits.insert(h, n);
+        }
+    }
+    let server = reply
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let raw = reply.bytes().await?;
+    let ms = start.elapsed().as_millis();
+    let mut f = NamedTempFile::new_in(lane)?;
+    f.write_all(&raw)?;
+    f.as_file().sync_all()?;
+    f.persist_noclobber(lane.join("response"))?;
+    save(
+        &lane.join("receipt"),
+        &json!({"request":sha(r.to_string()),"reply":sha(&raw),"attempt":attempt,"http":status,"server_id":server,"ms":ms,"limits":limits}),
+    )?;
+    ensure!(status == 200, "HTTP {status}: stopped; reservation kept");
+    let out: V = serde_json::from_slice(&raw)?;
+    contract::decode(&json!({"error":null,"response":{"body":out,"status_code":status}}))?;
+    eprintln!(
+        "{}",
+        json!({"completed":m["end"],"api_ms":ms,"limits":limits})
+    );
+    Ok(())
+}
+
+pub(super) async fn submit(dir: &Path, rows: &[V], key: &Path) -> Result<usize> {
+    check_slots(rows)?;
+    let client = provider::connect(key)?;
+    let paths = rows
+        .iter()
+        .map(|r| slot(dir, &r["metadata"]))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        paths.iter().all(|p| !p.exists()),
+        "one of the ranges is already reserved"
+    );
+    fs::create_dir_all(paths[0].parent().context("reservations")?)?;
+    for (lane, r) in paths.iter().zip(rows) {
+        fs::create_dir(lane)?;
+        save(&lane.join("input"), r)?;
+    }
+    let started = Instant::now();
+    // Never try_join_all: a failure must not cancel another already paid download.
+    let results = futures::future::join_all(
+        paths
+            .iter()
+            .zip(rows)
+            .map(|(lane, r)| fetch(&client, lane, r)),
+    )
+    .await;
+    eprintln!(
+        "{}",
+        json!({"wave":rows.len(),"elapsed_ms":started.elapsed().as_millis(),"saved":results.iter().filter(|r|r.is_ok()).count()})
+    );
+    for r in results {
+        r?;
+    }
+    Ok(rows.len())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn record(first: usize) -> V {
+        let body = json!({"model":contract::MODEL,"store":false});
+        json!({"body":body,"metadata":{"packet":1,"digest":sha("packet"),"first":first,"end":first,"source_positions":[[1,first]],"packet_parts":4,"after":"a","body_sha":sha(body.to_string())}})
+    }
+    #[test]
+    fn refuses_overlap_gap_and_extra_lane() {
+        assert!(check_slots(&[record(1), record(2), record(3)]).is_ok());
+        assert!(check_slots(&[record(1), record(1)]).is_err());
+        assert!(check_slots(&[record(1), record(3)]).is_err());
+        assert!(check_slots(&[record(1), record(2), record(3), record(4)]).is_err());
+    }
+    #[test]
+    fn bind_paid_reply_only_to_same_input_after_previous_repair() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let d = tmp.path();
+        let mut r = record(2);
+        save(&d.join("input"), &r)?;
+        let dst = d.join("link");
+        assert!(attach(d, &r, &dst).is_err());
+        fs::write(d.join("response"), b"paid")?;
+        save(
+            &d.join("receipt"),
+            &json!({"request":sha(r.to_string()),"reply":sha("paid"),"http":200}),
+        )?;
+        r["metadata"]["after"] = json!("b");
+        attach(d, &r, &dst)?;
+        assert_eq!(fs::read(dst)?, b"paid");
+        assert!(attach(d, &record(3), &d.join("other")).is_err());
+        fs::write(d.join("response"), b"changed")?;
+        assert!(attach(d, &r, &d.join("bad")).is_err());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn failed_neighbor_does_not_cancel_slow_success() {
+        let completed = futures::future::join_all([2u64, 0, 1].into_iter().map(|n| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(n)).await;
+            if n == 0 {
+                Err(())
+            } else {
+                Ok(n)
+            }
+        }))
+        .await;
+        assert_eq!(completed, vec![Ok(2), Err(()), Ok(1)]);
+    }
+}

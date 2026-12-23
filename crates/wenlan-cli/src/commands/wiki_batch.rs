@@ -64,6 +64,9 @@ enum Action {
     },
     /// Sequential regular Responses; validate each reply before the next POST. Never submit Batch jobs.
     RunDirect {
+        /// Bounded waves. Later results wait on disk for prior verification.
+        #[arg(long,default_value_t=1, value_parser=clap::value_parser!(u8).range(1..=3))]
+        parallel: u8,
         #[arg(long)]
         packet: usize,
         #[arg(long)]
@@ -181,11 +184,22 @@ pub async fn run(args: Batch) -> Result<()> {
             supplement,
         } => project_batch::accept_direct(&root, &through, &cite, &supplement)?,
         Action::RunDirect {
+            parallel,
             packet,
             key_file,
             through,
             group_tokens,
-        } => project_batch::run_direct(&root, packet, &key_file, &through, group_tokens).await?,
+        } => {
+            project_batch::run_direct(
+                &root,
+                packet,
+                &key_file,
+                &through,
+                group_tokens,
+                parallel.into(),
+            )
+            .await?
+        }
         Action::Direct {
             packet,
             key_file,
